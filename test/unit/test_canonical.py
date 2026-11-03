@@ -12,12 +12,21 @@ versions.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 
+import numpy as np
 import pytest
 from pydantic import BaseModel, ConfigDict
 
 from jaxility.manifest import canonical_dumps
+from jaxility.manifest.canonical import (
+    ARRAY_INLINE_LIMIT,
+    canonical_handle,
+    coerce,
+    handle,
+)
 
 
 class _Sample(BaseModel):
@@ -140,3 +149,104 @@ def test_any_field_change_changes_encoding() -> None:
     assert canonical_dumps(changed_name) != enc
     assert canonical_dumps(changed_value) != enc
     assert canonical_dumps(changed_flags) != enc
+
+
+# --- the canonical-bytes spec (docs/canonical_bytes.md) --------------------
+
+
+@pytest.mark.unit
+def test_strings_and_keys_are_nfc_normalised() -> None:
+    """A decomposed and a composed spelling encode to the same bytes."""
+    decomposed = {"é": "héllo"}
+    composed = {"é": "héllo"}
+    assert canonical_dumps(decomposed) == canonical_dumps(composed)
+    assert canonical_dumps(composed) == '{"é":"héllo"}'.encode("utf-8")
+
+
+@pytest.mark.unit
+def test_duplicate_key_after_nfc_raises() -> None:
+    with pytest.raises(ValueError, match="duplicate object key"):
+        canonical_dumps({"é": 1, "é": 2})
+
+
+@pytest.mark.unit
+def test_non_string_key_raises() -> None:
+    with pytest.raises(TypeError, match="string object keys"):
+        canonical_dumps({1: "a"})
+
+
+@pytest.mark.unit
+def test_lone_surrogate_raises() -> None:
+    with pytest.raises(ValueError, match="lone surrogate"):
+        canonical_dumps("\ud800")
+
+
+@pytest.mark.unit
+def test_numpy_scalars_are_plain_scalars() -> None:
+    """``np.float64(1.0)`` must not encode as ``"np.float64(1.0)"``."""
+    assert canonical_dumps(np.float64(1.0)) == b'"1.0"'
+    assert canonical_dumps(np.float32(0.1)) == b'"0.10000000149011612"'
+    assert canonical_dumps(np.int32(-3)) == b"-3"
+    assert canonical_dumps(np.bool_(True)) == b"true"
+
+
+@pytest.mark.unit
+def test_small_array_is_inlined_with_dtype_and_shape() -> None:
+    out = canonical_dumps(np.array([[1.0, -0.0], [2.5, 1e300]]))
+    assert out == (
+        b'{"$nd":{"dtype":"<f8","shape":[2,2],"values":["1.0","-0.0","2.5","1e+300"]}}'
+    )
+
+
+@pytest.mark.unit
+def test_large_or_nonfinite_array_is_digested() -> None:
+    """Above the inline limit, or with NaN/Inf, the bytes are digested."""
+    large = np.arange(ARRAY_INLINE_LIMIT + 1, dtype="<f8")
+    out = json.loads(canonical_dumps(large))
+    assert set(out["$nd"]) == {"dtype", "shape", "digest"}
+    assert out["$nd"]["digest"] == handle(large.tobytes())
+    nonfinite = json.loads(canonical_dumps(np.array([np.inf, np.nan])))
+    assert "digest" in nonfinite["$nd"]
+    assert json.loads(canonical_dumps(np.arange(ARRAY_INLINE_LIMIT)))["$nd"]["values"]
+
+
+@pytest.mark.unit
+def test_array_byte_order_is_normalised() -> None:
+    big = np.array([1.5, 2.5], dtype=">f8")
+    little = np.array([1.5, 2.5], dtype="<f8")
+    assert canonical_dumps(big) == canonical_dumps(little)
+    assert b'"dtype":"<f8"' in canonical_dumps(big)
+
+
+@pytest.mark.unit
+def test_object_dtype_array_raises() -> None:
+    with pytest.raises(TypeError, match="dtype"):
+        canonical_dumps(np.array(["a", "b"], dtype=object))
+
+
+@pytest.mark.unit
+def test_canonical_handle_names_its_algorithm() -> None:
+    assert canonical_handle(None) == handle(b"null")
+    assert canonical_handle(None).startswith("blake3:")
+    assert len(canonical_handle(None)) == len("blake3:") + 64
+    fallback = canonical_handle(None, algorithm="blake2b-256")
+    assert (
+        fallback
+        == "blake2b-256:" + hashlib.blake2b(b"null", digest_size=32).hexdigest()
+    )
+    with pytest.raises(ValueError, match="unknown digest algorithm"):
+        canonical_handle(None, algorithm="sha256")
+
+
+@pytest.mark.unit
+def test_coerce_is_plain_json_and_idempotent() -> None:
+    """``coerce`` exposes the value model so a document can be printed."""
+    value = {"f": 1.5, "b": b"\x01", "a": np.arange(3.0), "big": np.arange(100.0)}
+    coerced = coerce(value)
+    json.dumps(coerced)  # plain JSON
+    assert coerced["f"] == "1.5"
+    assert coerced["b"] == {"$b16": "01"}
+    assert coerced["a"]["$nd"]["values"] == ["0.0", "1.0", "2.0"]
+    assert "digest" in coerced["big"]["$nd"]
+    assert coerce(coerced) == coerced
+    assert canonical_dumps(coerced) == canonical_dumps(value)

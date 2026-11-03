@@ -138,9 +138,13 @@ records use a single canonical JSON serializer:
   strings.
 - No `NaN`, `Infinity`, or `-Infinity` (representable cases use the
   string forms documented in the schema).
+- Strings NFC-normalised; numpy arrays as `{"$nd": ...}` (inlined up to
+  64 finite elements, else a digest of their little-endian bytes).
 
-Hashes are taken over the output of `canonical_dumps`, never over
-`json.dumps`. `json.dumps` is forbidden for content-hashed payloads
+The full contract — the one the libraries upstream of Jaxility implement
+too — is `docs/canonical_bytes.md`, pinned by the shared vectors in
+`test/unit/canonical_hash_vectors.json`. Hashes are taken over the output
+of `canonical_dumps`, never over `json.dumps`. `json.dumps` is forbidden for content-hashed payloads
 (CI grep check).
 
 ### 3.2 Timestamps live outside the content hash

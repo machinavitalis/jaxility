@@ -298,3 +298,5 @@ across rebuilds and fails loud on any unverified toolchain pin — so
 - [`AGENTS/DECISIONS.md`](https://github.com/machinavitalis/jaxility/blob/main/AGENTS/DECISIONS.md) — the ADR log
   (16 ADRs).
 - [`CHANGELOG.md`](https://github.com/machinavitalis/jaxility/blob/main/CHANGELOG.md) — what shipped, grouped by theme.
+- [`docs/canonical_bytes.md`](https://github.com/machinavitalis/jaxility/blob/main/docs/canonical_bytes.md) — the canonical
+  byte form under every content hash, with shared test vectors.

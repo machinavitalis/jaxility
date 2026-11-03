@@ -236,7 +236,14 @@ and unknown fields are an error.
   versioning.
 - **Canonical JSON** (`canonical_dumps`). Stable across hosts: equal
   Python values produce byte-identical bytes — that property is what
-  makes the manifest's content hash reproducible.
+  makes the manifest's content hash reproducible. The byte form is
+  specified in `docs/canonical_bytes.md` (NFC strings, code-point key
+  order, floats as shortest round-trip strings, bytes as `{"$b16"}`,
+  numpy arrays as `{"$nd"}` with large arrays digested, no `repr()`) and
+  pinned by 48 shared vectors plus 6 rejected inputs in
+  `test/unit/canonical_hash_vectors.json`, run by
+  `test/unit/test_canonical_hash_vectors.py` under both `blake3` and the
+  `blake2b-256` fallback; `canonical_handle` returns `blake3:<hex>`.
 - **BLAKE3 hash chain** (ADR-005). Every Artifact records a
   `content_hash` over its payload + a `source_manifest_hash` linking
   it to the upstream manifest.

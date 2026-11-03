@@ -10,6 +10,23 @@ live in commits, not here.
 
 ---
 
+## [Unreleased]
+
+### Attestation & provenance
+
+- **Canonical bytes, specified.** `docs/canonical_bytes.md` writes down
+  the byte form under every content hash — NFC-normalised strings,
+  object keys sorted by code point, floats as shortest round-trip
+  strings, bytes as `{"$b16": hex}`, numpy arrays as `{"$nd": ...}`
+  (inlined up to 64 finite elements, else a digest of their
+  little-endian bytes), NaN/Infinity rejected, `repr()` never hashed —
+  with 48 shared test vectors in `test/unit/canonical_hash_vectors.json`
+  that any implementation can run verbatim. `canonical_dumps` now
+  enforces the NFC, key and array rules and rejects non-string keys and
+  lone surrogates; `canonical_handle` returns a `blake3:<hex>` handle
+  (`blake2b-256` available as a fallback). Hashes of existing manifests
+  and target profiles are unchanged.
+
 ## [1.1.0] - 2026-07-22
 
 The generator release: rigid-body dynamics compiled from a robot description
