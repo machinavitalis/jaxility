@@ -110,6 +110,20 @@ not distinguish darwin from linux at the dynamics layer.
 | `joint_velocity`    | `5e-2`    | `5e-1`   | `approximate` | Velocity inherits one extra integration step of integrator-mismatch error; ~5× looser than position.     |
 | `actuator_torque`   | `1e-10`   | `1e-9`   | `ulp-bounded` | Controls round-trip through LINEAR_LS cost without passing through the integrator; ULP envelope holds.   |
 
+### `jax-casadi` × `float64` (translation stage)
+
+The `jax_to_casadi` stage of a translation-validation report
+(`jaxility.testing.validate_translation`): the CasADi function the JAX
+dynamics were translated to, integrated with the same ERK4 step over the
+same controls as the JAX source. Same arithmetic in another evaluator, so
+the bound is the `mock-cortex-a` × `float64` ULP envelope.
+
+| Quantity            | abs_tol   | rel_tol   | Grade         | Rationale                                                                     |
+|---------------------|-----------|-----------|---------------|-------------------------------------------------------------------------------|
+| `joint_position`    | `1e-12`   | `1e-10`   | `ulp-bounded` | CasADi translation vs JAX source under one ERK4 integration.                  |
+| `joint_velocity`    | `1e-12`   | `1e-10`   | `ulp-bounded` | Same regime as `joint_position`.                                              |
+| `actuator_torque`   | `1e-12`   | `1e-10`   | `ulp-bounded` | Both sides get the same control sequence; a difference is a mapping bug.      |
+
 ## HIL entries (real silicon)
 
 The HIL gate (T-033) runs the deployed artifact on the real target —

@@ -279,6 +279,18 @@ and unknown fields are an error.
   are calibrated to engineering-grade — acados sub-stepping precludes
   ULP-grade parity at the host level. Per-template tolerances live in
   `jaxility.testing.tolerances`.
+- **Translation-validation report**
+  (`jaxility.testing.validate_translation` →
+  `TranslationValidationReport`). For a host build, compares two stages
+  against the JAX source over the solved OCP's controls: the CasADi
+  translation (`jax_to_casadi`, ERK4, `jax-casadi` × `float64` ULP rows)
+  and the compiled acados C (`casadi_to_acados_c_host`, the host family's
+  rows). The report records the initial state, controls and step,
+  per-quantity max errors against the tolerance rows used, the toolchain
+  versions, and the source-model, attestation, manifest and artifact
+  hashes; it lists cross-compilation and on-target execution as not
+  covered. Evidence: `test/unit/test_translation_validation.py`
+  (mass-spring-damper LQR; a wrong-stiffness source fails).
 
 ## Hardware-in-the-loop on real silicon (T-033 / T-034 / T-035)
 

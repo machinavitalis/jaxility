@@ -227,6 +227,35 @@ TOLERANCE_TABLE: dict[tuple[str, str, str], Tolerance] = {
     # against the deterministic HIL fixture; tighten when the generated
     # acados shim (T-034) replaces the fixture and the integrator is
     # matched.
+    # jax-casadi, float64 — the translation stage of a translation-validation
+    # report. The candidate is the CasADi function the JAX dynamics were
+    # translated to, integrated with the same ERK4 step over the same
+    # controls as the source: the same arithmetic in another evaluator, so
+    # the bound is ULP-level (the mock-cortex-a float64 envelope).
+    ("jax-casadi", "float64", "joint_position"): Tolerance(
+        abs_tol=1e-12,
+        rel_tol=1e-10,
+        grade="ulp-bounded",
+        rationale=(
+            "CasADi translation vs JAX source under one ERK4 integration; "
+            "same arithmetic, so only evaluation-order rounding differs."
+        ),
+    ),
+    ("jax-casadi", "float64", "joint_velocity"): Tolerance(
+        abs_tol=1e-12,
+        rel_tol=1e-10,
+        grade="ulp-bounded",
+        rationale="Same regime as jax-casadi float64 joint_position.",
+    ),
+    ("jax-casadi", "float64", "actuator_torque"): Tolerance(
+        abs_tol=1e-12,
+        rel_tol=1e-10,
+        grade="ulp-bounded",
+        rationale=(
+            "Both sides are given the same control sequence; any difference "
+            "is a mapping bug."
+        ),
+    ),
     ("cortex-a76", "float32", "joint_position"): Tolerance(
         abs_tol=5e-4,
         rel_tol=2e-2,

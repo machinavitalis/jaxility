@@ -305,6 +305,21 @@ records `aarch64-none-linux-gnu-gcc 15.2.1` + the dep-archive BLAKE3 hashes
 artifact references only `GLIBC ≤ 2.34` (≤ the Pi's 2.36), so it loads
 dynamically with no static-libc workaround needed.
 
+### Translation-validation report — host stages only
+
+`validate_translation` covers the CasADi translation and the acados C
+compiled for the build host. It does not cover the C cross-compiled for an
+Arm target or its execution there (the report says so under
+`stages_not_covered`; on-target parity is the HIL harness, Cartpole only).
+The host stage uses the host families' engineering-grade rows (`1e-2`
+absolute on position): on the mass-spring-damper LQR test the compiled C
+matches the source to ~1e-16, but a source with a 25% stiffness error also
+stays inside those rows, and only the ULP-bounded `jax_to_casadi` stage
+fails it. Tightening the host rows is the open equivalence follow-up. The
+compared inputs are one trajectory: the solved OCP's controls from the
+spec's initial state, not a sweep. `jaxility build` does not write the
+report yet; it is a library call.
+
 ### Extended target families in `_FAMILY_CFLAGS`
 
 The whole **aarch64-linux lane now cross-compiles** (T-114): `_FAMILY_CFLAGS`

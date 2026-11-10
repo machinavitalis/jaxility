@@ -22,6 +22,11 @@ from .tolerances import (
     lookup_tolerance,
     quantities_for,
 )
+from .translation import (
+    TranslationValidationReport,
+    index_quantities,
+    validate_translation,
+)
 
 __all__ = [
     "EquivalenceReport",
@@ -33,8 +38,11 @@ __all__ = [
     "Source",
     "Tolerance",
     "Trajectory",
+    "TranslationValidationReport",
     "compare",
+    "index_quantities",
     "lookup_tolerance",
     "mock_lower",
     "quantities_for",
+    "validate_translation",
 ]

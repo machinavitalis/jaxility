@@ -116,6 +116,16 @@ Walks the hash chain from the deployed binary up through the manifest
 to the source robot's attestation handle. Returns 0 on a valid chain,
 40 on a manifest error.
 
+For a host build, `jaxility.testing.validate_translation(bundle, f, cf,
+source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`
+returns a `TranslationValidationReport`: the CasADi translation and the
+compiled acados C each compared with the JAX source `f` over the solved
+OCP's controls, per-quantity max errors against the tolerance rows, and
+the manifest and artifact hashes it belongs to. It covers host stages
+only (`stages_not_covered` names the rest); read `overall_passed` and
+the per-stage numbers, not just the verdict (the host rows are
+engineering-grade, see `KNOWN_GAPS.md`).
+
 ### Benchmarking
 
 ```

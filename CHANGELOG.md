@@ -12,6 +12,16 @@ live in commits, not here.
 
 ## [Unreleased]
 
+### Equivalence
+
+- **Translation-validation report.** `jaxility.testing.validate_translation`
+  checks a host build against its JAX source stage by stage (CasADi
+  translation, compiled acados C) and returns a
+  `TranslationValidationReport`: compared inputs, per-quantity max errors
+  against the tolerance rows, toolchain versions, and the source-model,
+  attestation, manifest and artifact hashes. New `jax-casadi` × `float64`
+  tolerance rows.
+
 ### Attestation & provenance
 
 - **Canonical bytes, specified.** `docs/canonical_bytes.md` writes down
