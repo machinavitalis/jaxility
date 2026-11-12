@@ -74,6 +74,10 @@ class BenchRecord(BaseModel):
     source_manifest_hash: str | None = None
     """Hex BLAKE3 of the source manifest; ties the record to its artifact."""
 
+    step_ns: tuple[float, ...] | None = None
+    """Every measured cycle's time (ns), in order, when the run kept them
+    (a co-simulation with a plant process does); ``None`` otherwise."""
+
     @property
     def meets_1khz(self) -> bool:
         """Whether every measured cycle fits the 1 kHz budget (< 1e6 ns)."""
@@ -91,8 +95,12 @@ class BenchRecord(BaseModel):
         n_warmup: int,
         max_rss_kib: int,
         source_manifest_hash: str | None = None,
+        keep_steps: bool = False,
     ) -> BenchRecord:
-        """Build a record from the raw per-cycle solve times (ns)."""
+        """Build a record from the raw per-cycle solve times (ns).
+
+        ``keep_steps`` keeps every cycle's time in :attr:`step_ns`.
+        """
         if not solve_ns:
             from ..errors import BenchmarkError
 
@@ -120,4 +128,5 @@ class BenchRecord(BaseModel):
             solve=timing,
             max_rss_kib=max_rss_kib,
             source_manifest_hash=source_manifest_hash,
+            step_ns=tuple(float(v) for v in arr) if keep_steps else None,
         )

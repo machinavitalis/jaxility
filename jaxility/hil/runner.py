@@ -29,11 +29,14 @@ from __future__ import annotations
 
 import shlex
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from ..errors import HILError
+
+if TYPE_CHECKING:
+    from .cosim import StepConnection
 
 DEFAULT_TIMEOUT_S = 30.0
 """Default wall-clock budget for a single target run."""
@@ -49,6 +52,35 @@ class TargetRunner(Protocol):
 
     def run(self, *, n_steps: int, seed: int) -> str:
         """Execute the artifact and return its captured stdout trace."""
+
+
+ScheduledChange = tuple[int, str, tuple[float, ...]]
+"""``(at_step, name, value)`` of a parameter change a runner will apply."""
+
+
+def _schedule(
+    changes: list[ScheduledChange], name: str, value: object, at_step: int
+) -> None:
+    if not name.isidentifier():
+        raise HILError(f"parameter name {name!r} is not an identifier")
+    if at_step < 0:
+        raise HILError(f"at_step must be >= 0, got {at_step}")
+    import numpy as np
+
+    flat = tuple(float(v) for v in np.asarray(value, dtype=np.float64).ravel())
+    if not flat:
+        raise HILError(f"parameter {name!r} needs at least one value")
+    changes.append((int(at_step), name, flat))
+
+
+def _no_parameter_channel(changes: list[ScheduledChange], label: str) -> None:
+    if changes:
+        raise HILError(
+            f"{label}: {len(changes)} parameter change(s) are scheduled, but a "
+            "trace run has no parameter channel; run a step server (a "
+            "jaxility.build_tunable controller) with jaxility.hil.run_with_plant, "
+            "which applies them at their steps and records them."
+        )
 
 
 def _check(completed: subprocess.CompletedProcess[str], *, what: str) -> str:
@@ -67,12 +99,37 @@ class LocalRunner:
 
     executable: Path
     timeout_s: float = DEFAULT_TIMEOUT_S
+    parameter_changes: list[ScheduledChange] = field(
+        default_factory=list, compare=False, repr=False
+    )
+    """Parameter changes :meth:`set_parameter` scheduled, as
+    ``(at_step, name, value)``."""
 
     @property
     def label(self) -> str:
         return f"local:{self.executable}"
 
+    def set_parameter(self, name: str, value: object, *, at_step: int = 0) -> None:
+        """Set tunable parameter ``name`` to ``value`` at cycle ``at_step``.
+
+        Applied by :func:`jaxility.hil.run_with_plant` over the step server's
+        parameter channel (the controller's parameter struct, see
+        :func:`jaxility.build_tunable`), and recorded in the run; the binary,
+        and so the artifact hash, does not change.
+        """
+        _schedule(self.parameter_changes, name, value, at_step)
+
+    def open(self) -> StepConnection:
+        """Start the executable as a step server; see :class:`StepConnection`."""
+        from .cosim import StepConnection
+
+        exe = Path(self.executable)
+        if not exe.exists():
+            raise HILError(f"HIL executable not found: {exe}")
+        return StepConnection([str(exe)], label=self.label, timeout_s=self.timeout_s)
+
     def run(self, *, n_steps: int, seed: int) -> str:
+        _no_parameter_channel(self.parameter_changes, self.label)
         exe = Path(self.executable)
         if not exe.exists():
             raise HILError(f"HIL executable not found: {exe}")
@@ -111,12 +168,31 @@ class SshRunner:
         "ConnectTimeout=8",
     )
     timeout_s: float = DEFAULT_TIMEOUT_S
+    parameter_changes: list[ScheduledChange] = field(
+        default_factory=list, compare=False, repr=False
+    )
+    """Parameter changes :meth:`set_parameter` scheduled."""
 
     @property
     def label(self) -> str:
         return f"ssh:{self.host}:{self.remote_executable}"
 
+    def set_parameter(self, name: str, value: object, *, at_step: int = 0) -> None:
+        """Set tunable parameter ``name`` to ``value`` at cycle ``at_step``.
+
+        As :meth:`LocalRunner.set_parameter`, over SSH.
+        """
+        _schedule(self.parameter_changes, name, value, at_step)
+
+    def open(self) -> StepConnection:
+        """Start the remote executable as a step server over SSH."""
+        from .cosim import StepConnection
+
+        argv = ["ssh", *self.ssh_opts, self.host, shlex.quote(self.remote_executable)]
+        return StepConnection(argv, label=self.label, timeout_s=self.timeout_s)
+
     def run(self, *, n_steps: int, seed: int) -> str:
+        _no_parameter_channel(self.parameter_changes, self.label)
         remote_cmd = f"{shlex.quote(self.remote_executable)} {int(n_steps)} {int(seed)}"
         argv = ["ssh", *self.ssh_opts, self.host, remote_cmd]
         try:

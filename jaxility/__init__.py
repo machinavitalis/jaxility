@@ -51,6 +51,7 @@ from .builder_function import (
 )
 from .manifest import Artifact
 from .project import ProjectExport, export_project
+from .tunable import TunableBuild, TunableParameter, build_tunable
 
 __version__ = "1.1.0"
 __all__ = [
@@ -62,12 +63,15 @@ __all__ = [
     "FunctionBuild",
     "HostFunction",
     "ProjectExport",
+    "TunableBuild",
+    "TunableParameter",
     "__version__",
     "blasfeo_target_for_family",
     "build",
     "build_cross_deps",
     "build_function",
     "build_host",
+    "build_tunable",
     "build_for_target",
     "cflags_for_family",
     "cross_build_for_target",
