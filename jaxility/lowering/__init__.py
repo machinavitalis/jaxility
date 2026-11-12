@@ -30,18 +30,28 @@ from .jax_to_casadi import (
     translate,
 )
 from .pinocchio_rbd import generate_dynamics
+from .static_check import (
+    CheckerRun,
+    StaticCheckReport,
+    StaticFinding,
+    check_generated_c,
+)
 
 __all__ = [
     "CASADI_TO_ACADOS_SCHEMA_V0",
     "COVERAGE_TABLE",
     "CasadiFunction",
+    "CheckerRun",
     "CoverageEntry",
     "DiscreteStep",
     "JAX_TO_CASADI_SCHEMA_V0",
     "OcpTemplateSpec",
+    "StaticCheckReport",
+    "StaticFinding",
     "UnsupportedOp",
     "assert_supported",
     "build_ocp",
+    "check_generated_c",
     "coverage_markdown",
     "discrete_step",
     "find_unsupported",
