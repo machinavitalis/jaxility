@@ -30,6 +30,18 @@ Design points worth recording:
   coverage table.
 * Output shapes are recovered from the jaxpr's outvar avals rather
   than from CasADi (CasADi flattens trailing singleton dims).
+* Every value keeps one CasADi layout per JAX shape: a scalar is 1×1, a
+  rank-1 ``(k,)`` value a k×1 column, a rank-2 ``(r, c)`` value an r×c
+  matrix. Each handler's result is checked against its JAX shape, and a
+  mismatch is refused rather than carried on (CasADi would broadcast a
+  row against a column into a matrix without complaint).
+* No dtype change or shape change is passed through unless it is the
+  identity in JAX too: casts to integer types truncate and saturate like
+  XLA, narrowing casts are refused, and ``reshape`` is row-major.
+* The walk does not stop at the first operation it cannot lower. It
+  records each one, with the source line JAX gives, and carries on with
+  the unknown value, so one :class:`CoverageError` (or one
+  :func:`find_unsupported` call) names every unsupported operation.
 
 T-021 picks up the ``CasadiFunction`` produced here and
 builds an ``acados`` OCP from it; T-031 cross-compiles the
@@ -38,7 +50,8 @@ result.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 from typing import Literal as PyLiteral
@@ -46,13 +59,42 @@ from typing import Literal as PyLiteral
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.extend import source_info_util
 from jax.extend.core import ClosedJaxpr, Jaxpr, JaxprEqn, Literal, Var
 
 from ..errors import CoverageError
-from .coverage import assert_supported
+from .coverage import assert_supported, lookup
 
 JAX_TO_CASADI_SCHEMA_V0 = 0
 """Schema version of the ``CasadiFunction`` payload."""
+
+
+@dataclass(frozen=True)
+class UnsupportedOp:
+    """One operation in a JAX function that the translator cannot lower.
+
+    :func:`find_unsupported` returns these, and
+    :attr:`jaxility.errors.CoverageError.unsupported` carries the same
+    records when :func:`translate` refuses a function.
+    """
+
+    primitive: str
+    """The JAX primitive, e.g. ``"sign"`` or ``"cond"``."""
+
+    op: str
+    """The coverage identifier, e.g. ``"lax.cond[traced]"`` or
+    ``"convert_element_type[float64->float32]"``. Equals
+    :attr:`primitive` for a primitive with no lowering handler."""
+
+    source: str | None
+    """``path:line`` of the user code that emitted the operation, as JAX
+    recorded it; ``None`` when JAX recorded none."""
+
+    message: str
+    """Why the operation does not lower."""
+
+    suggestion: str
+    """The documented workaround."""
 
 
 @dataclass(frozen=True)
@@ -139,6 +181,65 @@ def _register(name: str) -> Callable[[PrimitiveHandler], PrimitiveHandler]:
         return fn
 
     return deco
+
+
+@dataclass(frozen=True)
+class _Shapes:
+    """What a shaped handler knows beyond its values: the JAX avals (shape
+    and dtype) of its operands and results, and the trace precision."""
+
+    in_avals: tuple[Any, ...]
+    out_avals: tuple[Any, ...]
+    trace_dtype: str
+
+
+ShapedHandler = Callable[[Any, list[Any], dict[str, Any], _Shapes], list[Any]]
+"""Handler for casts and shape changes, which need the JAX avals because
+CasADi values carry neither a dtype nor a rank:
+``(ca, in_vals, params, shapes) -> out_vals``."""
+
+
+_SHAPED_HANDLERS: dict[str, ShapedHandler] = {}
+
+
+def _register_shaped(name: str) -> Callable[[ShapedHandler], ShapedHandler]:
+    def deco(fn: ShapedHandler) -> ShapedHandler:
+        _SHAPED_HANDLERS[name] = fn
+        return fn
+
+    return deco
+
+
+def _has_handler(name: str) -> bool:
+    return name in _PRIMITIVE_HANDLERS or name in _SHAPED_HANDLERS
+
+
+def _is_casadi(ca: Any, value: Any) -> bool:
+    return isinstance(value, (ca.SX, ca.MX, ca.DM))
+
+
+def _as_casadi(ca: Any, value: Any) -> Any:
+    """Lift a numpy / Python constant to ``DM``; CasADi values pass through."""
+    if _is_casadi(ca, value):
+        return value
+    return ca.DM(np.asarray(value, dtype=np.float64))
+
+
+def _layout(shape: tuple[int, ...]) -> tuple[int, int]:
+    """The CasADi (rows, cols) that holds a JAX value of ``shape``."""
+    if len(shape) == 0:
+        return (1, 1)
+    if len(shape) == 1:
+        return (shape[0], 1)
+    if len(shape) == 2:
+        return (shape[0], shape[1])
+    raise CoverageError(
+        f"rank-{len(shape)} values are not supported",
+        op=f"rank-{len(shape)}",
+        dtype="float64",
+        target_family="host",
+        suggestion="the lowering holds rank 0, 1 and 2 values only.",
+    )
 
 
 # Arithmetic.
@@ -239,76 +340,225 @@ def _sqrt(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     return [ca.sqrt(xs[0])]
 
 
+# Element-wise ops with a CasADi counterpart that computes the same
+# function (checked against JAX in test/unit/test_coverage_report.py).
+_UNARY_CASADI: dict[str, str] = {
+    "abs": "fabs",
+    "tanh": "tanh",
+    "sinh": "sinh",
+    "cosh": "cosh",
+    "asin": "asin",
+    "acos": "acos",
+    "atan": "atan",
+    "asinh": "asinh",
+    "acosh": "acosh",
+    "log1p": "log1p",
+    "expm1": "expm1",
+}
+
+
+def _unary(casadi_name: str) -> PrimitiveHandler:
+    def handler(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
+        return [getattr(ca, casadi_name)(_as_casadi(ca, xs[0]))]
+
+    return handler
+
+
+for _prim, _casadi_name in _UNARY_CASADI.items():
+    _register(_prim)(_unary(_casadi_name))
+
+
+@_register("atan2")
+def _atan2(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
+    y, x = _bcast(ca, _as_casadi(ca, xs[0]), _as_casadi(ca, xs[1]))
+    return [ca.atan2(y, x)]
+
+
+@_register("logistic")
+def _logistic(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
+    x = _as_casadi(ca, xs[0])
+    return [1.0 / (1.0 + ca.exp(-x))]
+
+
+@_register("square")
+def _square(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
+    return [xs[0] * xs[0]]
+
+
+# Saturation: ``jnp.maximum`` / ``jnp.minimum`` / ``jnp.clip``. C's
+# fmax/fmin return the non-NaN operand where JAX (XLA) propagates NaN, so
+# a NaN operand is put back by subtracting ``a + b`` (NaN exactly when an
+# operand is NaN). Subtracting the zero branch keeps the sign of a zero
+# result, and the guard has a zero derivative, so the derivative is
+# CasADi's fmax/fmin one: 0.5 to each operand at a tie, as in JAX.
+def _nan_propagating(ca: Any, fn: Any, a: Any, b: Any) -> Any:
+    both_numbers = ca.logic_and(ca.fabs(a) <= ca.inf, ca.fabs(b) <= ca.inf)
+    return fn(a, b) - ca.if_else(both_numbers, 0, a + b)
+
+
+@_register("max")
+def _max(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
+    a, b = _bcast(ca, _as_casadi(ca, xs[0]), _as_casadi(ca, xs[1]))
+    return [_nan_propagating(ca, ca.fmax, a, b)]
+
+
+@_register("min")
+def _min(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
+    a, b = _bcast(ca, _as_casadi(ca, xs[0]), _as_casadi(ca, xs[1]))
+    return [_nan_propagating(ca, ca.fmin, a, b)]
+
+
 # Shape ops.
-@_register("broadcast_in_dim")
-def _broadcast_in_dim(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
-    # ``broadcast_in_dim`` adds singleton dims and broadcasts. Two families
-    # occur on the smooth-op surface:
-    #
-    #  * scalar → (1,) / (N,): CasADi broadcasts scalars implicitly under
-    #    +/-/*//, so passing the value through preserves numerical output.
-    #  * rank-1 → rank-2: promoting a length-k vector to a row (1, k) or a
-    #    column (k, 1). This is how ``jnp.stack``/``jnp.array`` build a matrix
-    #    from vectors (e.g. a ``skew`` cross-product matrix in rigid-body
-    #    dynamics). CasADi stores a rank-1 value as a k×1 *column*, so a target
-    #    row (broadcast_dimensions=(1,)) is the transpose; a column
-    #    (broadcast_dimensions=(0,)) passes through. Tiling handles a genuine
-    #    size-1 broadcast along the other axis.
-    x = ca.DM(xs[0]) if isinstance(xs[0], np.ndarray) else xs[0]
+@_register_shaped("broadcast_in_dim")
+def _broadcast_in_dim(
+    ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
+) -> list[Any]:
+    # ``broadcast_in_dim`` places the operand's dims at ``broadcast_dimensions``
+    # of the target and tiles every size-1 dim. This is how ``jnp.stack`` /
+    # ``jnp.array`` build a matrix from vectors (a rank-1 value indexing the
+    # rows is a column, indexing the columns a row) and how a scalar becomes
+    # a vector: materialised, because a 1×1 fed into a matmul would be taken
+    # as a scalar multiply.
+    x = _as_casadi(ca, xs[0])
+    in_shape = tuple(shapes.in_avals[0].shape)
     out_shape = tuple(params["shape"])
     bdims = tuple(params["broadcast_dimensions"])
-
-    # Scalar source (rank 0): materialize to the target shape. CasADi broadcasts
-    # a scalar implicitly under element-wise ops, but a scalar fed into a matmul
-    # (``dot_general``) is taken as a scalar multiply — so a ``scalar → (N,)``
-    # broadcast that later hits ``@`` must be a real N×1 column, not a 1×1.
-    if len(bdims) == 0:
-        if len(out_shape) == 0 or out_shape in ((1,), (1, 1)):
-            return [x]
-        rows = out_shape[0]
-        cols = out_shape[1] if len(out_shape) == 2 else 1
-        return [ca.repmat(x, rows, cols)]
-
-    # Rank-preserving (identity) broadcast → pass through.
-    if len(out_shape) <= 1:
+    if len(out_shape) > 2 or len(in_shape) > 2:
+        raise CoverageError(
+            f"broadcast_in_dim to shape {out_shape} with broadcast_dimensions "
+            f"{bdims} is not supported",
+            op=f"broadcast_in_dim[{out_shape}]",
+            dtype="float64",
+            target_family="host",
+            suggestion=(
+                "the lowering supports broadcasts between rank 0, 1 and 2; "
+                "rank-3+ broadcasts need a real tensor type."
+            ),
+        )
+    # The operand's extent along each target dim (1 where it is broadcast).
+    placed = [1] * len(out_shape)
+    for operand_dim, target_dim in enumerate(bdims):
+        placed[target_dim] = in_shape[operand_dim]
+    if len(out_shape) == 2 and len(in_shape) == 1 and bdims == (1,):
+        x = x.T  # a vector indexing the columns is a row
+    rows, cols = _layout(tuple(placed))
+    out_rows, out_cols = _layout(out_shape)
+    if (rows, cols) == (out_rows, out_cols):
         return [x]
+    return [ca.repmat(x, out_rows // rows, out_cols // cols)]
 
-    if len(out_shape) == 2:
-        rows, cols = out_shape
-        if bdims == (0,):
-            # Vector indexes the rows → column (k×1), tiled across `cols`.
-            return [x if cols == 1 else ca.repmat(x, 1, cols)]
-        if bdims == (1,):
-            # Vector indexes the columns → row (1×k), tiled across `rows`.
-            row = x.T
-            return [row if rows == 1 else ca.repmat(row, rows, 1)]
 
-    raise CoverageError(
-        f"broadcast_in_dim to shape {out_shape} with broadcast_dimensions "
-        f"{bdims} is not supported",
-        op=f"broadcast_in_dim[{out_shape}]",
+@_register_shaped("squeeze")
+def _squeeze(
+    ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
+) -> list[Any]:
+    # Dropping size-1 dims keeps the row-major element order, so this is a
+    # reshape: a (1, k) row becomes the (k,) column, not a row.
+    return [
+        _reshape_row_major(
+            ca, xs[0], tuple(shapes.in_avals[0].shape), tuple(shapes.out_avals[0].shape)
+        )
+    ]
+
+
+# Casts. CasADi has one numeric type (double), so a cast is the identity
+# only where it is exact in JAX too.
+def _dtype_kind(dtype: Any) -> str:
+    dt = np.dtype(dtype)
+    if dt == np.bool_:
+        return "bool"
+    if np.issubdtype(dt, np.integer):
+        return "int"
+    if np.issubdtype(dt, np.floating):
+        return "float"
+    return "other"
+
+
+def _int_range(dtype: Any) -> tuple[int, int]:
+    dt = np.dtype(dtype)
+    if dt == np.bool_:
+        return (0, 1)
+    info = np.iinfo(dt)
+    return (int(info.min), int(info.max))
+
+
+def _exact_in_float(int_dtype: Any, float_dtype: Any) -> bool:
+    """Every value of ``int_dtype`` is representable in ``float_dtype``."""
+    lo, hi = _int_range(int_dtype)
+    limit = 2 ** (np.finfo(np.dtype(float_dtype)).nmant + 1)
+    return -limit <= lo and hi <= limit
+
+
+def _within_trace_grade(dst: Any, trace_dtype: str) -> bool:
+    """A float32 trace computes in double against JAX's float32 (the
+    ``approximate`` grade), so rounding to float32 is inside that grade."""
+    return trace_dtype == "float32" and np.dtype(dst) == np.float32
+
+
+def _refuse_cast(src: Any, dst: Any, reason: str) -> CoverageError:
+    return CoverageError(
+        f"cast {np.dtype(src).name} -> {np.dtype(dst).name} does not lower: {reason}",
+        op=f"convert_element_type[{np.dtype(src).name}->{np.dtype(dst).name}]",
         dtype="float64",
         target_family="host",
         suggestion=(
-            "the lowering supports scalar broadcasts and rank-1 → rank-2 "
-            "row/column promotion; rank-3+ broadcasts need a real tensor type."
+            "the lowering computes in double precision, so a cast that rounds "
+            "to a narrower float, or wraps to a narrower integer, has no "
+            "equivalent. Trace at dtype='float32' for single-precision "
+            "arithmetic (the approximate grade), remove the cast, or write "
+            "integer wrap-around explicitly."
         ),
     )
 
 
-@_register("squeeze")
-def _squeeze(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
-    # Drop singleton dims. CasADi values are already 2D under the hood
-    # (CasADi has no rank-0 / rank-1 distinction); the squeeze is a
-    # shape annotation rather than a real operation. Pass through.
-    return [xs[0]]
+@_register_shaped("convert_element_type")
+def _convert_element_type(
+    ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
+) -> list[Any]:
+    x = xs[0]
+    src = np.dtype(shapes.in_avals[0].dtype)
+    dst = np.dtype(params["new_dtype"])
+    if src == dst:
+        return [x]  # a weak-type change only
+    if not _is_casadi(ca, x) or (isinstance(x, ca.DM) and not x.is_symbolic()):
+        # A constant: evaluate the cast with JAX itself.
+        value = x.full() if isinstance(x, ca.DM) else x
+        value = jnp.asarray(
+            np.asarray(value).reshape(shapes.in_avals[0].shape), dtype=src
+        )
+        return [np.asarray(jax.lax.convert_element_type(value, dst))]
 
-
-@_register("convert_element_type")
-def _convert_element_type(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
-    # JAX emits this for dtype-promotion / int→float casts. CasADi has
-    # one numeric type (double), so the cast is a no-op.
-    return [xs[0]]
+    src_kind, dst_kind = _dtype_kind(src), _dtype_kind(dst)
+    if dst_kind == "bool":
+        return [x != 0]
+    if dst_kind == "int" and src_kind == "float":
+        # XLA: truncate toward zero, saturate at the type's bounds, NaN -> 0.
+        lo, hi = _int_range(dst)
+        clamped = ca.fmin(ca.fmax(x, float(lo)), float(hi))
+        truncated = clamped - ca.fmod(clamped, 1.0)
+        return [ca.if_else(ca.fabs(x) <= ca.inf, truncated, 0)]
+    if dst_kind == "int" and src_kind in ("int", "bool"):
+        lo, hi = _int_range(dst)
+        src_lo, src_hi = _int_range(src)
+        if lo <= src_lo and src_hi <= hi:
+            return [x]
+        raise _refuse_cast(src, dst, "JAX wraps the value modulo the narrower type.")
+    if dst_kind == "float" and src_kind in ("int", "bool"):
+        # A float64 result is the double the lowering already holds.
+        if dst == np.float64 or _exact_in_float(src, dst):
+            return [x]
+        if _within_trace_grade(dst, shapes.trace_dtype):
+            return [x]
+        raise _refuse_cast(
+            src, dst, "the integer type has values the float type rounds."
+        )
+    if dst_kind == "float" and src_kind == "float":
+        if dst.itemsize >= src.itemsize or _within_trace_grade(dst, shapes.trace_dtype):
+            return [x]  # widening is exact
+        raise _refuse_cast(
+            src, dst, "rounding to the narrower float is not reproduced."
+        )
+    raise _refuse_cast(src, dst, "only bool, integer and float casts lower.")
 
 
 @_register("concatenate")
@@ -331,23 +581,64 @@ def _concatenate(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     )
 
 
-@_register("reshape")
-def _reshape(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
-    new_shape = params["new_sizes"]
-    if len(new_shape) == 1:
-        return [ca.reshape(xs[0], new_shape[0], 1)]
-    if len(new_shape) == 2:
-        return [ca.reshape(xs[0], new_shape[0], new_shape[1])]
-    if len(new_shape) == 0:
-        # Scalar reshape — pass through.
-        return [xs[0]]
-    raise CoverageError(
-        f"reshape to rank-{len(new_shape)} target is not supported",
-        op="reshape",
-        dtype="float64",
-        target_family="host",
-        suggestion="reshape to rank 0, 1, or 2 only.",
-    )
+def _reshape_row_major(
+    ca: Any, x: Any, in_shape: tuple[int, ...], out_shape: tuple[int, ...]
+) -> Any:
+    """Reshape in JAX's (row-major) element order.
+
+    ``ca.reshape`` is column-major, so a matrix is flattened through its
+    transpose and refilled the same way; a rank-0/1 value is already a
+    column in row-major order.
+    """
+    if len(in_shape) > 2 or len(out_shape) > 2:
+        raise CoverageError(
+            f"reshape from rank {len(in_shape)} to rank {len(out_shape)} "
+            "is not supported",
+            op="reshape",
+            dtype="float64",
+            target_family="host",
+            suggestion="reshape between rank 0, 1, or 2 only.",
+        )
+    x = _as_casadi(ca, x)
+    size = int(np.prod(in_shape, dtype=np.int64))
+    flat = ca.reshape(x.T, size, 1) if len(in_shape) == 2 else x
+    if len(out_shape) < 2:
+        return flat
+    rows, cols = out_shape
+    return ca.reshape(flat, cols, rows).T
+
+
+@_register_shaped("split")
+def _split(
+    ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
+) -> list[Any]:
+    # ``jnp.split`` with static sizes (``ravel_pytree``'s unravel emits it).
+    x = _as_casadi(ca, xs[0])
+    rank = len(shapes.in_avals[0].shape)
+    axis = int(params["axis"])
+    if rank > 2:
+        raise CoverageError(
+            f"split of a rank-{rank} value is not supported",
+            op="split",
+            dtype="float64",
+            target_family="host",
+            suggestion="split rank 1 or 2 values only.",
+        )
+    out: list[Any] = []
+    start = 0
+    for size in params["sizes"]:
+        stop = start + int(size)
+        out.append(x[start:stop, :] if axis == 0 else x[:, start:stop])
+        start = stop
+    return out
+
+
+@_register_shaped("reshape")
+def _reshape(
+    ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
+) -> list[Any]:
+    out_shape = tuple(params["new_sizes"])
+    return [_reshape_row_major(ca, xs[0], tuple(shapes.in_avals[0].shape), out_shape)]
 
 
 @_register("transpose")
@@ -483,15 +774,29 @@ def _dynamic_slice(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
 @_register("select_n")
 def _select_n(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     predicate = xs[0]
-    if isinstance(predicate, (bool, np.bool_, np.ndarray)):
-        # Literal predicate → constant-fold.
-        chosen = bool(np.asarray(predicate).item())
-        # JAX's select_n is the n-ary form; for the where pattern n = 2
-        # with xs[1] and xs[2] as the two branches. The convention is
-        # ``select_n(pred, *cases)`` returns ``cases[int(pred)]``.
-        if chosen:
-            return [xs[2]]
-        return [xs[1]]
+    if isinstance(predicate, (bool, np.bool_, np.integer, np.ndarray)):
+        # Literal predicate → constant-fold. JAX's select_n is the n-ary
+        # form: ``select_n(pred, *cases)`` returns ``cases[int(pred)]``,
+        # element by element when the predicate is an array.
+        pred = np.asarray(predicate).astype(np.int64)
+        cases = xs[1:]
+        if pred.size == 1 or bool(np.all(pred == pred.flat[0])):
+            return [cases[int(pred.flat[0])]]
+        if pred.ndim > 2:
+            raise CoverageError(
+                "select_n over a rank-3+ predicate is not supported",
+                op="select_n[rank-3+]",
+                dtype="float64",
+                target_family="host",
+                suggestion="select over rank 0, 1 or 2 values only.",
+            )
+        mats = [_as_casadi(ca, c) for c in cases]
+        grid = pred.reshape(pred.shape[0], -1) if pred.ndim else pred.reshape(1, 1)
+        rows = [
+            ca.horzcat(*(mats[int(k)][r, c] for c, k in enumerate(row)))
+            for r, row in enumerate(grid)
+        ]
+        return [ca.vertcat(*rows)]
     raise CoverageError(
         "jnp.where over a traced predicate is rejected",
         op="jnp.where[traced]",
@@ -506,25 +811,278 @@ def _select_n(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     )
 
 
-def _handle_jit(
-    ca: Any,
-    eqn: JaxprEqn,
-    in_vals: list[Any],
-    env: dict[Var, Any],
-    primitives_used: set[str],
-) -> list[Any]:
-    """Recurse into a ``jit`` primitive's sub-jaxpr transparently.
+class _Unknown:
+    """The value of an operation that could not be lowered. The walk carries
+    it on so that later operations are still checked; nothing downstream of
+    it is evaluated."""
 
-    JAX lowers ``jnp.where(static_bool, x, y)`` into a ``jit`` wrapping
-    a ``select_n`` with a literal predicate; recursing keeps the
-    constant-fold path live without reaching for CasADi.
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return "<unknown>"
+
+
+_UNKNOWN = _Unknown()
+
+
+def _aval_dtype(var: Any) -> Any:
+    """The dtype of a jaxpr variable (its aval is a ShapedArray)."""
+    return var.aval.dtype
+
+
+def _is_concrete(ca: Any, value: Any) -> bool:
+    """A value known at trace time (a literal or constant), not symbolic."""
+    if isinstance(value, _Unknown):
+        return False
+    if isinstance(value, ca.DM):
+        return True
+    return not _is_casadi(ca, value)
+
+
+def _source_line(eqn: JaxprEqn, fallback: str | None) -> str | None:
+    """``path:line`` of the user code JAX recorded for ``eqn``.
+
+    Equations inside a ``jit`` body (``jnp.clip``'s, say) carry no user
+    frame; they inherit the line of the call that contains them.
     """
-    inner_jaxpr: Jaxpr = eqn.params["jaxpr"].jaxpr
-    inner_env: dict[Var, Any] = dict(env)
-    for inner_var, in_val in zip(inner_jaxpr.invars, in_vals):
-        inner_env[inner_var] = in_val
-    _translate_eqns(ca, list(inner_jaxpr.eqns), inner_env, primitives_used)
-    return [_resolve_var(inner_env, outvar) for outvar in inner_jaxpr.outvars]
+    summary = source_info_util.summarize(eqn.source_info)
+    match = re.match(r"^(.*?):(\d+)(?::\d+)?(?: \(.*\))?$", summary)
+    if match is None:
+        return fallback
+    return f"{match.group(1)}:{match.group(2)}"
+
+
+@dataclass
+class _Walk:
+    """State shared by one translation walk (and its recursion into
+    ``jit`` and control-flow bodies)."""
+
+    ca: Any
+    target_family: str
+    dtype: str
+    primitives_used: set[str]
+    failures: list[UnsupportedOp]
+
+    def fail(self, eqn: JaxprEqn, exc: CoverageError, source: str | None) -> None:
+        message = str(exc.args[0]) if exc.args else str(exc)
+        self.failures.append(
+            UnsupportedOp(
+                primitive=eqn.primitive.name,
+                op=exc.op,
+                source=source,
+                message=message,
+                suggestion=exc.suggestion,
+            )
+        )
+
+
+def _sub_jaxprs(eqn: JaxprEqn) -> Iterator[Jaxpr]:
+    for p_name, p_val in eqn.params.items():
+        if isinstance(p_val, ClosedJaxpr):
+            yield p_val.jaxpr
+        elif isinstance(p_val, Jaxpr):
+            yield p_val
+        elif p_name == "branches" and isinstance(p_val, tuple):
+            for branch in p_val:
+                if isinstance(branch, ClosedJaxpr):
+                    yield branch.jaxpr
+
+
+def _conform(ca: Any, value: Any, aval: Any, eqn: JaxprEqn) -> Any:
+    """Check a handler's result against the JAX shape it stands for.
+
+    A rank-1 result may come back as a row (CasADi has no rank-1 values);
+    it is turned into the column every other handler expects. Any other
+    mismatch is refused: carried on, CasADi would broadcast it silently.
+    """
+    if not _is_casadi(ca, value):
+        return value
+    shape = tuple(aval.shape)
+    want = _layout(shape)
+    got = (value.size1(), value.size2())
+    if got == want:
+        return value
+    if len(shape) == 1 and got == (1, shape[0]):
+        return value.T
+    raise CoverageError(
+        f"lowering {eqn.primitive.name!r} gave a {got[0]}x{got[1]} value for a "
+        f"JAX value of shape {shape}",
+        op=f"{eqn.primitive.name}[shape {shape}]",
+        dtype="float64",
+        target_family="host",
+        suggestion=(
+            "the handler does not cover this operand layout; restructure the "
+            "source or extend the handler (the lowering refuses rather than "
+            "carry a mis-shaped value)."
+        ),
+    )
+
+
+def _walk(
+    walk: _Walk,
+    eqns: list[JaxprEqn],
+    env: dict[Var, Any],
+    parent_source: str | None = None,
+) -> None:
+    ca = walk.ca
+    for eqn in eqns:
+        prim_name = eqn.primitive.name
+        source = _source_line(eqn, parent_source)
+        in_vals = [_resolve_var(env, v) for v in eqn.invars]
+        unknown = [_UNKNOWN] * len(eqn.outvars)
+
+        if prim_name in ("pjit", "jit"):
+            # JAX < 0.5 names this ``jit``; >= 0.5 names it ``pjit``. The
+            # boundary is transparent: ``jnp.where`` over a static predicate
+            # is a ``jit`` around a ``select_n`` with a literal predicate.
+            inner: Jaxpr = eqn.params["jaxpr"].jaxpr
+            inner_env: dict[Var, Any] = dict(env)
+            for inner_var, in_val in zip(inner.invars, in_vals):
+                inner_env[inner_var] = in_val
+            _walk(walk, list(inner.eqns), inner_env, source)
+            out_vals = [_resolve_var(inner_env, v) for v in inner.outvars]
+        elif prim_name == "cond" and _is_concrete(ca, in_vals[0]):
+            # A constant branch index (``lax.switch`` / ``lax.cond`` on a
+            # value known at trace time) selects one branch; it is walked as
+            # transparently as a ``jit`` body. Only a traced index is the
+            # non-smooth ``lax.cond[traced]``.
+            branches = eqn.params["branches"]
+            index = int(
+                np.clip(int(np.asarray(in_vals[0]).item()), 0, len(branches) - 1)
+            )
+            branch: ClosedJaxpr = branches[index]
+            branch_env: dict[Var, Any] = dict(env)
+            for inner_var, in_val in zip(branch.jaxpr.invars, in_vals[1:]):
+                branch_env[inner_var] = in_val
+            for constvar, constval in zip(branch.jaxpr.constvars, branch.consts):
+                branch_env[constvar] = np.asarray(constval)
+            walk.primitives_used.add("cond[static]")
+            _walk(walk, list(branch.jaxpr.eqns), branch_env, source)
+            out_vals = [_resolve_var(branch_env, v) for v in branch.jaxpr.outvars]
+        elif prim_name in _REJECTED_PRIMITIVES:
+            # Route through the coverage table so the error is consistent
+            # with the documented surface (the row's suggestion surfaces).
+            try:
+                assert_supported(
+                    op=_REJECTED_PRIMITIVES[prim_name],
+                    dtype=walk.dtype,
+                    target_family=walk.target_family,
+                )
+            except CoverageError as exc:
+                walk.fail(eqn, exc, source)
+            # The body never runs, but what is inside it is named too.
+            for body in _sub_jaxprs(eqn):
+                body_env: dict[Var, Any] = {v: _UNKNOWN for v in body.invars}
+                body_env.update({v: _UNKNOWN for v in body.constvars})
+                _walk(walk, list(body.eqns), body_env, source)
+            out_vals = unknown
+        elif not _has_handler(prim_name):
+            walk.fail(
+                eqn,
+                CoverageError(
+                    f"JAX primitive {prim_name!r} has no lowering handler",
+                    op=prim_name,
+                    dtype=walk.dtype,
+                    target_family=walk.target_family,
+                    suggestion=(
+                        "the primitive is outside the smooth-op "
+                        "subset. Either restructure the source to use only "
+                        "supported primitives (see "
+                        "``jaxility.lowering.coverage.COVERAGE_TABLE``) or "
+                        "register a handler in "
+                        "``jaxility.lowering.jax_to_casadi._PRIMITIVE_HANDLERS`` "
+                        "with a coverage table row."
+                    ),
+                ),
+                source,
+            )
+            out_vals = unknown
+        elif prim_name == "select_n" and isinstance(in_vals[0], _Unknown):
+            # A predicate computed by an operation that does not lower is not
+            # a literal: this is a ``jnp.where`` over a traced predicate.
+            try:
+                where_row = lookup("jnp.where[traced]", walk.dtype, walk.target_family)
+                where_hint = where_row.suggestion
+            except CoverageError:
+                where_hint = "use a smoothing approximation or restructure the source."
+            walk.fail(
+                eqn,
+                CoverageError(
+                    "jnp.where over a traced predicate is rejected",
+                    op="jnp.where[traced]",
+                    dtype=walk.dtype,
+                    target_family=walk.target_family,
+                    suggestion=where_hint,
+                ),
+                source,
+            )
+            out_vals = unknown
+        elif any(isinstance(v, _Unknown) for v in in_vals):
+            out_vals = unknown  # downstream of a failure: not evaluated
+        elif (
+            prim_name in _FLOAT_ONLY
+            and _dtype_kind(_aval_dtype(eqn.outvars[0])) != "float"
+        ):
+            int_dtype = np.dtype(_aval_dtype(eqn.outvars[0])).name
+            walk.fail(
+                eqn,
+                CoverageError(
+                    f"{prim_name!r} on {int_dtype} operands does not lower: JAX "
+                    "rounds the quotient toward zero, the lowering would not.",
+                    op=f"{prim_name}[{int_dtype}]",
+                    dtype=walk.dtype,
+                    target_family=walk.target_family,
+                    suggestion=(
+                        "divide in floating point, or cast the quotient with "
+                        "``.astype(<int type>)`` (which truncates)."
+                    ),
+                ),
+                source,
+            )
+            out_vals = unknown
+        else:
+            walk.primitives_used.add(prim_name)
+            try:
+                if prim_name in _SHAPED_HANDLERS:
+                    shapes = _Shapes(
+                        in_avals=tuple(v.aval for v in eqn.invars),
+                        out_avals=tuple(v.aval for v in eqn.outvars),
+                        trace_dtype=walk.dtype,
+                    )
+                    out_vals = _SHAPED_HANDLERS[prim_name](
+                        ca, in_vals, eqn.params, shapes
+                    )
+                else:
+                    out_vals = _PRIMITIVE_HANDLERS[prim_name](ca, in_vals, eqn.params)
+                out_vals = [
+                    _conform(ca, val, var.aval, eqn)
+                    for val, var in zip(out_vals, eqn.outvars)
+                ]
+            except CoverageError as exc:
+                # Handlers raise with placeholder ``dtype`` / ``target_family``
+                # coordinates (they have no lowering context); the record
+                # carries the op and suggestion, and the walk the real ones.
+                walk.fail(eqn, exc, source)
+                out_vals = unknown
+            except Exception as exc:  # noqa: BLE001 - a handler crash is a refusal
+                # A handler that cannot cope with its operands (CasADi
+                # rejecting a shape, say) refuses the operation by name rather
+                # than escape as a bare ValueError / RuntimeError.
+                walk.fail(
+                    eqn,
+                    CoverageError(
+                        f"lowering {prim_name!r} failed: {type(exc).__name__}: {exc}",
+                        op=prim_name,
+                        dtype=walk.dtype,
+                        target_family=walk.target_family,
+                        suggestion=(
+                            "the handler does not cover these operands; "
+                            "restructure the source around this operation."
+                        ),
+                    ),
+                    source,
+                )
+                out_vals = unknown
+        for out_var, out_val in zip(eqn.outvars, out_vals):
+            env[out_var] = out_val
 
 
 # Primitives that are *explicitly* rejected — the coverage table has a
@@ -537,6 +1095,11 @@ def _handle_jit(
 # through this translator — see ADR-016. Closed-form per-robot
 # dynamics functions (the cartpole zoo entry pattern) is the
 # lowering contract.
+_FLOAT_ONLY = frozenset({"div"})
+"""Primitives whose handler is correct for floats only: integer ``div``
+truncates in JAX, which double-precision division does not."""
+
+
 _REJECTED_PRIMITIVES: dict[str, str] = {
     "cond": "lax.cond[traced]",
     "while": "lax.while_loop",
@@ -555,79 +1118,6 @@ def _resolve_var(env: dict[Var, Any], var: Any) -> Any:
     if isinstance(var, Literal):
         return var.val
     return env[var]
-
-
-def _translate_eqns(
-    ca: Any,
-    eqns: list[JaxprEqn],
-    env: dict[Var, Any],
-    primitives_used: set[str],
-    *,
-    target_family: str = "mock-cortex-a",
-    dtype: str = "float64",
-) -> None:
-    for eqn in eqns:
-        prim_name = eqn.primitive.name
-
-        if prim_name in _REJECTED_PRIMITIVES:
-            # Route through the coverage table so the error is consistent
-            # with the documented surface (the rejected row has a
-            # suggestion field that surfaces here).
-            assert_supported(
-                op=_REJECTED_PRIMITIVES[prim_name],
-                dtype=dtype,
-                target_family=target_family,
-            )
-            # ``assert_supported`` raised; we never reach here.
-            continue
-
-        if prim_name == "pjit" or prim_name == "jit":
-            # JAX < 0.5 names this ``jit``; >= 0.5 names it ``pjit``.
-            in_vals = [_resolve_var(env, v) for v in eqn.invars]
-            out_vals = _handle_jit(ca, eqn, in_vals, env, primitives_used)
-            for out_var, out_val in zip(eqn.outvars, out_vals):
-                env[out_var] = out_val
-            continue
-
-        handler = _PRIMITIVE_HANDLERS.get(prim_name)
-        if handler is None:
-            raise CoverageError(
-                f"JAX primitive {prim_name!r} has no lowering handler",
-                op=prim_name,
-                dtype=dtype,
-                target_family=target_family,
-                suggestion=(
-                    "the primitive is outside the smooth-op "
-                    "subset. Either restructure the source to use only "
-                    "supported primitives (see "
-                    "``jaxility.lowering.coverage.COVERAGE_TABLE``) or "
-                    "register a handler in "
-                    "``jaxility.lowering.jax_to_casadi._PRIMITIVE_HANDLERS`` "
-                    "with a coverage table row."
-                ),
-            )
-
-        primitives_used.add(prim_name)
-        in_vals = [_resolve_var(env, v) for v in eqn.invars]
-        try:
-            out_vals = handler(ca, in_vals, eqn.params)
-        except CoverageError as exc:
-            # Audit N-2 fix: handlers (currently ``_dynamic_slice`` and
-            # ``_select_n``) raise ``CoverageError`` with placeholder
-            # ``dtype="float64"``, ``target_family="host"`` coordinates
-            # because the handler signature has no lowering-context
-            # parameter. Replace with the *real* coordinates from the
-            # active loop so the error surface carries truthful
-            # (op, dtype, target_family) for the failing lowering.
-            raise CoverageError(
-                str(exc),
-                op=exc.op,
-                dtype=dtype,
-                target_family=target_family,
-                suggestion=exc.suggestion,
-            ) from exc
-        for out_var, out_val in zip(eqn.outvars, out_vals):
-            env[out_var] = out_val
 
 
 def _build_input_symbols(ca: Any, jaxpr: Jaxpr) -> list[Any]:
@@ -654,6 +1144,130 @@ def _build_input_symbols(ca: Any, jaxpr: Jaxpr) -> list[Any]:
                 ),
             )
     return syms
+
+
+def _trace(
+    jax_fn: Callable[..., Any],
+    in_shapes: tuple[tuple[int, ...], ...],
+    dtype: str,
+    target_family: str,
+) -> tuple[Any, ClosedJaxpr, list[Any], dict[Var, Any], _Walk]:
+    """Trace ``jax_fn`` and walk its jaxpr, collecting every failure."""
+    import casadi as ca  # local import — extras guard per PATTERNS §1.2
+
+    if not callable(jax_fn) and hasattr(type(jax_fn), "periodic_events"):
+        raise CoverageError(
+            f"{type(jax_fn).__name__} is a jaxonomy system, not a function",
+            op="jaxonomy-system",
+            dtype=dtype,
+            target_family=target_family,
+            suggestion=(
+                "turn a discrete-time block or a one-rate discrete subsystem into "
+                "a pure step function first: step = "
+                "jaxility.lowering.discrete_step(system, input_shapes=...); then "
+                "translate(step.fn, in_shapes=step.in_shapes)."
+            ),
+        )
+
+    if dtype == "float64" and not jax.config.read("jax_enable_x64"):
+        # Translation at float64 needs x64 mode enabled or JAX will
+        # trace in float32 regardless of input dtype.
+        jax.config.update("jax_enable_x64", True)
+
+    sample_dtype = jnp.float64 if dtype == "float64" else jnp.float32
+    sample_inputs = [jnp.zeros(shape, dtype=sample_dtype) for shape in in_shapes]
+    closed: ClosedJaxpr = jax.make_jaxpr(jax_fn)(*sample_inputs)
+    jaxpr = closed.jaxpr
+
+    ca_inputs = _build_input_symbols(ca, jaxpr)
+    env: dict[Var, Any] = {}
+    for invar, sym in zip(jaxpr.invars, ca_inputs):
+        env[invar] = sym
+    for constvar, constval in zip(jaxpr.constvars, closed.consts):
+        env[constvar] = np.asarray(constval)
+
+    walk = _Walk(
+        ca=ca,
+        target_family=target_family,
+        dtype=dtype,
+        primitives_used=set(),
+        failures=[],
+    )
+    _walk(walk, list(jaxpr.eqns), env)
+    return ca, closed, ca_inputs, env, walk
+
+
+def _coverage_error(
+    failures: list[UnsupportedOp], *, dtype: str, target_family: str
+) -> CoverageError:
+    """One error naming every failure; the first keeps the structured fields."""
+    first = failures[0]
+    # ADR-016: a ``while_loop`` is the MJX signature. It heads
+    # the error wherever it sits in the program, so a user translating MJX
+    # dynamics sees the architectural answer, not the first missing handler.
+    loops = [f for f in failures if f.op == "lax.while_loop"]
+    if loops:
+        row = lookup("lax.while_loop", dtype, target_family)
+        headline = (
+            f"the source contains a `lax.while_loop` ({loops[0].primitive!r}) "
+            "— translation is rejected. This is the "
+            "load-bearing MJX signature: Jaxterity Robot dynamics "
+            "exposed via MJX run the constraint solver under a "
+            "while_loop unconditionally (ADR-016). Supply closed-form "
+            "per-robot dynamics instead."
+        )
+        op, suggestion = "lax.while_loop", row.suggestion
+    elif len(failures) == 1:
+        headline, op, suggestion = first.message, first.op, first.suggestion
+    else:
+        headline, op, suggestion = (
+            first.message,
+            first.op,
+            "each entry of CoverageError.unsupported carries its own "
+            f"suggestion; for {first.op!r}: {first.suggestion}",
+        )
+    if len(failures) == 1 and not loops:
+        where = f" (at {first.source})" if first.source else ""
+        message = f"{headline}{where}"
+    else:
+        listing = "; ".join(
+            f"{f.op!r}" + (f" at {f.source}" if f.source else "") for f in failures
+        )
+        message = f"{headline} {len(failures)} operations do not lower: {listing}."
+    return CoverageError(
+        message,
+        op=op,
+        dtype=dtype,
+        target_family=target_family,
+        suggestion=suggestion,
+        unsupported=tuple(failures),
+    )
+
+
+def find_unsupported(
+    jax_fn: Callable[..., Any],
+    *,
+    in_shapes: tuple[tuple[int, ...], ...],
+    dtype: PyLiteral["float32", "float64"] = "float64",
+    target_family: str = "mock-cortex-a",
+) -> tuple[UnsupportedOp, ...]:
+    """List every operation in ``jax_fn`` that :func:`translate` cannot lower.
+
+    Runs the same walk as :func:`translate` without building the CasADi
+    Function, so it returns, in program order, exactly the records a
+    refused translation carries in :attr:`CoverageError.unsupported`. An
+    empty tuple means the function lowers.
+
+    Operations downstream of an unsupported one are not evaluated, but a
+    primitive with no handler is still named wherever it sits, including
+    inside the bodies of rejected control flow (``lax.cond``,
+    ``lax.while_loop``, ``lax.scan``), and so is a ``jnp.where`` whose
+    predicate comes from an operation that does not lower. A rejection that
+    depends on other values (a strided slice of an unknown value, say) shows
+    only once the operation before it is fixed.
+    """
+    _, _, _, _, walk = _trace(jax_fn, in_shapes, dtype, target_family)
+    return tuple(walk.failures)
 
 
 def translate(
@@ -700,81 +1314,17 @@ def translate(
     Raises
     ------
     CoverageError
-        Whenever an unsupported primitive is emitted into the jaxpr,
-        or when the coverage gate rejects an op for the chosen
-        ``(target_family, dtype)``.
+        When any operation in the jaxpr does not lower. One error names
+        them all, with a count and each one's source line;
+        :attr:`CoverageError.unsupported` holds the records
+        :func:`find_unsupported` returns.
     """
-    import casadi as ca  # local import — extras guard per PATTERNS §1.2
-
-    if dtype == "float64" and not jax.config.read("jax_enable_x64"):
-        # Translation at float64 needs x64 mode enabled or JAX will
-        # trace in float32 regardless of input dtype.
-        jax.config.update("jax_enable_x64", True)
-
-    sample_dtype = jnp.float64 if dtype == "float64" else jnp.float32
-    sample_inputs = [jnp.zeros(shape, dtype=sample_dtype) for shape in in_shapes]
-    closed: ClosedJaxpr = jax.make_jaxpr(jax_fn)(*sample_inputs)
+    ca, closed, ca_inputs, env, walk = _trace(jax_fn, in_shapes, dtype, target_family)
+    if walk.failures:
+        raise _coverage_error(walk.failures, dtype=dtype, target_family=target_family)
     jaxpr = closed.jaxpr
 
-    # Audit M-10 close: preflight the jaxpr for the load-bearing
-    # MJX-signature primitive (``while_loop`` / ``while``) and raise
-    # the MJX-aware CoverageError **before** the per-primitive walk
-    # dies generically on the first unhandled op (``scatter`` for
-    # cartpole). The lax.while_loop coverage row carries the
-    # closed-form-fallback suggestion (ADR-016); without this
-    # preflight the user would see the generic "outside the smooth-op
-    # subset" message and never hit the architectural close.
-    def _eqns_recursive(eqns: Any) -> Any:
-        for e in eqns:
-            yield e
-            for p_name, p_val in e.params.items():
-                if isinstance(p_val, ClosedJaxpr):
-                    yield from _eqns_recursive(list(p_val.jaxpr.eqns))
-                elif isinstance(p_val, Jaxpr):
-                    yield from _eqns_recursive(list(p_val.eqns))
-                elif p_name == "branches" and isinstance(p_val, tuple):
-                    for branch in p_val:
-                        if isinstance(branch, ClosedJaxpr):
-                            yield from _eqns_recursive(list(branch.jaxpr.eqns))
-
-    for eqn in _eqns_recursive(jaxpr.eqns):
-        if eqn.primitive.name in ("while", "while_loop"):
-            from .coverage import lookup as _coverage_lookup
-
-            row = _coverage_lookup("lax.while_loop", dtype, target_family)
-            raise CoverageError(
-                (
-                    f"the source contains a `lax.while_loop` ({eqn.primitive.name!r}) "
-                    "— translation is rejected. This is the "
-                    "load-bearing MJX signature: Jaxterity Robot dynamics "
-                    "exposed via MJX run the constraint solver under a "
-                    "while_loop unconditionally (ADR-016). Supply closed-form "
-                    "per-robot dynamics instead."
-                ),
-                op="lax.while_loop",
-                dtype=dtype,
-                target_family=target_family,
-                suggestion=row.suggestion,
-            )
-
-    ca_inputs = _build_input_symbols(ca, jaxpr)
-    env: dict[Var, Any] = {}
-    for invar, sym in zip(jaxpr.invars, ca_inputs):
-        env[invar] = sym
-    for constvar, constval in zip(jaxpr.constvars, closed.consts):
-        env[constvar] = np.asarray(constval)
-
-    primitives_used: set[str] = set()
-    _translate_eqns(
-        ca,
-        list(jaxpr.eqns),
-        env,
-        primitives_used,
-        target_family=target_family,
-        dtype=dtype,
-    )
-
-    ca_outputs = [_resolve_var(env, v) for v in jaxpr.outvars]
+    ca_outputs = [_as_casadi(ca, _resolve_var(env, v)) for v in jaxpr.outvars]
     # ``aval.shape`` is present on the concrete ShapedArray subclass of
     # AbstractValue that all jaxpr outvars carry — mypy's stricter view
     # of the base type doesn't see it, so we cast through ``Any``.
@@ -786,7 +1336,7 @@ def translate(
         fn=fn,
         input_shapes=tuple(in_shapes),
         output_shapes=output_shapes,
-        primitives_used=frozenset(primitives_used),
+        primitives_used=frozenset(walk.primitives_used),
         sx_inputs=tuple(ca_inputs),
         sx_outputs=tuple(ca_outputs),
     )

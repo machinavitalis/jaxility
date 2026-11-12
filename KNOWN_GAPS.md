@@ -119,6 +119,60 @@ Incompatible with embedded codegen.
 **Workaround:** fix the shape at trace time, or move the dynamic-shape
 code outside the lowered region.
 
+### Narrowing casts and integer arithmetic
+
+The lowering holds every value in double precision. A cast is lowered
+only where that reproduces JAX: a float-to-integer cast truncates toward
+zero, saturates at the type's bounds and maps NaN to 0, as XLA does.
+Refused by name instead: a float cast narrower than the trace dtype
+(`convert_element_type[float64->float32]` in a float64 trace), an integer
+cast to a narrower integer type (JAX wraps), and integer `div` (JAX rounds
+toward zero). Integer `add`/`sub`/`mul` run in double: exact below 2^53,
+and JAX's wrap-around on overflow is not reproduced.
+
+**Coverage rows:** `convert_element_type[narrowing]`, `div[integer]`.
+**Workaround:** trace at `dtype="float32"` for single-precision
+arithmetic, divide in floating point and cast the quotient, or write
+wrap-around explicitly.
+
+### Non-smooth operations that do lower
+
+`max` and `min` (`jnp.maximum`, `jnp.minimum`, `jnp.clip`) and `jnp.abs`
+lower to CasADi `fmax`/`fmin`/`fabs`, so a controller's saturation is in
+the generated C. NaN propagates and the derivative at a tie (0.5 to each
+operand) is JAX's. Inside an OCP's dynamics, cost or constraints they are
+kinks, which Newton-type solvers see as a discontinuous gradient; the
+coverage rows carry this as a known issue. The sign of a zero result from
+zeros of opposite sign follows the C library.
+
+**Coverage rows:** `max`, `min`, `jnp.abs`.
+**Workaround (inside an OCP):** a smooth approximation with a named
+sharpness factor.
+
+### `jnp.arctanh`
+
+Not lowered: XLA's `atanh` differs from C's by up to ~4e-15 relative,
+beyond the `1e-15` bar the other element-wise rows meet.
+**Workaround:** `0.5 * (jnp.log1p(x) - jnp.log1p(-x))`, which lowers.
+
+### jaxonomy systems as step functions
+
+`jaxility.lowering.discrete_step` turns a jaxonomy discrete-time block, or
+a diagram of blocks at one rate, into `step(state, *inputs, *params)` that
+`translate` lowers. It refuses, naming each case: continuous state
+(`jaxonomy[continuous-state]`), zero-crossing events
+(`jaxonomy[zero-crossing]`), more than one rate (`jaxonomy[multi-rate]`),
+an event that starts after `t = 0` (`jaxonomy[offset]`; jaxonomy's
+`UnitDelay` first updates at `t = dt`), and an update or output that reads
+the time (`jaxonomy[time-varying]`). Input shapes come from the caller
+(jaxonomy ports carry none). Parameters are fixed at their context values
+unless named in `params=`. The state is the discrete state flattened in
+`ravel_pytree` order (`DiscreteStep.unravel` maps it back).
+
+**Workaround:** lower each rate's subsystem as its own step; feed the
+time in as an input port; start the deployed loop at the first sample
+where every event is active.
+
 ---
 
 ## Template gaps

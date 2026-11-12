@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 The Jaxility Authors
+
+"""A jaxonomy discrete-time system as a pure step function.
+
+:func:`translate` takes a pure JAX function. A jaxonomy discrete block (a
+PID, a discrete LQR, a unit delay) or a diagram of them is a system with
+state, ports and periodic events, not a function. :func:`discrete_step`
+turns one into ``step(state, *inputs, *params) -> (next_state, *outputs)``,
+so the generated C is the model's own update and output, not a copy of
+them written by hand.
+
+The step is built from jaxonomy's public API only: the system's
+``periodic_events`` are applied by ``handle_discrete_update`` to a context
+built with ``create_context`` / ``with_discrete_state`` /
+``with_parameter``, with the inputs held by ``InputPort.fixed`` and the
+outputs read by ``OutputPort.eval``. That is the update a jaxonomy
+simulation applies at each sample time ``t[n]``::
+
+    x[n+1] = f(t[n], x[n], u[n])
+    y[n]   = g(t[n], x[n], u[n])     # the sample held until t[n+1]
+
+What is refused, and why, is in ``KNOWN_GAPS.md`` ("jaxonomy systems as
+step functions"): continuous state, zero-crossing events, more than one
+rate, and an update or output that reads the time.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.extend.core import ClosedJaxpr, Jaxpr, Literal, Var
+from jax.flatten_util import ravel_pytree
+
+from ..errors import CoverageError
+
+
+@dataclass(frozen=True)
+class DiscreteStep:
+    """A discrete-time jaxonomy system as a pure step function.
+
+    ``fn(state, *inputs, *params)`` returns ``(next_state, *outputs)``:
+    ``state`` is the system's discrete state flattened to one vector (in
+    :func:`jax.flatten_util.ravel_pytree` order; :attr:`unravel` maps it
+    back), ``inputs`` are the system's input ports in order, ``params`` the
+    parameters named in :attr:`param_names`, and ``outputs`` the output
+    ports in order, as held from this sample to the next.
+    """
+
+    fn: Callable[..., tuple[Any, ...]]
+    """The step function; pass it to :func:`jaxility.lowering.translate`."""
+
+    in_shapes: tuple[tuple[int, ...], ...]
+    """``(state, *inputs, *params)`` shapes, ready for ``translate``."""
+
+    initial_state: np.ndarray
+    """The flattened discrete state of the context the step was built from."""
+
+    unravel: Callable[[Any], Any]
+    """Maps a flat state vector back to jaxonomy's discrete-state pytree."""
+
+    period: float | None
+    """The one sample period of the system's periodic events; ``None`` when
+    it has none (a stateless, purely combinational system)."""
+
+    param_names: tuple[str, ...]
+    """Parameters taken as step arguments; every other parameter is fixed at
+    its value in the context."""
+
+    param_values: tuple[np.ndarray, ...]
+    """The context's values of :attr:`param_names`, in order."""
+
+
+def _refuse(message: str, op: str, suggestion: str) -> CoverageError:
+    return CoverageError(
+        message,
+        op=op,
+        dtype="float64",
+        target_family="host",
+        suggestion=suggestion
+        + " See KNOWN_GAPS.md, 'jaxonomy systems as step functions'.",
+    )
+
+
+def _live_invars(jaxpr: Jaxpr, live_out: list[bool]) -> list[bool]:
+    """Which of ``jaxpr``'s inputs the live outputs depend on.
+
+    Follows ``jit`` bodies and the selected branch of a ``cond`` whose index
+    is a literal (how jaxonomy gates an active event); any other equation
+    counts all its operands as used.
+    """
+    live = {
+        v for v, keep in zip(jaxpr.outvars, live_out) if keep and isinstance(v, Var)
+    }
+    for eqn in reversed(jaxpr.eqns):
+        outs = [isinstance(v, Var) and v in live for v in eqn.outvars]
+        if not any(outs):
+            continue
+        name = eqn.primitive.name
+        if name in ("pjit", "jit"):
+            ins = _live_invars(eqn.params["jaxpr"].jaxpr, outs)
+        elif name == "cond" and isinstance(eqn.invars[0], Literal):
+            branches: tuple[ClosedJaxpr, ...] = eqn.params["branches"]
+            index = int(np.clip(int(eqn.invars[0].val), 0, len(branches) - 1))
+            ins = [False, *_live_invars(branches[index].jaxpr, outs)]
+        else:
+            ins = [True] * len(eqn.invars)
+        for v, keep in zip(eqn.invars, ins):
+            if keep and isinstance(v, Var):
+                live.add(v)
+    return [v in live for v in jaxpr.invars]
+
+
+def discrete_step(
+    system: Any,
+    *,
+    input_shapes: tuple[tuple[int, ...], ...],
+    context: Any = None,
+    params: tuple[str, ...] = (),
+) -> DiscreteStep:
+    """Turn a jaxonomy discrete-time system into a pure step function.
+
+    Args
+    ----
+    system
+        A jaxonomy ``LeafSystem`` with discrete state (``PIDController2DOF``,
+        ``DiscreteTimeLinearQuadraticRegulator``, ...) or a ``Diagram`` whose
+        blocks update at one rate. Its input ports are the step's inputs, its
+        output ports the step's outputs.
+    input_shapes
+        The shape of each input port, in port order (jaxonomy ports carry
+        no static shape).
+    context
+        The context whose parameter values and discrete state the step uses;
+        defaults to ``system.create_context()``.
+    params
+        Names of dynamic parameters to take as step arguments (after the
+        inputs) rather than fix at their context values, so the generated C
+        takes them at run time (gains, say).
+
+    Returns
+    -------
+    DiscreteStep
+        ``translate(step.fn, in_shapes=step.in_shapes)`` lowers it.
+
+    Raises
+    ------
+    CoverageError
+        The system is not a jaxonomy system; it has continuous state or
+        zero-crossing events; its periodic events run at more than one rate
+        or start after t = 0; its update or outputs read the time; or
+        ``input_shapes`` does not match its input ports.
+    """
+    for attr in ("create_context", "periodic_events", "handle_discrete_update"):
+        # On the type: ``periodic_events`` needs the context built first.
+        if not hasattr(type(system), attr):
+            raise _refuse(
+                f"{type(system).__name__} is not a jaxonomy system",
+                "jaxonomy-system",
+                "pass a jaxonomy LeafSystem or Diagram.",
+            )
+    name = getattr(system, "name", type(system).__name__)
+    n_inputs = len(system.input_ports)
+    if len(input_shapes) != n_inputs:
+        raise _refuse(
+            f"{name!r} has {n_inputs} input ports, got {len(input_shapes)} "
+            "input shapes",
+            "jaxonomy[input-shapes]",
+            "give one shape per input port, in port order.",
+        )
+    if context is None:
+        # A diagram's exported inputs are unconnected; hold them while the
+        # context (and the dependency graph the events need) is built.
+        with ExitStack() as stack:
+            for port, shape in zip(system.input_ports, input_shapes):
+                stack.enter_context(port.fixed(jnp.zeros(shape)))
+            context = system.create_context()
+    ctx = context
+
+    continuous, _ = ravel_pytree(ctx.continuous_state)
+    if continuous.size:
+        raise _refuse(
+            f"{name!r} has continuous state; a step function is discrete-time",
+            "jaxonomy[continuous-state]",
+            "discretise the dynamics into a discrete block (or lower the "
+            "continuous dynamics as an OCP model with translate()).",
+        )
+    if system.zero_crossing_events.num_events:
+        raise _refuse(
+            f"{name!r} has zero-crossing events, which fire between samples",
+            "jaxonomy[zero-crossing]",
+            "express the switching as a discrete update at the sample rate.",
+        )
+    events = system.periodic_events
+    timings = {
+        (float(e.event_data.period), float(e.event_data.offset)) for e in events.events
+    }
+    if len({period for period, _ in timings}) > 1:
+        raise _refuse(
+            f"{name!r} updates at more than one rate: (period, offset) pairs "
+            f"{sorted(timings)}",
+            "jaxonomy[multi-rate]",
+            "lower each rate's subsystem as its own step function.",
+        )
+    if any(offset != 0.0 for _, offset in timings):
+        raise _refuse(
+            f"{name!r} has a periodic event offset from t = 0 (jaxonomy's "
+            f"UnitDelay updates first at t = dt): (period, offset) pairs "
+            f"{sorted(timings)}. A step function applies every event at every "
+            "sample, so its first samples would differ from the simulation",
+            "jaxonomy[offset]",
+            "use blocks whose events start at t = 0, or start the deployed loop "
+            "at the first sample where every event is active.",
+        )
+    period = next(iter(timings))[0] if timings else None
+
+    raveled, unravel = ravel_pytree(ctx.discrete_state)
+    flat_state = np.asarray(raveled, dtype=np.float64)
+    param_values = tuple(np.asarray(ctx.parameters[p]) for p in params)
+    active = events.mark_all_active()
+
+    def step_at(time: Any, state: Any, *args: Any) -> tuple[Any, ...]:
+        inputs, values = args[:n_inputs], args[n_inputs:]
+        c = ctx.with_time(time).with_discrete_state(unravel(state))
+        for p, value in zip(params, values):
+            c = c.with_parameter(p, value)
+        with ExitStack() as stack:
+            for port, value in zip(system.input_ports, inputs):
+                stack.enter_context(port.fixed(value))
+            c = system.handle_discrete_update(active, c)
+            outputs = tuple(port.eval(c) for port in system.output_ports)
+        return (ravel_pytree(c.discrete_state)[0], *outputs)
+
+    sample = [jnp.zeros(flat_state.shape), *(jnp.zeros(s) for s in input_shapes)]
+    sample += [jnp.asarray(v, dtype=jnp.float64) for v in param_values]
+    closed = jax.make_jaxpr(step_at)(jnp.asarray(0.0), *sample)
+    if _live_invars(closed.jaxpr, [True] * len(closed.jaxpr.outvars))[0]:
+        raise _refuse(
+            f"{name!r} reads the time in its update or outputs",
+            "jaxonomy[time-varying]",
+            "a step function has no clock; feed the time in as an input port.",
+        )
+
+    time0 = ctx.time
+
+    def fn(state: Any, *args: Any) -> tuple[Any, ...]:
+        return step_at(time0, state, *args)
+
+    return DiscreteStep(
+        fn=fn,
+        in_shapes=(
+            tuple(flat_state.shape),
+            *(tuple(s) for s in input_shapes),
+            *(tuple(v.shape) for v in param_values),
+        ),
+        initial_state=flat_state,
+        unravel=unravel,
+        period=period,
+        param_names=tuple(params),
+        param_values=param_values,
+    )

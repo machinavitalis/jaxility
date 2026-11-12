@@ -20,6 +20,11 @@ get specific carrier fields when their first callsite lands.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .lowering.jax_to_casadi import UnsupportedOp
+
 
 class JaxilityError(Exception):
     """Base for all Jaxility library errors (PATTERNS §6.1).
@@ -65,6 +70,13 @@ class CoverageError(JaxilityError):
     suggestion: str
     """A documented hint: a smoothing approximation, a different template, or "wait"."""
 
+    unsupported: tuple[UnsupportedOp, ...]
+    """When :func:`jaxility.lowering.translate` refuses a function: every
+    operation in it that does not lower, in program order, each with its
+    source line and suggestion (``op`` / ``suggestion`` above describe the
+    first). The same records :func:`jaxility.lowering.find_unsupported`
+    returns. Empty when the error comes from elsewhere."""
+
     def __init__(
         self,
         message: str,
@@ -73,12 +85,14 @@ class CoverageError(JaxilityError):
         dtype: str,
         target_family: str,
         suggestion: str,
+        unsupported: tuple[UnsupportedOp, ...] = (),
     ) -> None:
         super().__init__(message)
         self.op = op
         self.dtype = dtype
         self.target_family = target_family
         self.suggestion = suggestion
+        self.unsupported = unsupported
 
     def __str__(self) -> str:  # pragma: no cover - trivial passthrough
         return (

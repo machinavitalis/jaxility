@@ -220,13 +220,15 @@ of its fixed-size SQP graph.
 | Category | Primitives | Status |
 |---|---|---|
 | Arithmetic | `add`, `sub`, `mul`, `div`, `neg`, `integer_pow`, `pow` | ✅ |
-| Transcendentals | `jnp.sin`, `jnp.cos`, `jnp.tan`, `jnp.exp`, `jnp.log`, `jnp.sqrt` | ✅ |
+| Transcendentals | `jnp.sin`, `jnp.cos`, `jnp.tan`, `jnp.exp`, `jnp.log`, `jnp.sqrt`, `jnp.tanh`, `sinh`, `cosh`, `arcsin`, `arccos`, `arctan`, `arctan2`, `arcsinh`, `arccosh`, `log1p`, `expm1`, `jax.nn.sigmoid` | ✅ |
+| Saturation | `max` / `min` (`jnp.maximum`, `jnp.minimum`, `jnp.clip`), `jnp.abs` | ✅ |
 | Linear algebra | `dot_general` (matmul + tensor contractions) | ✅ |
 | Indexing (compile-time) | `slice`, `dynamic_slice` with literal start indices, rank ≤ 2 | ✅ |
-| Shape ops | `broadcast_in_dim`, `squeeze`, `concatenate`, `reshape`, `transpose`, `convert_element_type` | ✅ |
-| Control flow | `select_n` / `jnp.where` over a **literal** predicate; `jit` (transparent recursion) | ✅ |
+| Shape ops | `broadcast_in_dim`, `squeeze`, `concatenate`, `reshape`, `split`, `transpose` | ✅ |
+| Casts | `convert_element_type`: float → int truncates and saturates like XLA; narrowing casts refused | ✅ |
+| Control flow | `select_n` / `jnp.where` over a **literal** predicate; `lax.cond` with a constant index; `jit` (transparent recursion) | ✅ |
 | Non-smooth control flow | `lax.cond[traced]`, `jnp.where[traced]`, `lax.while_loop`, `lax.scan`, `dynamic_slice[traced]`, `dynamic_update_slice` | ❌ |
-| Saturation / min / max / abs / sign / step | — | ❌ non-smooth; use sigmoid / softplus |
+| Sign / step / floor / reductions | — | ❌ no handler; `find_unsupported(fn, in_shapes=...)` lists every one |
 
 Authoritative list: `jaxility.lowering.coverage.COVERAGE_TABLE` and the
 `@_register` decorators in `jaxility/lowering/jax_to_casadi.py`.

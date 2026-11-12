@@ -51,12 +51,47 @@ at trace time — there is no silent fallback (invariant 7).
 **Supported at float64 on `mock-cortex-a` (and the mirroring mock
 float32 / cortex-m rows):**
 
-- Arithmetic: `add`, `sub`, `mul`, `div`, `pow`.
+- Arithmetic: `add`, `sub`, `mul`, `div`, `pow`, `jnp.square`.
 - Transcendentals: `jnp.sin`, `jnp.cos`, `jnp.tan`, `jnp.exp`,
-  `jnp.log`, `jnp.sqrt`.
+  `jnp.log`, `jnp.sqrt`, `jnp.tanh`, `jnp.sinh`, `jnp.cosh`,
+  `jnp.arcsin`, `jnp.arccos`, `jnp.arctan`, `jnp.arctan2`,
+  `jnp.arcsinh`, `jnp.arccosh`, `jnp.log1p`, `jnp.expm1`,
+  `jax.nn.sigmoid` — each within `1e-15` relative of JAX
+  (`test/unit/test_coverage_report.py`).
+- Saturation: `max` / `min` (`jnp.maximum`, `jnp.minimum`, `jnp.clip`)
+  and `jnp.abs`. They match JAX on either side of each bound and at it,
+  on NaN, infinities and signed zeros, with JAX's derivative at a tie,
+  and a saturated controller's compiled C holds its limit
+  (`test/unit/test_lowering_saturation.py`).
+- Casts: float to integer truncates toward zero, saturates and maps NaN
+  to 0 as XLA does; float to bool, widening casts and casts of constants
+  match JAX exactly; a cast that would round or wrap is refused by name
+  (`test/unit/test_lowering_casts.py`).
 - Linear algebra: `matmul`.
-- Indexing: `slice[static]`, `dynamic_slice[static]`.
-- Control: `jnp.where[static]` (predicate is a compile-time constant).
+- Indexing: `slice[static]`, `dynamic_slice[static]`, `split`.
+- Shapes: `reshape` in JAX's row-major order; every handler's result is
+  checked against its JAX shape, and a mismatch is refused
+  (`test/unit/test_lowering_casts.py`).
+- Control: `jnp.where[static]` (predicate is a compile-time constant,
+  element-wise for a constant mask) and `lax.cond[static]` (a branch
+  index known at trace time).
+
+**One attempt names every unsupported operation.** When `translate`
+refuses a function, its `CoverageError` lists every operation that does
+not lower, with a count and the source line JAX recorded for each, in
+`CoverageError.unsupported`; `jaxility.lowering.find_unsupported` returns
+the same list without building (`test/unit/test_coverage_report.py`).
+
+**jaxonomy discrete controllers lower.**
+`jaxility.lowering.discrete_step(system, input_shapes=...)` turns a
+jaxonomy discrete-time block, or a one-rate diagram of them, into a pure
+`step(state, *inputs, *params)` built from jaxonomy's public API, which
+`translate` lowers. A `PIDController2DOF`, plain and saturated with
+anti-windup, matches a jaxonomy simulation sample for sample to `1e-12`
+through CasADi and through its compiled C, and a PID → gain →
+zero-order-hold diagram does through CasADi
+(`test/unit/test_discrete_step.py`). What it refuses is in
+`KNOWN_GAPS.md`.
 
 The lowering attaches an `implementation_hint`, a numerical-grade
 label (`ulp-bounded`, `approximate`), and a per-op `suggestion`

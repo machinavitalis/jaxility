@@ -21,9 +21,12 @@ from .coverage import (
     coverage_markdown,
     lookup,
 )
+from .discrete import DiscreteStep, discrete_step
 from .jax_to_casadi import (
     JAX_TO_CASADI_SCHEMA_V0,
     CasadiFunction,
+    UnsupportedOp,
+    find_unsupported,
     translate,
 )
 from .pinocchio_rbd import generate_dynamics
@@ -33,11 +36,15 @@ __all__ = [
     "COVERAGE_TABLE",
     "CasadiFunction",
     "CoverageEntry",
+    "DiscreteStep",
     "JAX_TO_CASADI_SCHEMA_V0",
     "OcpTemplateSpec",
+    "UnsupportedOp",
     "assert_supported",
     "build_ocp",
     "coverage_markdown",
+    "discrete_step",
+    "find_unsupported",
     "generate_dynamics",
     "lookup",
     "translate",

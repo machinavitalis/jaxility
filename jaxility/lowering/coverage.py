@@ -105,6 +105,19 @@ _SUPPORTED_OPS_SMOOTH = (
     "jnp.exp",
     "jnp.log",
     "jnp.sqrt",
+    "jnp.tanh",
+    "jnp.sinh",
+    "jnp.cosh",
+    "jnp.arcsin",
+    "jnp.arccos",
+    "jnp.arctan",
+    "jnp.arctan2",
+    "jnp.arcsinh",
+    "jnp.arccosh",
+    "jnp.log1p",
+    "jnp.expm1",
+    "jnp.square",
+    "jax.nn.sigmoid",
     "matmul",
     "slice[static]",
     "dynamic_slice[static]",
@@ -126,17 +139,77 @@ _DTYPE_GRADE: dict[tuple[str, str], NumericalGrade] = {
 
 
 def _supported_entry(
-    op: str, target_family: str, dtype: str, grade: NumericalGrade
+    op: str,
+    target_family: str,
+    dtype: str,
+    grade: NumericalGrade,
+    *,
+    hint: str | None = None,
+    known_issues: tuple[str, ...] = (),
 ) -> CoverageEntry:
     return CoverageEntry(
         op_name=op,
         dtype=dtype,  # type: ignore[arg-type]
         target_family=target_family,
         supported=True,
-        implementation_hint=(f"mock pipeline: pass-through to source JAX at {dtype}."),
+        implementation_hint=hint
+        or f"mock pipeline: pass-through to source JAX at {dtype}.",
         grade=grade,
+        known_issues=known_issues,
         suggestion=(f"{op} is supported at {dtype} on {target_family}; no action."),
     )
+
+
+_NON_SMOOTH = (
+    "non-smooth: inside an OCP's dynamics, cost or constraints the kink "
+    "is a discontinuous gradient to a Newton-type solver."
+)
+
+_SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
+    # op -> (implementation hint, known issues)
+    "max": (
+        "CasADi fmax with a NaN guard; jnp.maximum and the lower bound of "
+        "jnp.clip trace to it. NaN propagates as in JAX, and the derivative "
+        "at a tie is 0.5 to each operand, as in JAX.",
+        (
+            _NON_SMOOTH,
+            "the sign of a zero result from zeros of opposite sign follows the "
+            "C library's fmax.",
+        ),
+    ),
+    "min": (
+        "CasADi fmin with a NaN guard; jnp.minimum and the upper bound of "
+        "jnp.clip trace to it. NaN propagates as in JAX, and the derivative "
+        "at a tie is 0.5 to each operand, as in JAX.",
+        (
+            _NON_SMOOTH,
+            "the sign of a zero result from zeros of opposite sign follows the "
+            "C library's fmin.",
+        ),
+    ),
+    "jnp.abs": (
+        "CasADi fabs; the derivative at 0 is 0, as in JAX.",
+        (_NON_SMOOTH,),
+    ),
+    "convert_element_type[float->int]": (
+        "truncate toward zero, saturate at the integer type's bounds, NaN -> 0 "
+        "(XLA's conversion), held in double.",
+        ("the derivative through the cast is 0, as in JAX.",),
+    ),
+    "convert_element_type[float->bool]": ("x != 0, held in double as 0 or 1.", ()),
+    "lax.cond[static]": (
+        "a lax.cond / lax.switch whose branch index is known at trace time "
+        "folds to the selected branch, which is lowered on its own.",
+        (),
+    ),
+    "split": ("static-size slices along axis 0 or 1 (jnp.split).", ()),
+    "convert_element_type[exact]": (
+        "identity: a widening float, integer or bool cast, a cast to the "
+        "same dtype, or (in a float32 trace) a cast to float32. A cast of a "
+        "constant is evaluated by JAX at translation time.",
+        (),
+    ),
+}
 
 
 def _unsupported_entry(
@@ -161,6 +234,41 @@ def _build_table() -> dict[tuple[str, str, str], CoverageEntry]:
             rows[(op, dtype, target_family)] = _supported_entry(
                 op, target_family, dtype, grade
             )
+        for op, (hint, issues) in _SPECIFIC_ROWS.items():
+            rows[(op, dtype, target_family)] = _supported_entry(
+                op, target_family, dtype, grade, hint=hint, known_issues=issues
+            )
+        rows[("convert_element_type[narrowing]", dtype, target_family)] = (
+            _unsupported_entry(
+                "convert_element_type[narrowing]",
+                target_family,
+                dtype,
+                reason=(
+                    "the lowering computes in double precision: rounding to a float "
+                    "narrower than the trace dtype, or wrapping to a narrower "
+                    "integer type, has no equivalent."
+                ),
+                suggestion=(
+                    "trace at dtype='float32' for single-precision arithmetic (the "
+                    "approximate grade), remove the cast, or write integer "
+                    "wrap-around explicitly. The error names the exact cast, e.g. "
+                    "convert_element_type[float64->float32]."
+                ),
+            )
+        )
+        rows[("div[integer]", dtype, target_family)] = _unsupported_entry(
+            "div[integer]",
+            target_family,
+            dtype,
+            reason=(
+                "integer division rounds toward zero in JAX; the lowering "
+                "divides in double precision."
+            ),
+            suggestion=(
+                "divide in floating point, or cast the quotient with "
+                ".astype(<int type>), which truncates."
+            ),
+        )
         # ``jnp.where`` is supported only over *static* predicates;
         # the lowering distinguishes by inspecting the JAX trace.
         rows[("jnp.where[static]", dtype, target_family)] = _supported_entry(

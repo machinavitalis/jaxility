@@ -12,6 +12,25 @@ live in commits, not here.
 
 ## [Unreleased]
 
+### Lowering
+
+- **Saturation lowers.** `max` / `min` (`jnp.maximum`, `jnp.minimum`,
+  `jnp.clip`) and `jnp.abs` translate to CasADi `fmax` / `fmin` / `fabs`,
+  so a controller's limits are in the generated C. NaN, signed zeros and
+  the derivative at a tie match JAX.
+- **More element-wise ops.** `jnp.tanh`, `sinh`, `cosh`, `arcsin`,
+  `arccos`, `arctan`, `arctan2`, `arcsinh`, `arccosh`, `log1p`, `expm1`,
+  `square` and `jax.nn.sigmoid` lower, each within `1e-15` of JAX; so do
+  `jnp.split` and a `lax.cond` / `lax.switch` with a constant index.
+- **Every unsupported op in one error.** `CoverageError.unsupported` lists
+  each operation `translate` cannot lower as an `UnsupportedOp`, with its
+  source line; `jaxility.lowering.find_unsupported` returns the same list
+  without building.
+- **jaxonomy controllers as step functions.**
+  `jaxility.lowering.discrete_step` turns a jaxonomy discrete block or a
+  one-rate discrete diagram into `step(state, *inputs, *params)` for
+  `translate`, matching a jaxonomy simulation sample for sample.
+
 ### Equivalence
 
 - **Translation-validation report.** `jaxility.testing.validate_translation`
@@ -37,6 +56,15 @@ live in commits, not here.
   (`blake2b-256` available as a fallback). Hashes of existing manifests
   and target profiles are unchanged.
 
+### Changed
+
+- **Casts follow JAX.** A float-to-integer cast truncates, saturates and
+  maps NaN to 0 instead of passing the value through; a narrowing float
+  cast, a narrowing integer cast and integer `div` raise `CoverageError`.
+- **Shapes follow JAX.** `reshape` is row-major (rank-2 reshapes were
+  column-major); a squeezed row and a size-1 broadcast keep their JAX
+  shape; a handler result with the wrong shape, or a handler that fails,
+  raises `CoverageError` rather than a bare `ValueError` / `RuntimeError`.
 ## [1.1.0] - 2026-07-22
 
 The generator release: rigid-body dynamics compiled from a robot description
