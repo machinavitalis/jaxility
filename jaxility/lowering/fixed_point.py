@@ -2080,6 +2080,9 @@ def _emit_c(
         "",
         "#include <stdint.h>",
         "",
+        "/* The step function's prototype (it has external linkage). */",
+        f"{signature};",
+        "",
     ]
     helpers = _c_helpers(w)
     helper_text = [helpers[h] for h in _HELPER_ORDER if h in em.used]

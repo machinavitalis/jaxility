@@ -44,8 +44,10 @@ from .builder_deps import (
     toolchain_file_for_target,
 )
 from .builder_function import (
+    FixedPointBuild,
     FunctionBuild,
     HostFunction,
+    build_fixed_point,
     build_function,
     build_host,
 )
@@ -60,6 +62,7 @@ __all__ = [
     "CrossBuiltDeps",
     "CrossCompilePlan",
     "DepBuildPlan",
+    "FixedPointBuild",
     "FunctionBuild",
     "HostFunction",
     "ProjectExport",
@@ -69,6 +72,7 @@ __all__ = [
     "blasfeo_target_for_family",
     "build",
     "build_cross_deps",
+    "build_fixed_point",
     "build_function",
     "build_host",
     "build_tunable",

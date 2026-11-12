@@ -33,7 +33,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -175,6 +175,8 @@ class FunctionBuild:
     artifact: Artifact
     manifest: Manifest
     manifest_path: Path
+    static_check: Any = None
+    """The :class:`~jaxility.lowering.StaticCheckReport`, when one ran."""
 
     def load(self) -> HostFunction:
         """Load the compiled C (host builds only).
@@ -201,6 +203,120 @@ class FunctionBuild:
         )
 
 
+def _compile(
+    c_path: Path, name: str, resolved: Target, out: Path, timeout_s: float
+) -> tuple[Path, str]:
+    """Compile ``c_path`` for ``resolved``; return ``(artifact, flags)``."""
+    from .builder_cross import execute_cross_compile, plan_cross_compile
+
+    if is_host(resolved):
+        ext = "dylib" if sys.platform == "darwin" else "so"
+        artifact_path = out / f"lib{name}.{ext}"
+        argv = [
+            resolved.toolchain.detect_command[0],
+            *HOST_CFLAGS,
+            str(c_path),
+            "-o",
+            str(artifact_path),
+            "-lm",
+        ]
+        done = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout_s, check=False
+        )
+        if done.returncode != 0:
+            raise ToolchainError(
+                f"host compile of {c_path.name} failed ({done.returncode}):\n"
+                f"{done.stderr[-2000:]}"
+            )
+        return artifact_path, " ".join(HOST_CFLAGS)
+    suffix = ".o" if is_bare_metal(resolved) else ".so"
+    stem = name if is_bare_metal(resolved) else f"lib{name}"
+    plan = plan_cross_compile(
+        target=resolved,
+        c_source_dir=out,
+        output_path=out / f"{stem}{suffix}",
+        model_name=name,
+    )
+    artifact_path = execute_cross_compile(plan, timeout_s=timeout_s)
+    flags = " ".join(plan.compiler_argv[1:]).replace(str(out) + "/", "")
+    return artifact_path, flags
+
+
+def _check(
+    c_path: Path,
+    out: Path,
+    static_check: bool,
+    justifications: Mapping[str, str] | None,
+) -> Any:
+    """Run the static checks a build asked for; fail on an unjustified finding."""
+    if not static_check:
+        return None
+    from .lowering.static_check import check_generated_c
+
+    report = check_generated_c(
+        c_path,
+        include_dirs=(out,),
+        justifications=justifications,
+    )
+    report.assert_clean()
+    return report
+
+
+def _attest(
+    *,
+    name: str,
+    resolved: Target,
+    version: str,
+    c_path: Path,
+    artifact_path: Path,
+    flags: str,
+    out: Path,
+    versions: dict[str, str],
+    source_attestation_handle: bytes,
+    build_timestamp_utc: int | None,
+) -> tuple[Artifact, Manifest, Path]:
+    payload = artifact_path.read_bytes()
+    manifest = Manifest(
+        schema_version=SCHEMA_VERSION_V0,
+        source_attestation_handle=source_attestation_handle,
+        toolchain_versions={resolved.toolchain.name: version, **versions},
+        target_profile_hash=resolved.hash,
+        artifact_content_hash=blake3.blake3(payload).digest(),
+        build_timestamp_utc=(
+            build_timestamp_utc
+            if build_timestamp_utc is not None
+            else int(time.time() * 1_000_000)
+        ),
+    )
+    log = (
+        BuildLogEntry(
+            offset_us=0,
+            stage="compile",
+            level="info",
+            message=f"built {name} for {resolved.name} with "
+            f"{resolved.toolchain.name} {version}",
+            detail={"flags": flags, "c_source": c_path.name},
+        ),
+    )
+    artifact = Artifact.build(
+        payload=payload,
+        source_manifest_hash=manifest.content_hash(),
+        target_profile_hash=resolved.hash,
+        build_log=log,
+    )
+    manifest_path = out / "manifest.json"
+    manifest_path.write_text(manifest.model_dump_json(indent=2) + "\n")
+    return artifact, manifest, manifest_path
+
+
+def _toolchain(resolved: Target) -> str:
+    from .builder_cross import verify_toolchain_installed
+
+    if is_host(resolved):
+        return _host_compiler_version(resolved)
+    return verify_toolchain_installed(resolved)
+
+
 def build_function(
     fn: CasadiFunction | DiscreteStep | Callable[..., Any],
     *,
@@ -211,6 +327,8 @@ def build_function(
     source_attestation_handle: bytes = DEFAULT_HANDLE,
     build_timestamp_utc: int | None = None,
     extra_toolchain_versions: dict[str, str] | None = None,
+    static_check: bool = False,
+    justifications: Mapping[str, str] | None = None,
     timeout_s: float = 120.0,
 ) -> FunctionBuild:
     """Generate, compile and attest a lowered function for ``target``.
@@ -235,8 +353,14 @@ def build_function(
     build_timestamp_utc
         Manifest timestamp override (excluded from the content hash).
     extra_toolchain_versions
-        Entries merged into the manifest's ``toolchain_versions`` (a fixed-
-        point format, a static-check result, ...).
+        Entries merged into the manifest's ``toolchain_versions``.
+    static_check
+        Run :func:`jaxility.lowering.check_generated_c` on the generated C
+        before compiling: every checker's name and version and every
+        finding go into the manifest, and an unjustified finding fails the
+        build.
+    justifications
+        Finding key (or rule) -> justification, for ``static_check``.
     timeout_s
         Compiler timeout.
 
@@ -248,17 +372,13 @@ def build_function(
     ------
     ToolchainError
         The target's compiler is missing (the message names the pinned
-        version and where to get it) or the compile fails.
+        version and where to get it), the compile fails, or a static check
+        finds something unjustified.
     TargetError
         A mock target, or a JAX function without ``in_shapes``.
     CoverageError
         The function does not lower.
     """
-    from .builder_cross import (
-        execute_cross_compile,
-        plan_cross_compile,
-        verify_toolchain_installed,
-    )
     from .manifest.toolchain_detect import detect_casadi_version
 
     resolved = resolve_target(target)
@@ -266,81 +386,26 @@ def build_function(
         raise TargetError(f"{resolved.name!r} is a mock profile; it builds nothing.")
     cf = _as_casadi(fn, in_shapes=in_shapes, name=name, target_family=resolved.family)
     out = Path(out_dir)
-    if is_host(resolved):
-        version = _host_compiler_version(resolved)
-    else:
-        version = verify_toolchain_installed(resolved)
+    version = _toolchain(resolved)
     c_path = generate_c(cf, out)
-
-    if is_host(resolved):
-        ext = "dylib" if sys.platform == "darwin" else "so"
-        artifact_path = out / f"lib{cf.name}.{ext}"
-        argv = [
-            resolved.toolchain.detect_command[0],
-            *HOST_CFLAGS,
-            str(c_path),
-            "-o",
-            str(artifact_path),
-            "-lm",
-        ]
-        done = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout_s, check=False
-        )
-        if done.returncode != 0:
-            raise ToolchainError(
-                f"host compile of {c_path.name} failed ({done.returncode}):\n"
-                f"{done.stderr[-2000:]}"
-            )
-        flags = " ".join(HOST_CFLAGS)
-    else:
-        suffix = ".o" if is_bare_metal(resolved) else ".so"
-        stem = cf.name if is_bare_metal(resolved) else f"lib{cf.name}"
-        plan = plan_cross_compile(
-            target=resolved,
-            c_source_dir=out,
-            output_path=out / f"{stem}{suffix}",
-            model_name=cf.name,
-        )
-        artifact_path = execute_cross_compile(plan, timeout_s=timeout_s)
-        flags = " ".join(plan.compiler_argv[1:])
-        flags = flags.replace(str(out) + "/", "")
-
-    payload = artifact_path.read_bytes()
-    toolchain_versions = {
-        resolved.toolchain.name: version,
-        "casadi": detect_casadi_version(),
-        **(extra_toolchain_versions or {}),
-    }
-    manifest = Manifest(
-        schema_version=SCHEMA_VERSION_V0,
+    report = _check(c_path, out, static_check, justifications)
+    artifact_path, flags = _compile(c_path, cf.name, resolved, out, timeout_s)
+    artifact, manifest, manifest_path = _attest(
+        name=cf.name,
+        resolved=resolved,
+        version=version,
+        c_path=c_path,
+        artifact_path=artifact_path,
+        flags=flags,
+        out=out,
+        versions={
+            "casadi": detect_casadi_version(),
+            **(report.manifest_entries() if report is not None else {}),
+            **(extra_toolchain_versions or {}),
+        },
         source_attestation_handle=source_attestation_handle,
-        toolchain_versions=toolchain_versions,
-        target_profile_hash=resolved.hash,
-        artifact_content_hash=blake3.blake3(payload).digest(),
-        build_timestamp_utc=(
-            build_timestamp_utc
-            if build_timestamp_utc is not None
-            else int(time.time() * 1_000_000)
-        ),
+        build_timestamp_utc=build_timestamp_utc,
     )
-    log = (
-        BuildLogEntry(
-            offset_us=0,
-            stage="compile",
-            level="info",
-            message=f"built {cf.name} for {resolved.name} with "
-            f"{resolved.toolchain.name} {version}",
-            detail={"flags": flags, "c_source": c_path.name},
-        ),
-    )
-    artifact = Artifact.build(
-        payload=payload,
-        source_manifest_hash=manifest.content_hash(),
-        target_profile_hash=resolved.hash,
-        build_log=log,
-    )
-    manifest_path = out / "manifest.json"
-    manifest_path.write_text(manifest.model_dump_json(indent=2) + "\n")
     return FunctionBuild(
         function=cf,
         target=resolved,
@@ -349,6 +414,77 @@ def build_function(
         artifact=artifact,
         manifest=manifest,
         manifest_path=manifest_path,
+        static_check=report,
+    )
+
+
+@dataclass(frozen=True)
+class FixedPointBuild:
+    """A fixed-point controller built for a target (see :func:`build_fixed_point`)."""
+
+    controller: Any
+    """The :class:`~jaxility.lowering.FixedPointController`."""
+    target: Target
+    c_path: Path
+    artifact_path: Path
+    artifact: Artifact
+    manifest: Manifest
+    manifest_path: Path
+    static_check: Any = None
+
+
+def build_fixed_point(
+    controller: Any,
+    *,
+    target: str | Target = "host",
+    out_dir: Path | str,
+    source_attestation_handle: bytes = DEFAULT_HANDLE,
+    build_timestamp_utc: int | None = None,
+    static_check: bool = False,
+    justifications: Mapping[str, str] | None = None,
+    timeout_s: float = 120.0,
+) -> FixedPointBuild:
+    """Compile and attest a :func:`~jaxility.lowering.to_fixed_point` controller.
+
+    Writes its integer-only C as ``<name>.c``, compiles it as
+    :func:`build_function` does, and records every signal's Q format (with
+    the word length, rounding and overflow) in the manifest
+    (``fixed-point:<signal>``), plus the static checks when asked.
+    """
+    resolved = resolve_target(target)
+    if is_mock(resolved):
+        raise TargetError(f"{resolved.name!r} is a mock profile; it builds nothing.")
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    version = _toolchain(resolved)
+    c_path = out / f"{controller.name}.c"
+    c_path.write_text(controller.c_source)
+    report = _check(c_path, out, static_check, justifications)
+    artifact_path, flags = _compile(c_path, controller.name, resolved, out, timeout_s)
+    artifact, manifest, manifest_path = _attest(
+        name=controller.name,
+        resolved=resolved,
+        version=version,
+        c_path=c_path,
+        artifact_path=artifact_path,
+        flags=flags,
+        out=out,
+        versions={
+            **controller.manifest_entries(),
+            **(report.manifest_entries() if report is not None else {}),
+        },
+        source_attestation_handle=source_attestation_handle,
+        build_timestamp_utc=build_timestamp_utc,
+    )
+    return FixedPointBuild(
+        controller=controller,
+        target=resolved,
+        c_path=c_path,
+        artifact_path=artifact_path,
+        artifact=artifact,
+        manifest=manifest,
+        manifest_path=manifest_path,
+        static_check=report,
     )
 
 
@@ -370,8 +506,10 @@ def build_host(
 
 __all__ = [
     "DEFAULT_HANDLE",
+    "FixedPointBuild",
     "FunctionBuild",
     "HostFunction",
+    "build_fixed_point",
     "build_function",
     "build_host",
     "generate_c",
