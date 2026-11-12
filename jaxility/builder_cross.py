@@ -119,7 +119,9 @@ _FAMILY_CFLAGS: dict[str, tuple[str, ...]] = {
     # M-profile (bare-metal; -c → relocatable .o; no -shared / -fPIC).
     # Linker scripts, startup files, and reset vectors are the runtime's
     # job (T-032 / T-052 territory). The cross-compile here produces an
-    # *object* file that the runtime project links into its final ELF.
+    # *object* file that the runtime project links into its final ELF:
+    # each source compiles to its own object (GCC refuses ``-c -o`` with
+    # several inputs), then a partial link (``-r``) joins them into one.
     # ------------------------------------------------------------------
     "cortex-m4": (
         "-mcpu=cortex-m4",
@@ -164,6 +166,38 @@ _FAMILY_CFLAGS: dict[str, tuple[str, ...]] = {
         "-Wno-unused-parameter",
     ),
 }
+
+
+def _is_bare_metal(target: Target) -> bool:
+    """Whether ``target`` runs without an OS (no MMU): Cortex-M and the
+    Ethos-U hosts. Such a target gets relocatable objects, not a shared
+    object, and has no acados runtime yet."""
+    return not target.memory.has_mmu
+
+
+_BARE_METAL_OCP_GAP = "OCP controllers on bare-metal Cortex-M"
+"""The ``KNOWN_GAPS.md`` section an OCP refusal for a bare-metal target names."""
+
+
+def _bare_metal_ocp_refusal(target: Target, detail: str) -> TargetError:
+    return TargetError(
+        f"an OCP controller cannot be built for bare-metal target "
+        f"{target.name!r}: it links the acados, HPIPM and BLASFEO libraries, "
+        "and no bare-metal (arm-none-eabi) build of them exists yet."
+        f"{' ' + detail if detail else ''} Refused before compiling; see "
+        "KNOWN_GAPS.md, "
+        f"'{_BARE_METAL_OCP_GAP}'. Code that needs no acados runtime (a "
+        "translated control law's generated C, say) cross-compiles for this "
+        "target through plan_cross_compile."
+    )
+
+
+_ACADOS_GLUE_PREFIXES = ("acados_solver_", "acados_sim_solver_")
+"""acados-generated sources that call into the acados runtime."""
+
+_HOSTED_MAIN_PREFIX = "main_"
+"""acados-generated example ``main_<model>.c`` / ``main_sim_<model>.c``:
+hosted programs (stdio, ``main``) with no place in a bare-metal object."""
 
 
 def cflags_for_family(family: str) -> tuple[str, ...]:
@@ -234,6 +268,16 @@ class CrossCompilePlan:
     """Caller-supplied flags appended after the sources list (typically
     static-archive paths for the cross-built blasfeo / hpipm; deferred
     to T-032 — empty in Tier A)."""
+
+    compile_steps: tuple[tuple[str, ...], ...] = ()
+    """Bare-metal targets only: one ``-c`` compile per source, each to its
+    own object in :attr:`object_paths`, run before :attr:`compiler_argv`
+    (which is then the partial link ``-r`` of those objects into
+    :attr:`output_path`). Empty for an A-profile shared object, which
+    :attr:`compiler_argv` builds in one step."""
+
+    object_paths: tuple[Path, ...] = ()
+    """Bare-metal targets only: the per-source objects, in source order."""
 
 
 # ---------------------------------------------------------------------------
@@ -325,27 +369,75 @@ def plan_cross_compile(
     ------
     TargetError
         Unknown target family, missing C source dir, or no model-
-        related sources under ``c_source_dir``.
+        related sources under ``c_source_dir``; or, for a bare-metal
+        target, an acados solver among the sources (an OCP controller,
+        which has no bare-metal acados runtime yet).
+
+    Notes
+    -----
+    For a bare-metal target (no MMU) the plan compiles each
+    source to its own object (:attr:`CrossCompilePlan.compile_steps`) and
+    partial-links them into the one relocatable ``output_path``. An
+    acados-generated hosted ``main_*.c`` is left out.
     """
     flags = cflags_for_family(target.family)
     sources = _discover_c_sources(c_source_dir, model_name)
     include_dirs = (c_source_dir, *extra_include_dirs)
+    includes = [f"-I{p}" for p in include_dirs]
+    cc = target.toolchain.name
 
-    argv: list[str] = [target.toolchain.name]
-    argv.extend(flags)
-    argv.extend(f"-I{p}" for p in include_dirs)
-    argv.extend(("-o", str(output_path)))
-    argv.extend(str(s) for s in sources)
-    argv.extend(extra_link_args)
+    if not _is_bare_metal(target):
+        argv: list[str] = [cc, *flags, *includes, "-o", str(output_path)]
+        argv.extend(str(s) for s in sources)
+        argv.extend(extra_link_args)
+        return CrossCompilePlan(
+            target=target,
+            c_source_dir=c_source_dir,
+            sources=sources,
+            include_dirs=include_dirs,
+            output_path=output_path,
+            compiler_argv=tuple(argv),
+            extra_link_args=extra_link_args,
+        )
 
+    sources = tuple(s for s in sources if not s.name.startswith(_HOSTED_MAIN_PREFIX))
+    glue = [s.name for s in sources if s.name.startswith(_ACADOS_GLUE_PREFIXES)]
+    if glue:
+        raise _bare_metal_ocp_refusal(target, f"The sources include {', '.join(glue)}.")
+    if not sources:
+        raise TargetError(
+            f"no sources left to compile for bare-metal target {target.name!r} "
+            f"under {c_source_dir} once the hosted main_*.c files are left out."
+        )
+    object_dir = output_path.parent / f"{output_path.stem}.objects"
+    object_paths = tuple(
+        object_dir / f"{i:03d}_{src.stem}.o" for i, src in enumerate(sources)
+    )
+    compile_steps = tuple(
+        (cc, *flags, *includes, "-o", str(obj), str(src))
+        for src, obj in zip(sources, object_paths)
+    )
+    link_flags = tuple(f for f in flags if f != "-c")
+    link = (
+        cc,
+        *link_flags,
+        "-nostdlib",
+        "-r",
+        "-o",
+        str(output_path),
+        *(str(o) for o in object_paths),
+        *extra_link_args,
+    )
     return CrossCompilePlan(
         target=target,
         c_source_dir=c_source_dir,
         sources=sources,
         include_dirs=include_dirs,
         output_path=output_path,
-        compiler_argv=tuple(argv),
+        compiler_argv=link,
         extra_link_args=extra_link_args,
+        compile_steps=compile_steps,
+        object_paths=object_paths,
     )
 
 
@@ -518,10 +610,30 @@ def execute_cross_compile(plan: CrossCompilePlan, *, timeout_s: float = 120.0) -
     ToolchainError
         Compiler exit code ≠ 0, or compiler invocation timed out, or
         the compiler ran successfully but did not write ``output_path``.
+        A bare-metal plan runs its per-source :attr:`~CrossCompilePlan.compile_steps`
+        first; the error names the step that failed.
     """
+    for obj in plan.object_paths:
+        obj.parent.mkdir(parents=True, exist_ok=True)
+    for step in plan.compile_steps:
+        _run_compiler_step(plan, step, timeout_s)
+    completed = _run_compiler_step(plan, plan.compiler_argv, timeout_s)
+
+    if not plan.output_path.exists():
+        raise ToolchainError(
+            f"cross-compile reported success but no file at "
+            f"{plan.output_path}. Compiler stdout:\n{completed.stdout}\n"
+            f"stderr:\n{completed.stderr}"
+        )
+    return plan.output_path
+
+
+def _run_compiler_step(
+    plan: CrossCompilePlan, argv: tuple[str, ...], timeout_s: float
+) -> subprocess.CompletedProcess[str]:
     try:
         completed = subprocess.run(
-            list(plan.compiler_argv),
+            list(argv),
             capture_output=True,
             text=True,
             check=False,
@@ -529,7 +641,7 @@ def execute_cross_compile(plan: CrossCompilePlan, *, timeout_s: float = 120.0) -
         )
     except OSError as exc:
         raise ToolchainError(
-            f"failed to launch cross-compiler {plan.compiler_argv[0]!r}: {exc}"
+            f"failed to launch cross-compiler {argv[0]!r}: {exc}"
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise ToolchainError(
@@ -540,17 +652,10 @@ def execute_cross_compile(plan: CrossCompilePlan, *, timeout_s: float = 120.0) -
         raise ToolchainError(
             f"cross-compile failed for target {plan.target.name!r} "
             f"with exit code {completed.returncode}.\n"
-            f"argv: {plan.compiler_argv!r}\n"
+            f"argv: {argv!r}\n"
             f"stderr:\n{completed.stderr}"
         )
-
-    if not plan.output_path.exists():
-        raise ToolchainError(
-            f"cross-compile reported success but no file at "
-            f"{plan.output_path}. Compiler stdout:\n{completed.stdout}\n"
-            f"stderr:\n{completed.stderr}"
-        )
-    return plan.output_path
+    return completed
 
 
 # ---------------------------------------------------------------------------
@@ -624,8 +729,13 @@ def cross_build_for_target(
         Cross-toolchain missing, version mismatch, or compile failed.
     TargetError
         Unknown family, acados code-gen empty, or shared library
-        not at expected location.
+        not at expected location; or a bare-metal ``target``
+        (no MMU), which has no acados runtime yet — refused
+        before code generation, naming the ``KNOWN_GAPS.md`` section.
     """
+    if _is_bare_metal(target):
+        raise _bare_metal_ocp_refusal(target, "")
+
     from acados_template import AcadosOcpSolver  # noqa: PLC0415
 
     if deps is not None:

@@ -820,10 +820,15 @@ def test_real_arm_none_eabi_compile_minimal_cortex_m4(tmp_path: Path) -> None:
         model_name="cortex_m4_demo",
     )
     # Sanity-check the composed argv before running it.
+    # Each source compiles on its own (compile-only for M-profile), then a
+    # partial link joins the objects into the one output object.
+    (compile_step,) = plan.compile_steps
+    assert compile_step[0] == "arm-none-eabi-gcc"
+    assert "-mcpu=cortex-m4" in compile_step
+    assert "-mthumb" in compile_step
+    assert "-c" in compile_step
     assert plan.compiler_argv[0] == "arm-none-eabi-gcc"
-    assert "-mcpu=cortex-m4" in plan.compiler_argv
-    assert "-mthumb" in plan.compiler_argv
-    assert "-c" in plan.compiler_argv  # compile-only for M-profile
+    assert "-r" in plan.compiler_argv
 
     result = execute_cross_compile(plan)
     assert result == out

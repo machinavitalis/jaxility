@@ -144,8 +144,12 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   for the deployment target's toolchain. Verifies the binary against
   `Target.toolchain.version_regex`.
   - **Cortex-M lane (`arm-none-eabi-gcc 15.2.1`)** runs locally and
-    in CI. End-to-end test compiles a hand-rolled C source to a
-    Cortex-M4 ELF `.o`.
+    in CI. End-to-end tests compile hand-rolled C sources to a
+    Cortex-M4 (and Ethos-U55 host) ELF `.o`: each source to its own
+    object, partial-linked into one; acados' hosted `main_*.c` is left
+    out. An OCP controller is refused for a bare-metal target before
+    anything compiles, naming the `KNOWN_GAPS.md` section
+    (`test/unit/test_cross_compile_bare_metal.py`).
   - **aarch64-linux lane (`aarch64-none-linux-gnu-gcc 15.2.1`)** runs in CI
     (Linux x86_64 runners install the archive; cached per release).
     End-to-end tests compile a hand-rolled C source to an ELF `.so`

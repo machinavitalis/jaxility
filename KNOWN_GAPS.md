@@ -218,10 +218,12 @@ host (Homebrew `gcc-arm-embedded`) and on CI runners.
 `verify_toolchain_installed(CORTEX_M4)` matches the pin; the end-to-end
 real-compile test produces an ELF `.o` for Cortex-M4. The
 `_FAMILY_CFLAGS` table carries rows for `cortex-m4`, `ethos-u55`, and
-`ethos-u65` (the M55 host inside each Ethos pairing). M-profile family
-flags include `-c` so the output is a relocatable object the
+`ethos-u65` (the M55 host inside each Ethos pairing). An M-profile plan
+compiles each source to its own object (`CrossCompilePlan.compile_steps`)
+and partial-links them (`-r`) into one relocatable object the
 deployment runtime project links into its final ELF (linker scripts +
-startup files are T-052's surface).
+startup files are T-052's surface). acados' hosted `main_*.c` examples
+are left out of a bare-metal plan.
 
 **Pi 5 lane.** Arm GNU `aarch64-none-linux-gnu-gcc 15.2.1` runs on
 **CI Linux x86_64 runners** (installed via the
@@ -250,10 +252,8 @@ not provision an acados source checkout, so the per-PR run skips the
 real cross-build; the `cross-deps` `workflow_dispatch` job exercises it
 on demand. Promoting that to a blocking gate is queued behind T-034.
 
-**Cortex-M (`arm-none-eabi`) lane — still open.** The bare-metal
-archives are out of scope for ADR-018 (hosted-ABI aarch64 only); they
-are T-052 and materially harder (no OS/malloc; newlib +
-embedded blasfeo config).
+**Cortex-M (`arm-none-eabi`) lane — still open.** See "OCP controllers
+on bare-metal Cortex-M" below.
 
 **Archive byte-determinism — closed (T-113).** Upstream acados/blasfeo
 invoke `ar` without the deterministic (`D`) flag, so their `.a` archives
@@ -278,6 +278,21 @@ present.
 **Tracked in:** `jaxility.builder_deps`; ADR-018; the
 `extra_link_args` / `deps=` seam in `plan_cross_compile` /
 `cross_build_for_target`; the CI `cross-deps` job; this section.
+
+### OCP controllers on bare-metal Cortex-M
+
+An OCP controller links the acados, HPIPM and BLASFEO libraries, and no
+bare-metal (`arm-none-eabi`) build of them exists: they are out of scope
+for ADR-018 (hosted-ABI aarch64 only) and are T-052, materially harder (no
+OS/malloc; newlib + embedded blasfeo config). `cross_build_for_target`
+refuses a bare-metal target (one without an MMU: `cortex-m4`, `ethos-u55`,
+`ethos-u65`) before code generation, and `plan_cross_compile` refuses a
+bare-metal plan whose sources include acados' solver glue, each with a
+`TargetError` naming this section.
+
+**Workaround:** code that needs no acados runtime cross-compiles for these
+targets through `plan_cross_compile` (a translated control law's
+generated C, or a `discrete_step` controller's); the OCP lane is Cortex-A.
 
 ### Pi 5 runtime layer — partial
 

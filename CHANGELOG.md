@@ -65,6 +65,12 @@ live in commits, not here.
   column-major); a squeezed row and a size-1 broadcast keep their JAX
   shape; a handler result with the wrong shape, or a handler that fails,
   raises `CoverageError` rather than a bare `ValueError` / `RuntimeError`.
+- **Bare-metal cross-compiles per source.** For Cortex-M / Ethos-U
+  targets `plan_cross_compile` compiles each source to its own object
+  (`CrossCompilePlan.compile_steps`) and partial-links them into the one
+  `.o`, leaving out acados' hosted `main_*.c`. `cross_build_for_target`
+  refuses these targets with a `TargetError` before code generation.
+
 ## [1.1.0] - 2026-07-22
 
 The generator release: rigid-body dynamics compiled from a robot description
