@@ -23,8 +23,10 @@ How the conversion works:
 2. Range analysis gives every signal a float interval: by interval
    arithmetic from stated input ranges, by evaluating every signal over
    recorded inputs, or the union of both.
-3. Every signal gets a signed Q format of the word length: the fewest integer
-   bits that cover its range, every other bit fractional.
+3. Every signal gets a signed Q format of its word length: the fewest integer
+   bits that cover its range, every other bit fractional. Inputs and outputs
+   take the stated word length, or their own (``word_lengths``); an
+   intermediate takes the widest word length among the signals it reads.
 4. Every operation is computed in an ``int64`` accumulator (exactly, unless
    an operand of a sum or comparison is so much finer than the other that it
    is rounded to the accumulator's scale first) and requantized to its
@@ -186,7 +188,8 @@ class FixedPointReport:
     """What a fixed-point conversion chose and what it guarantees."""
 
     word_length: int
-    """16 or 32."""
+    """The default word length, 16 or 32; each format in :attr:`formats`
+    carries its signal's own (``QFormat.word_length``)."""
 
     rounding: str
     """``"nearest"`` (ties toward plus infinity) or ``"floor"``."""
@@ -292,7 +295,8 @@ class FixedPointController:
 
     c_source: str
     """The generated C: one function ``void <name>(const int<W>_t *in0, ...,
-    int<W>_t *out0, ...)``, one pointer per input then per output, each to
+    int<W>_t *out0, ...)``, one pointer per input then per output, each typed
+    by its signal's word length (``int16_t`` or ``int32_t``) and pointing to
     the array's elements in row-major order (a scalar is one element), every
     element in its signal's Q format. Outputs are written after every input
     is read, so a state output may share its input's buffer. It includes only
@@ -360,10 +364,9 @@ class FixedPointController:
             )
         ]
         outs = _run(prog, ins)
-        dtype = _np_int(prog.word_length)
         arrays = [
-            np.asarray(vals, dtype=dtype).reshape(shape)
-            for vals, shape in zip(outs, self.output_shapes)
+            np.asarray(vals, dtype=_np_int(fmt.word_length)).reshape(shape)
+            for vals, shape, fmt in zip(outs, self.output_shapes, self.output_formats)
         ]
         return jax.tree_util.tree_unflatten(self._out_tree, arrays)
 
@@ -447,16 +450,17 @@ class FixedPointController:
         """The formats of the C interface, for the build manifest.
 
         One entry per input and output, keyed ``"fixed-point:<signal>"``,
-        valued ``"<Q format>/int<W>/<rounding>/<overflow>"``.
+        valued ``"<Q format>/int<W>/<rounding>/<overflow>"`` with the
+        signal's own word length ``W``.
         """
         rep = self.report
-        tag = f"int{rep.word_length}/{rep.rounding}/{rep.overflow}"
+        tag = f"{rep.rounding}/{rep.overflow}"
         entries: dict[str, str] = {}
         for name, fmt in zip(
             (*self.input_names, *self.output_names),
             (*self.input_formats, *self.output_formats),
         ):
-            entries[f"fixed-point:{name}"] = f"{fmt}/{tag}"
+            entries[f"fixed-point:{name}"] = f"{fmt}/int{fmt.word_length}/{tag}"
         return entries
 
 
@@ -1357,33 +1361,29 @@ class _Lowering:
         self,
         graph: _Graph,
         ranges: list[tuple[float, float] | None],
-        word_length: int,
+        widths: Mapping[int, int],
         rounding: str,
         overflow: str,
         extra: Mapping[tuple[Any, ...], int],
     ) -> None:
         self.graph = graph
         self.ranges = ranges
-        self.w = word_length
-        self.half = 1 << (word_length - 1)
+        self.widths = widths
         self.rounding = rounding
         self.overflow = overflow
         self.extra = extra
         self.loc: dict[int, tuple[str, tuple[int, ...], QFormat]] = {}
         self.temps: list[_Instr] = []
 
-    def refuse(self, message: str, prim: str) -> CoverageError:
+    def refuse(self, message: str, prim: str, word_length: int) -> CoverageError:
         return _refuse(
             message,
             f"fixed-point[{prim}]",
             "the signal ranges around this operation differ by more than the "
             "64-bit accumulator spans; state tighter or more similar ranges, or "
             "use the other word length.",
-            self.w,
+            word_length,
         )
-
-    def _raw_range(self) -> tuple[int, int]:
-        return -self.half, self.half - 1
 
     def _signal(self, nid: int) -> tuple[_Operand, QFormat]:
         src, index, fmt = self.loc[nid]
@@ -1404,26 +1404,27 @@ class _Lowering:
         return op, (raw, raw)
 
     def _mul_operands(
-        self, args: tuple[Any, ...]
+        self, args: tuple[Any, ...], w: int
     ) -> tuple[list[_Operand], list[tuple[int, int]], int]:
         operands: list[_Operand] = []
         ivs: list[tuple[int, int]] = []
         f_acc = 0
         for arg in args:
             if isinstance(arg, _Const):
-                fmt = _format_for(arg.value, arg.value, self.w)
+                # A gain's literal takes the operation's word length.
+                fmt = _format_for(arg.value, arg.value, w)
                 op, iv = self._const_at(arg, fmt.frac_bits)
-                if not -self.half <= op.value < self.half:
+                if not fmt.min_raw <= op.value <= fmt.max_raw:
                     # Rounding up to 2**(W-1): keep the word's largest value.
                     op, iv = self._const_at(arg, fmt.frac_bits - 1)
-                    fmt = QFormat(self.w, fmt.int_bits + 1, fmt.frac_bits - 1)
+                    fmt = QFormat(w, fmt.int_bits + 1, fmt.frac_bits - 1)
                 operands.append(op)
                 ivs.append(iv)
                 f_acc += fmt.frac_bits
             else:
                 op, fmt = self._signal(arg)
                 operands.append(op)
-                ivs.append(self._raw_range())
+                ivs.append((fmt.min_raw, fmt.max_raw))
                 f_acc += fmt.frac_bits
         return operands, ivs, f_acc
 
@@ -1432,7 +1433,8 @@ class _Lowering:
     ) -> tuple[list[_Operand], list[tuple[int, int]], int]:
         signals = [self._signal(a) for a in args if not isinstance(a, _Const)]
         f_acc = max([fmt.frac_bits for _, fmt in signals] + [f_want])
-        caps = [fmt.frac_bits + 62 - self.w for _, fmt in signals]
+        # An operand scaled to the accumulator stays within _ALIGN_LIMIT.
+        caps = [fmt.frac_bits + 62 - fmt.word_length for _, fmt in signals]
         caps += [_const_cap(a.exact) for a in args if isinstance(a, _Const)]
         f_acc = min([f_acc, *caps])
         operands: list[_Operand] = []
@@ -1444,7 +1446,7 @@ class _Lowering:
                 ivs.append(iv)
                 continue
             op, fmt = self._signal(arg)
-            lo, hi = self._raw_range()
+            lo, hi = fmt.min_raw, fmt.max_raw
             if fmt.frac_bits > f_acc:
                 s = fmt.frac_bits - f_acc
                 op = _Operand(
@@ -1470,32 +1472,36 @@ class _Lowering:
         operands: list[_Operand],
         ivs: list[tuple[int, int]],
         f_acc: int,
-        f_want: int,
+        want: QFormat,
         r: tuple[float, float],
         key: tuple[Any, ...],
         prim: str,
-        fixed: QFormat | None = None,
+        fixed: bool = False,
     ) -> _Instr:
+        w = want.word_length
         acc = _combine(kind, ivs)
         top = max(abs(acc[0]), abs(acc[1]))
         if top > _ACC_LIMIT:
-            raise self.refuse(f"{prim!r} needs more than 64 bits", prim)
-        if fixed is None:
-            f_out = min(f_want, f_acc + _headroom_bits(top))
-            fmt = QFormat(self.w, self.w - 1 - f_out, f_out)
+            raise self.refuse(f"{prim!r} needs more than 64 bits", prim, w)
+        if fixed:
+            fmt = want
         else:
-            fmt = fixed
-            f_out = fmt.frac_bits
-        shift = f_acc - f_out
+            f_out = min(want.frac_bits, f_acc + _headroom_bits(top))
+            fmt = QFormat(w, w - 1 - f_out, f_out)
+        shift = f_acc - fmt.frac_bits
         res = (
             _requant(acc[0], shift, self.rounding),
             _requant(acc[1], shift, self.rounding),
         )
         if shift < 0 and max(abs(res[0]), abs(res[1])) > _ACC_LIMIT:
-            raise self.refuse(f"{prim!r} needs more than 64 bits", prim)
-        clamp = res[0] < -self.half or res[1] > self.half - 1
+            raise self.refuse(f"{prim!r} needs more than 64 bits", prim, w)
+        clamp = res[0] < fmt.min_raw or res[1] > fmt.max_raw
         rounds = shift > _exact_bits(kind, operands)
-        delta = _rounding_error(f_out, self.rounding) if shift > 0 and rounds else 0.0
+        delta = (
+            _rounding_error(fmt.frac_bits, self.rounding)
+            if shift > 0 and rounds
+            else 0.0
+        )
         if kind in ("add", "sub", "mul"):
             delta = _up(delta + _up(_F64_UNIT * _mag(r)))
         return _Instr(
@@ -1515,18 +1521,17 @@ class _Lowering:
         r = self.ranges[nid]
         assert r is not None  # noqa: S101 - live nodes have ranges
         key = ("t", nid)
-        fmt_want = _format_for(r[0], r[1], self.w, self.extra.get(key, 0))
+        w = self.widths[nid]
+        want = _format_for(r[0], r[1], w, self.extra.get(key, 0))
         kind = node.kind
         if kind == "mul":
-            operands, ivs, f_acc = self._mul_operands(node.args)
+            operands, ivs, f_acc = self._mul_operands(node.args, w)
         elif kind in ("add", "sub", "max", "min"):
-            operands, ivs, f_acc = self._aligned_operands(node.args, fmt_want.frac_bits)
+            operands, ivs, f_acc = self._aligned_operands(node.args, want.frac_bits)
         else:
             op, fmt = self._signal(node.args[0])
-            operands, ivs, f_acc = [op], [self._raw_range()], fmt.frac_bits
-        instr = self._finish(
-            kind, operands, ivs, f_acc, fmt_want.frac_bits, r, key, kind
-        )
+            operands, ivs, f_acc = [op], [(fmt.min_raw, fmt.max_raw)], fmt.frac_bits
+        instr = self._finish(kind, operands, ivs, f_acc, want, r, key, kind)
         self.loc[nid] = ("t", (len(self.temps),), instr.fmt)
         self.temps.append(instr)
 
@@ -1538,18 +1543,18 @@ class _Lowering:
             return self._finish(
                 "copy",
                 [op],
-                [self._raw_range()],
+                [(src_fmt.min_raw, src_fmt.max_raw)],
                 src_fmt.frac_bits,
-                fmt.frac_bits,
+                fmt,
                 r,
                 key,
                 "output",
-                fixed=fmt,
+                fixed=True,
             )
         c = float(elem)
         exact = Fraction(c)
         raw = _overflow(
-            _round_nearest(exact * _pow2(fmt.frac_bits)), self.w, "saturate"
+            _round_nearest(exact * _pow2(fmt.frac_bits)), fmt.word_length, "saturate"
         )
         err = _frac_up(abs(Fraction(raw) * _pow2(-fmt.frac_bits) - exact))
         op = _Operand("const", value=raw, mag=abs(c), err=err)
@@ -1566,6 +1571,22 @@ class _Lowering:
         )
 
 
+def _node_widths(
+    graph: _Graph, live: list[bool], in_widths: Sequence[int]
+) -> dict[int, int]:
+    """Each live node's word length: an input's own; an operation's, the
+    widest among the signals it reads (constants do not count)."""
+    widths: dict[int, int] = {}
+    for nid, node in enumerate(graph.nodes):
+        if not live[nid]:
+            continue
+        if node.kind == "in":
+            widths[nid] = in_widths[node.args[0]]
+        else:
+            widths[nid] = max(widths[a] for a in node.args if isinstance(a, int))
+    return widths
+
+
 def _build(
     graph: _Graph,
     live: list[bool],
@@ -1575,12 +1596,15 @@ def _build(
     outputs: list[list[Any]],
     out_ranges: list[tuple[float, float]],
     feedback: Mapping[int, int],
+    in_widths: Sequence[int],
+    out_widths: Sequence[int],
     word_length: int,
     rounding: str,
     overflow: str,
     extra: Mapping[tuple[Any, ...], int],
 ) -> _Program:
-    low = _Lowering(graph, ranges, word_length, rounding, overflow, extra)
+    widths = _node_widths(graph, live, in_widths)
+    low = _Lowering(graph, ranges, widths, rounding, overflow, extra)
     in_fmts: list[QFormat] = []
     for i in range(len(in_lo)):
         lo = float(np.min(in_lo[i])) if in_lo[i].size else 0.0
@@ -1588,7 +1612,7 @@ def _build(
         for o, target in feedback.items():
             if target == i:
                 lo, hi = min(lo, out_ranges[o][0]), max(hi, out_ranges[o][1])
-        in_fmts.append(_format_for(lo, hi, word_length, extra.get(("in", i), 0)))
+        in_fmts.append(_format_for(lo, hi, in_widths[i], extra.get(("in", i), 0)))
     for nid, node in enumerate(graph.nodes):
         if not live[nid]:
             continue
@@ -1605,7 +1629,7 @@ def _build(
             key: tuple[Any, ...] = ("in", feedback[o])
         else:
             key = ("out", o)
-            fmt = _format_for(*out_ranges[o], word_length, extra.get(key, 0))
+            fmt = _format_for(*out_ranges[o], out_widths[o], extra.get(key, 0))
         out_fmts.append(fmt)
         out_instrs.append(tuple(low.output(e, fmt, key) for e in elems))
     return _Program(
@@ -1659,7 +1683,7 @@ def _exec(
         acc = vals[0]
     out = _requant(acc, ins.shift, prog.rounding)
     if ins.clamp:
-        out = _overflow(out, prog.word_length, prog.overflow)
+        out = _overflow(out, ins.fmt.word_length, prog.overflow)
     return out
 
 
@@ -1731,6 +1755,7 @@ def _affine(
     in_err: list[list[float]],
     t_mag: list[float],
     o_mag: list[list[float]],
+    exact: list[bool],
 ) -> tuple[list[float], list[list[float]]]:
     """Bounds from affine error forms: a refinement of :func:`_propagate`.
 
@@ -1745,6 +1770,10 @@ def _affine(
     move) is bounded by magnitude into a remainder. Coefficient rounding is
     covered by a ``2**-50`` relative slack on the magnitude bound, which
     bounds the sum of every path's absolute contribution.
+
+    ``exact`` says, per intermediate then output element, which values a
+    valid bound already keeps inside their format, so that saturation cannot
+    touch them; every other one is bounded by magnitude.
     """
     sizes = [len(e) for e in in_err]
     in_off = [sum(sizes[:i]) for i in range(len(sizes))]
@@ -1756,7 +1785,6 @@ def _affine(
         offsets.append(n_sym)
         n_sym += 1 + len(ins.operands)
     gamma = (len(instrs) + n_sym + 8) * 2.0**-50
-    exact = [_fits(ins, e) for ins, e in zip(instrs, mags)]
     choices = [k for k, ins in enumerate(prog.temps) if ins.kind in ("max", "min")]
     enumerate_all = len(choices) <= _VERTEX_LIMIT
     vertex_count = 1 << len(choices) if enumerate_all else 1
@@ -1845,9 +1873,21 @@ def _bounds(
     roomy = not _lacking_headroom(prog, t_mag, o_mag)
     if prog.overflow == "wrap" and not roomy:
         return t_mag, o_mag, False
-    t_aff, o_aff = _affine(prog, in_err, t_mag, o_mag)
-    t_err = [min(a, b) for a, b in zip(t_mag, t_aff)]
-    o_err = [[min(a, b) for a, b in zip(m, f)] for m, f in zip(o_mag, o_aff)]
+    instrs = [*prog.temps, *(ins for out in prog.outputs for ins in out)]
+    t_err, o_err = t_mag, o_mag
+    exact: list[bool] | None = None
+    # A value no valid bound lets past its format cannot saturate, so its
+    # error stays linear. Each round's bounds are valid and no larger than
+    # the last, so values only become exact; stop when none does.
+    for _ in range(len(instrs) + 1):
+        errs = [*t_err, *(e for es in o_err for e in es)]
+        now = [_fits(ins, e) for ins, e in zip(instrs, errs)]
+        if now == exact:
+            break
+        exact = now
+        t_aff, o_aff = _affine(prog, in_err, t_mag, o_mag, exact)
+        t_err = [min(a, b) for a, b in zip(t_err, t_aff)]
+        o_err = [[min(a, b) for a, b in zip(m, f)] for m, f in zip(o_err, o_aff)]
     return t_err, o_err, roomy
 
 
@@ -1856,11 +1896,43 @@ def _bounds(
 # ---------------------------------------------------------------------------
 
 
-def _c_helpers(word_length: int) -> dict[str, str]:
+def _width_helpers(word_length: int) -> dict[str, str]:
     top = (1 << (word_length - 1)) - 1
     bottom = -(1 << (word_length - 1))
     mask = (1 << word_length) - 1
     ctype = f"int{word_length}_t"
+    return {
+        f"fxi_sat{word_length}": (
+            f"/* Saturate to the {word_length}-bit range. */\n"
+            f"static {ctype} fxi_sat{word_length}(int64_t x)\n"
+            "{\n"
+            "    int64_t r = x;\n"
+            f"    if (r > INT64_C({top})) {{\n"
+            f"        r = INT64_C({top});\n"
+            f"    }} else if (r < INT64_C({bottom})) {{\n"
+            f"        r = INT64_C({bottom});\n"
+            "    } else {\n"
+            "        /* in range */\n"
+            "    }\n"
+            f"    return ({ctype})r;\n"
+            "}\n"
+        ),
+        f"fxi_wrap{word_length}": (
+            f"/* Wrap modulo 2^{word_length} (two's complement), computed on the\n"
+            " * unsigned bit pattern. */\n"
+            f"static {ctype} fxi_wrap{word_length}(int64_t x)\n"
+            "{\n"
+            f"    int64_t r = (int64_t)((uint64_t)x & UINT64_C({mask:#x}));\n"
+            f"    if (r > INT64_C({top})) {{\n"
+            f"        r = r - INT64_C({mask + 1});\n"
+            "    }\n"
+            f"    return ({ctype})r;\n"
+            "}\n"
+        ),
+    }
+
+
+def _c_helpers() -> dict[str, str]:
     return {
         "fxi_shr": (
             "/* x / 2^s rounded toward minus infinity, 0 <= s <= 63; only a\n"
@@ -1884,33 +1956,8 @@ def _c_helpers(word_length: int) -> dict[str, str]:
             "    return fxi_shr(fxi_shr(x, s - 1U) + INT64_C(1), 1U);\n"
             "}\n"
         ),
-        "fxi_sat": (
-            f"/* Saturate to the {word_length}-bit range. */\n"
-            f"static {ctype} fxi_sat(int64_t x)\n"
-            "{\n"
-            "    int64_t r = x;\n"
-            f"    if (r > INT64_C({top})) {{\n"
-            f"        r = INT64_C({top});\n"
-            f"    }} else if (r < INT64_C({bottom})) {{\n"
-            f"        r = INT64_C({bottom});\n"
-            "    } else {\n"
-            "        /* in range */\n"
-            "    }\n"
-            f"    return ({ctype})r;\n"
-            "}\n"
-        ),
-        "fxi_wrap": (
-            f"/* Wrap modulo 2^{word_length} (two's complement), computed on the\n"
-            " * unsigned bit pattern. */\n"
-            f"static {ctype} fxi_wrap(int64_t x)\n"
-            "{\n"
-            f"    int64_t r = (int64_t)((uint64_t)x & UINT64_C({mask:#x}));\n"
-            f"    if (r > INT64_C({top})) {{\n"
-            f"        r = r - INT64_C({mask + 1});\n"
-            "    }\n"
-            f"    return ({ctype})r;\n"
-            "}\n"
-        ),
+        **_width_helpers(16),
+        **_width_helpers(32),
         "fxi_max": (
             "static int64_t fxi_max(int64_t a, int64_t b)\n"
             "{\n"
@@ -1930,17 +1977,6 @@ def _c_helpers(word_length: int) -> dict[str, str]:
             "}\n"
         ),
     }
-
-
-_HELPER_ORDER = (
-    "fxi_shr",
-    "fxi_rnd",
-    "fxi_sat",
-    "fxi_wrap",
-    "fxi_max",
-    "fxi_min",
-    "fxi_abs",
-)
 
 
 class _Emitter:
@@ -1963,6 +1999,13 @@ class _Emitter:
             return f"{self.input_names[op.index[0]]}[{op.index[1]}]"
         return f"t{op.index[0]}"
 
+    def width(self, op: _Operand) -> int:
+        if op.src == "in":
+            return self.prog.input_formats[op.index[0]].word_length
+        if op.src == "t":
+            return self.prog.temps[op.index[0]].fmt.word_length
+        return 64
+
     def operand(self, op: _Operand) -> str:
         if op.src == "const":
             return f"INT64_C({op.value})"
@@ -1981,7 +2024,9 @@ class _Emitter:
             and plain.src != "const"
             and not (ins.shift or ins.clamp or plain.pre_shift or plain.scale)
         ):
-            return self.name(plain)
+            if self.width(plain) == ins.fmt.word_length:
+                return self.name(plain)
+            return f"({ins.fmt.ctype}){self.name(plain)}"
         ops = [self.operand(op) for op in ins.operands]
         if kind == "add":
             acc = f"({ops[0]} + {ops[1]})"
@@ -2001,7 +2046,8 @@ class _Emitter:
         elif ins.shift < 0:
             acc = f"({acc} * INT64_C({1 << -ins.shift}))"
         if ins.clamp:
-            helper = "fxi_sat" if self.prog.overflow == "saturate" else "fxi_wrap"
+            mode = "sat" if self.prog.overflow == "saturate" else "wrap"
+            helper = f"fxi_{mode}{ins.fmt.word_length}"
             self.used.add(helper)
             return f"{helper}({acc})"
         return f"({ins.fmt.ctype}){acc}"
@@ -2023,8 +2069,6 @@ def _emit_c(
 ) -> str:
     from .. import __version__
 
-    w = prog.word_length
-    ctype = f"int{w}_t"
     em = _Emitter(prog, input_names)
     body: list[str] = []
     used_inputs: set[int] = set()
@@ -2033,7 +2077,7 @@ def _emit_c(
             if op.src == "in":
                 used_inputs.add(op.index[0])
         body.append(f"    /* t{k} = {em.describe(ins)}: {ins.fmt} */")
-        body.append(f"    const {ctype} t{k} = {em.value(ins)};")
+        body.append(f"    const {ins.fmt.ctype} t{k} = {em.value(ins)};")
     stores: list[str] = []
     for o, out in enumerate(prog.outputs):
         for j, ins in enumerate(out):
@@ -2044,33 +2088,45 @@ def _emit_c(
             body.append(
                 f"    /* {output_names[o]}[{j}] = {em.describe(ins)}: {ins.fmt} */"
             )
-            body.append(f"    const {ctype} {local} = {em.value(ins)};")
+            body.append(f"    const {ins.fmt.ctype} {local} = {em.value(ins)};")
             stores.append(f"    {output_names[o]}[{j}] = {local};")
     unused = [
         f"    (void){input_names[i]};"
         for i in range(len(input_names))
         if i not in used_inputs
     ]
-    params = [f"const {ctype} *{n}" for n in input_names]
-    params += [f"{ctype} *{n}" for n in output_names]
+    params = [
+        f"const {fmt.ctype} *{n}" for n, fmt in zip(input_names, prog.input_formats)
+    ]
+    params += [f"{fmt.ctype} *{n}" for n, fmt in zip(output_names, prog.output_formats)]
     signature = f"void {name}({', '.join(params) if params else 'void'})"
 
+    widths = sorted(
+        {fmt.word_length for fmt in (*prog.input_formats, *prog.output_formats)}
+        | {ins.fmt.word_length for ins in prog.temps}
+    )
+    if len(widths) == 1:
+        word = f"Word length {widths[0]} bits"
+        signals = f"signals are int{widths[0]}_t"
+    else:
+        word = "Word lengths " + " and ".join(map(str, widths)) + " bits, per signal"
+        signals = "signals are " + " or ".join(f"int{w}_t" for w in widths)
     header = [
         f"/* Generated by Jaxility v{__version__}: fixed-point step function",
         f" * {name}.",
         " *",
-        f" * Word length {w} bits; rounding {prog.rounding}"
+        f" * {word}; rounding {prog.rounding}"
         + (" (ties toward plus infinity)" if prog.rounding == "nearest" else "")
         + f"; overflow {prog.overflow}.",
-        f" * Integer arithmetic only: signals are {ctype}, sums and products",
+        f" * Integer arithmetic only: {signals}, sums and products",
         " * int64_t. A raw value q in format Qm.n stands for q / 2^n.",
         " *",
         " * Interface (one pointer per array, elements in row-major order):",
     ]
     for n, fmt, size in zip(input_names, prog.input_formats, input_sizes):
-        header.append(f" *   in  {n}: {size} x {ctype}, {fmt}")
+        header.append(f" *   in  {n}: {size} x {fmt.ctype}, {fmt}")
     for n, fmt, size in zip(output_names, prog.output_formats, output_sizes):
-        header.append(f" *   out {n}: {size} x {ctype}, {fmt}")
+        header.append(f" *   out {n}: {size} x {fmt.ctype}, {fmt}")
     header += [
         " * Every input is read before any output is written, so an output may",
         " * share its buffer with an input (a state updated in place).",
@@ -2084,8 +2140,8 @@ def _emit_c(
         f"{signature};",
         "",
     ]
-    helpers = _c_helpers(w)
-    helper_text = [helpers[h] for h in _HELPER_ORDER if h in em.used]
+    helpers = _c_helpers()
+    helper_text = [text for h, text in helpers.items() if h in em.used]
     lines = header + ["\n".join(helper_text)] if helper_text else header
     lines = [*lines, signature, "{", *unused, *body, *stores, "}", ""]
     return "\n".join(lines)
@@ -2358,6 +2414,49 @@ def _signal_ranges(
     return ranges
 
 
+def _signal_widths(
+    word_lengths: Mapping[str, int] | None,
+    names_in: Sequence[str],
+    names_out: Sequence[str],
+    feedback: Mapping[int, int],
+    word_length: int,
+) -> tuple[list[int], list[int]]:
+    """Each input's and output's word length: as named, else the default; a
+    fed-back output its input's."""
+    given = dict(word_lengths or {})
+    for signal, width in given.items():
+        if signal not in (*names_in, *names_out):
+            raise _refuse(
+                f"word_lengths names {signal!r}, which is neither an input "
+                f"({', '.join(names_in)}) nor an output ({', '.join(names_out)})",
+                "fixed-point[word_lengths]",
+                "name inputs and outputs by input_names / output_names (by "
+                "default in0, in1, ... and out0, out1, ...).",
+                word_length,
+            )
+        if isinstance(width, bool) or width not in WORD_LENGTHS:
+            raise _refuse(
+                f"word_lengths gives {signal!r} the word length {width!r}",
+                "fixed-point[word_lengths]",
+                "give each signal 16 or 32.",
+                word_length,
+            )
+    in_widths = [given.get(n, word_length) for n in names_in]
+    out_widths = [given.get(n, word_length) for n in names_out]
+    for o, i in feedback.items():
+        if names_out[o] in given and out_widths[o] != in_widths[i]:
+            raise _refuse(
+                f"word_lengths gives the fed-back output {names_out[o]!r} "
+                f"{out_widths[o]} bits and its input {names_in[i]!r} "
+                f"{in_widths[i]}",
+                "fixed-point[word_lengths]",
+                "a fed-back output takes its input's format; name the input only.",
+                word_length,
+            )
+        out_widths[o] = in_widths[i]
+    return in_widths, out_widths
+
+
 def _output_ranges(
     outputs: list[list[Any]], ranges: list[tuple[float, float] | None]
 ) -> list[tuple[float, float]]:
@@ -2384,6 +2483,7 @@ def to_fixed_point(
     in_shapes: Sequence[tuple[int, ...]] | None = None,
     recorded: Sequence[Sequence[Any]] | None = None,
     word_length: int = 16,
+    word_lengths: Mapping[str, int] | None = None,
     rounding: Rounding = "nearest",
     overflow: Overflow = "saturate",
     name: str = "fx_step",
@@ -2414,7 +2514,19 @@ def to_fixed_point(
         their min and max. With ``in_ranges`` as well, each range is the
         union of both analyses.
     word_length
-        16 or 32 bits per signal.
+        16 or 32: the word length of every input and output that
+        ``word_lengths`` does not name.
+    word_lengths
+        A word length (16 or 32) per input or output, by its name (see
+        ``input_names`` / ``output_names``). An output fed back to an input
+        (``feedback``) takes that input's format, word length included, so
+        ``{"state": 32}`` widens a step function's next state too. An
+        intermediate takes the widest word length among the signals it
+        reads (constants do not count): a value derived from a wide signal
+        stays wide, so the precision the wide signal carries is not rounded
+        away on the way, while one derived from narrow signals only already
+        carries their quantization, which a wider word would shrink by at
+        most about half. An output is requantized to its own word length.
     rounding
         ``"nearest"`` (ties toward plus infinity) or ``"floor"``, applied at
         every requantization and when inputs are quantized. Constants are
@@ -2450,9 +2562,12 @@ def to_fixed_point(
     CoverageError
         An operation has no fixed-point conversion (``op`` is
         ``"fixed-point[<primitive>]"``); the word length, rounding or
-        overflow is not one of those above; no range is stated or recorded;
-        a range is not finite; or two ranges in one operation differ by more
-        than the 64-bit accumulator spans.
+        overflow is not one of those above; ``word_lengths`` names a signal
+        that is neither an input nor an output, gives a width other than 16
+        or 32, or gives a fed-back output a width other than its input's
+        (``op`` is ``"fixed-point[word_lengths]"``); no range is stated or
+        recorded; a range is not finite; or two ranges in one operation
+        differ by more than the 64-bit accumulator spans.
     """
     _check_options(word_length, rounding, overflow)
     w = word_length
@@ -2483,6 +2598,7 @@ def to_fixed_point(
     loop = _check_feedback(
         default_feedback if feedback is None else feedback, shapes, out_shapes, w
     )
+    in_widths, out_widths = _signal_widths(word_lengths, names_in, names_out, loop, w)
 
     graph = _Graph(w)
     args = []
@@ -2510,6 +2626,8 @@ def to_fixed_point(
             outputs,
             out_ranges,
             loop,
+            in_widths,
+            out_widths,
             w,
             rounding,
             overflow,

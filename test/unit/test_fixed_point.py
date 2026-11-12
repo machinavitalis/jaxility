@@ -532,3 +532,263 @@ def test_recorded_and_stated_ranges_combine() -> None:
     alone = to_fixed_point(lambda x: x, recorded=recorded)
     assert alone.input_shapes == ((),)
     assert alone.report.ranges["in0"] == (-0.2, 3.5)
+
+
+# ---------------------------------------------------------------------------
+# A word length per signal.
+# ---------------------------------------------------------------------------
+
+VOLT_STEPS = 400
+
+
+def _voltage_pid_step() -> Any:
+    """jaxonomy's PIDController2DOF driving a voltage limited to +-12 V, with
+    back-calculation anti-windup."""
+    jaxonomy = pytest.importorskip("jaxonomy")
+    pid = jaxonomy.library.PIDController2DOF(
+        kp=2.0,
+        ki=6.0,
+        kd=0.0,
+        dt=PID_DT,
+        output_min=-12.0,
+        output_max=12.0,
+        anti_windup_method="back_calc",
+        anti_windup_gain=0.1,
+        name="pid",
+    )
+    return lowering.discrete_step(pid, input_shapes=((), ()))
+
+
+def _voltage_inputs() -> list[tuple[np.ndarray, np.ndarray]]:
+    """Setpoint 0 against a measurement sine of amplitude 50 at 40 Hz."""
+    t = np.arange(VOLT_STEPS) * PID_DT
+    y = 50.0 * np.sin(2 * np.pi * 40.0 * t)
+    return [(np.array(0.0), np.array(v)) for v in y]
+
+
+_VOLT_NAMES: dict[str, Any] = {
+    "input_names": ("state", "r", "y"),
+    "output_names": ("next_state", "u"),
+}
+
+
+def _voltage_controller(**kw: Any) -> tuple[Any, FixedPointController, list[Any]]:
+    step = _voltage_pid_step()
+    records, want = _float_run(step.fn, step.initial_state, _voltage_inputs())
+    ctrl = to_fixed_point(step, recorded=records, **_VOLT_NAMES, **kw)
+    return step, ctrl, want
+
+
+@pytest.mark.unit
+def test_a_wide_state_keeps_the_pid_voltage_close_to_the_float_run() -> None:
+    step, mixed, want = _voltage_controller(word_lengths={"state": 32})
+    fmts = mixed.report.formats
+    assert fmts["state"].word_length == 32
+    assert fmts["next_state"].word_length == 32  # fed back: the state's format
+    assert fmts["next_state"] == fmts["state"]
+    assert [fmts[n].word_length for n in ("r", "y", "u")] == [16, 16, 16]
+    inputs = _voltage_inputs()
+    worst = _worst_errors(mixed, _fixed_run(mixed, step.initial_state, inputs), want)
+    bound = mixed.error_bound_over(VOLT_STEPS)
+    assert all(w <= b for w, b in zip(worst, bound)), (worst, bound)
+
+    _, narrow, _ = _voltage_controller()
+    narrow_worst = _worst_errors(
+        narrow, _fixed_run(narrow, step.initial_state, inputs), want
+    )
+    assert worst[1] < narrow_worst[1] / 10  # the voltage, against all 16-bit
+    assert bound[1] < 0.05  # volts, over the whole run
+
+    entries = mixed.manifest_entries()
+    assert entries["fixed-point:state"].endswith("/int32/nearest/saturate")
+    assert entries["fixed-point:next_state"] == entries["fixed-point:state"]
+    assert entries["fixed-point:u"] == f"{fmts['u']}/int16/nearest/saturate"
+    assert entries["fixed-point:y"].endswith("/int16/nearest/saturate")
+
+
+@pytest.mark.unit
+def test_the_all_16_bit_pid_run_bound_holds_and_stays_under_the_voltage_limit() -> None:
+    """Saturation the bound cannot rule out breaks the cancellation in
+    ``u - clip(u)``; deciding that with the tighter bound keeps the run bound
+    linear in the number of steps instead of geometric."""
+    step, narrow, want = _voltage_controller()
+    worst = _worst_errors(
+        narrow, _fixed_run(narrow, step.initial_state, _voltage_inputs()), want
+    )
+    bound = narrow.error_bound_over(VOLT_STEPS)
+    assert all(w <= b for w, b in zip(worst, bound)), (worst, bound)
+    assert bound[1] < 12.0  # volts: below the output limit
+
+
+@pytest.mark.unit
+def test_an_intermediate_takes_the_widest_word_length_it_reads() -> None:
+    ctrl = to_fixed_point(
+        lambda x, e: (x + 0.003 * e, 0.8 * e + x),
+        in_ranges=((-10.0, 10.0), (-5.0, 5.0)),
+        word_lengths={"in0": 32},
+        feedback={0: 0},
+    )
+    widths = {
+        (ins.kind, tuple(op.src for op in ins.operands)): ins.fmt.word_length
+        for ins in ctrl._program.temps
+    }
+    assert widths[("mul", ("in", "const"))] == 16  # 0.003 * e, 0.8 * e: e only
+    assert widths[("add", ("in", "t"))] == 32  # x + 0.003 * e reads the wide x
+    assert widths[("add", ("t", "in"))] == 32  # 0.8 * e + x
+    assert ctrl.output_formats[0].word_length == 32  # fed back into x
+    assert ctrl.output_formats[1].word_length == 16  # requantized to its own
+    x, e = 7.25, -3.5
+    got = ctrl(x, e)
+    assert abs(float(got[0]) - (x + 0.003 * e)) <= ctrl.report.step_bound[0]
+    assert abs(float(got[1]) - (0.8 * e + x)) <= ctrl.report.step_bound[1]
+
+
+def _run_c_typed(
+    ctrl: FixedPointController,
+    x0: np.ndarray,
+    inputs: list[tuple[np.ndarray, ...]],
+    tmp_path: Path,
+) -> list[list[int]]:
+    """The C in a harness: each input sequence in a table of its own type,
+    the state updated in place."""
+    tables, args_c = [], []
+    for i, fmt in enumerate(ctrl.input_formats[1:], start=1):
+        size = int(np.prod(ctrl.input_shapes[i]))
+        rows = []
+        for args in inputs:
+            q = np.asarray(ctrl.quantize_input(i, args[i - 1])).reshape(-1)
+            rows.append("    { " + ", ".join(str(int(v)) for v in q) + " },")
+        tables.append(
+            f"static const {fmt.ctype} seq{i}[{len(inputs)}][{size}] = {{\n"
+            + "\n".join(rows)
+            + "\n};"
+        )
+        args_c.append(f"seq{i}[k]")
+    x_raw = [int(v) for v in np.asarray(ctrl.quantize_input(0, x0)).reshape(-1)]
+    n_u = int(np.prod(ctrl.output_shapes[1]))
+    main = "\n".join(
+        [
+            "#include <stdio.h>",
+            "#include <stdint.h>",
+            '#include "ctrl.c"',
+            *tables,
+            "int main(void)",
+            "{",
+            f"    {ctrl.input_formats[0].ctype} state[{len(x_raw)}] = "
+            f"{{ {', '.join(map(str, x_raw))} }};",
+            f"    {ctrl.output_formats[1].ctype} u[{n_u}];",
+            "    int k;",
+            "    int j;",
+            f"    for (k = 0; k < {len(inputs)}; k++) {{",
+            f"        {ctrl.name}(state, {', '.join(args_c)}, state, u);",
+            f"        for (j = 0; j < {len(x_raw)}; j++) {{",
+            '            printf("%ld ", (long)state[j]);',
+            "        }",
+            f"        for (j = 0; j < {n_u}; j++) {{",
+            '            printf("%ld ", (long)u[j]);',
+            "        }",
+            '        printf("\\n");',
+            "    }",
+            "    return 0;",
+            "}",
+            "",
+        ]
+    )
+    (tmp_path / "ctrl.c").write_text(ctrl.c_source)
+    (tmp_path / "main.c").write_text(main)
+    exe = tmp_path / "harness"
+    subprocess.run(
+        ["cc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"]
+        + [str(tmp_path / "main.c"), "-o", str(exe)],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    run = subprocess.run(
+        [str(exe)], check=True, capture_output=True, text=True, timeout=60
+    )
+    return [[int(v) for v in line.split()] for line in run.stdout.splitlines()]
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("cc") is None, reason="no host C compiler")
+@pytest.mark.parametrize(
+    "rounding, overflow", [("nearest", "saturate"), ("floor", "wrap")]
+)
+def test_mixed_word_length_c_is_bit_exact_with_step_int(
+    rounding: str, overflow: str, tmp_path: Path
+) -> None:
+    step, ctrl, _ = _voltage_controller(
+        word_lengths={"state": 32}, rounding=rounding, overflow=overflow
+    )
+    signature = (
+        "void fx_step(const int32_t *state, const int16_t *r, const int16_t *y, "
+        "int32_t *next_state, int16_t *u)"
+    )
+    assert signature in ctrl.c_source
+    assert FLOAT_TOKEN.search(ctrl.c_source) is None
+    assert re.findall(r"#include\s*(\S+)", ctrl.c_source) == ["<stdint.h>"]
+    inputs = _voltage_inputs()
+    want = [
+        [int(v) for o in out for v in np.asarray(o).reshape(-1)]
+        for out in _fixed_run(ctrl, step.initial_state, inputs)
+    ]
+    assert _run_c_typed(ctrl, step.initial_state, inputs, tmp_path) == want
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(
+    shutil.which("arm-none-eabi-gcc") is None
+    or shutil.which("arm-none-eabi-nm") is None,
+    reason="arm-none-eabi-gcc / arm-none-eabi-nm not on PATH",
+)
+def test_mixed_word_length_c_compiles_for_cortex_m0_without_soft_float(
+    tmp_path: Path,
+) -> None:
+    _, ctrl, _ = _voltage_controller(word_lengths={"state": 32})
+    src, obj = tmp_path / "ctrl.c", tmp_path / "ctrl.o"
+    src.write_text(ctrl.c_source)
+    subprocess.run(
+        ["arm-none-eabi-gcc", "-mcpu=cortex-m0", "-mthumb", "-mfloat-abi=soft"]
+        + ["-O2", "-Wall", "-Wextra", "-Werror", "-c", str(src), "-o", str(obj)],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    nm = subprocess.run(
+        ["arm-none-eabi-nm", str(obj)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    ).stdout
+    assert re.search(r"\bfx_step\b", nm)
+    assert re.search(r"__aeabi_(?:[fd]\w*|\w*2[fd])\b", nm) is None, nm
+    undefined = [line.split()[-1] for line in nm.splitlines() if " U " in line]
+    assert all(sym.startswith("__aeabi_l") for sym in undefined), undefined
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "word_lengths, named",
+    [
+        ({"velocity": 32}, "velocity"),
+        ({"state": 24}, "state"),
+        ({"u": True}, "u"),
+        ({"state": 32, "next_state": 16}, "next_state"),
+    ],
+)
+def test_word_lengths_refuse_an_unknown_signal_or_a_bad_width(
+    word_lengths: dict[str, Any], named: str
+) -> None:
+    with pytest.raises(CoverageError) as excinfo:
+        to_fixed_point(
+            _pi_step,
+            in_ranges=((-2.0, 2.0), (-1.0, 1.0)),
+            feedback={0: 0},
+            input_names=("state", "e"),
+            output_names=("next_state", "u"),
+            word_lengths=word_lengths,
+        )
+    assert excinfo.value.op == "fixed-point[word_lengths]"
+    assert repr(named) in str(excinfo.value.args[0])
