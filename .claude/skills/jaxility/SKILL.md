@@ -90,31 +90,52 @@ The canonical operation is the CLI:
 jaxility build <robot> --target <soc> --template <controller>
 ```
 
+`<robot>` is a zoo entry (`jaxility.zoo.available()`: closed-form dynamics of
+a calibrated robot; MJX-backed dynamics do not lower, ADR-016). `<soc>` is any
+name `jaxility targets` lists: the host and Cortex-A profiles build the OCP
+controller (Cortex-A cross-builds acados with the pinned Arm toolchain);
+bare-metal profiles (`cortex-m4`) are refused for OCP controllers and take a
+fixed control law instead (below). The build writes `manifest.json` into
+`--work-dir`; `--project DIR` also writes a self-contained C project (sources,
+acados' headers and libraries, a relative-path Makefile, a lock and its own
+manifest). Exit codes: `2` bad name, `10` coverage, `20` toolchain (acados or
+the pinned compiler; the message names the variable or install step), `50`
+target.
+
 The Python API mirror:
 
 ```python
 from jaxility import build
-artifact = build(
-    robot=calibrated_robot,         # from Jaxterity
+bundle = build(
+    robot="cartpole",               # a zoo entry
     target="pi5",                   # Cortex-A76 profile
     template="LQR",
     template_options={"Q": Q_matrix, "R": R_matrix},
 )
 ```
 
-`artifact` carries the binary bytes (or generated C project), the full
-manifest, and the build log. The artifact's manifest references the
-robot's attestation handle, so the chain is intact.
+`bundle` carries the artifact (the binary bytes and build log), the
+manifest, the host solver, and `manifest_path`. The manifest references the
+source robot's attestation handle, so the chain is intact.
+`jaxility.api.build_spec(dynamics, spec, target=..., ...)` does the same for
+dynamics and a template spec of your own.
+
+A fixed control law (a PI, an LQR gain, a `discrete_step` controller) needs
+no acados: `jaxility.build_function(fn, target="cortex-m4", out_dir=...)`
+generates its C, compiles it with the target's pinned toolchain (or the host
+compiler) and writes `manifest.json`; `jaxility.build_host(fn, work_dir=...)`
+returns the host build as a callable, and `.run_steps(x0, inputs)` steps it.
 
 ### Verification
 
 ```
-jaxility verify <manifest_path>
+jaxility verify <manifest_path> --artifact <binary>
 ```
 
 Walks the hash chain from the deployed binary up through the manifest
-to the source robot's attestation handle. Returns 0 on a valid chain,
-40 on a manifest error.
+to the source robot's attestation handle: with `--artifact`, the binary's
+BLAKE3 must match the manifest. Returns 0 on a valid chain, 40 on a
+manifest error.
 
 For a host build, `jaxility.testing.validate_translation(bundle, f, cf,
 source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`
@@ -143,23 +164,27 @@ jaxility hil cartpole --target pi5
 ```
 
 Runs the source simulation on the host and the deployed binary on the
-target (or FVP), step-locked, comparing every state at every cycle.
-Divergence points at the offending codegen step.
+target, step-locked, comparing every state at every cycle (`--target host`
+runs the same check on the host; `pi5` needs `JAXILITY_HIL_SSH_HOST`). The
+host reference is a library call, `jaxility.hil.ocp_closed_loop_reference`.
+A failed quantity names its first violating step, the largest error and
+whether the error grows. Compare signals of your own with
+`compare(..., tolerances={"voltage": Tolerance(abs_tol=..., rel_tol=...)})`.
+
+A plant outside the controller's binary:
+`jaxility.build_tunable(discrete_step(pid, ..., params=("kp", "ki")), ...)`
+builds a step server whose parameters live in one struct (with an A2L file
+beside the manifest); `jaxility.hil.run_with_plant(runner, PlantProcess(f),
+...)` steps it against a plant in its own process (a `JaxonomyPlant`), with
+named signals, `Fault`s at stated times, per-step timing in the
+`BenchRecord`, and `runner.set_parameter("kp", 3.0, at_step=k)` applied and
+recorded at run time.
 
 ### MCP tools (when running under MCP)
 
-The `jaxility.mcp` server exposes:
-
-- `build(@robot, target, template, options) -> @artifact[<hash>]`
-- `verify(@artifact) -> ChainReport`
-- `bench(@artifact) -> BenchmarkRecord`
-- `hil(@artifact, scenario) -> HILReport`
-- `list_targets() -> [Target]`
-- `coverage(target) -> CoverageReport`
-
-Stable handles follow the Jaxterity pattern. The source robot's
-`attestation_handle` is the same hash that becomes
-`@robot[<hash>]` in the MCP layer.
+The `jaxility.mcp` server (`jaxility mcp serve`) exposes one tool today,
+`ping`. Build, verify, bench and HIL are reached through the command line and
+the Python API above; do not call MCP tools for them.
 
 ## Three-package chain
 
@@ -250,18 +275,19 @@ piecewise replacement gives up the property.
 - **A fixed feedback law deploys without acados.** acados is only needed for the
   OCP templates (`lqr`, `tracking_mpc`, …). A smooth fixed law (e.g. an FOC PI +
   decoupling loop) lowers straight through CasADi: `translate(jax_fn,
-  in_shapes=..., target_family="cortex-m4")` returns a `CasadiFunction` whose
-  `.fn.generate("x.c")` emits C to cross-compile with the pinned
-  `arm-none-eabi-gcc`. `cf.primitives_used` is the manifest audit trail.
+  in_shapes=..., target_family="cortex-m4")` returns a `CasadiFunction`, and
+  `jaxility.build_function(cf, target="cortex-m4", out_dir=...)` writes its C,
+  cross-compiles it with the pinned `arm-none-eabi-gcc` and writes the
+  manifest. `cf.primitives_used` records the operations that were lowered.
 - **Reductions don't lower — unroll them.** `translate` rejects `reduce_*`
   primitives, so `jnp.sum(forces, axis=0)` (and `mean`/`prod`/`max`) fails.
   Write a fixed-size unrolled version (`f0 + f1`, static slices `u[0:3]` — not
   `reshape`) for the deploy path; keep the `jnp.sum` form for
   planning/simulation.
 - **Don't gate acados on `import acados_template`.** The Python package can
-  import while the compiled library is unconfigured (`ACADOS_SOURCE_DIR` unset,
-  no `t_renderer`). Probe the real prerequisites before claiming an OCP build
-  will run.
+  import while the compiled library is unconfigured. Probe the real
+  prerequisites with `jaxility.acados_env.ensure_acados()`, which raises a
+  `ToolchainError` naming what is missing (and is what the builders call).
 - **Deploy a *calibrated* control law so recalibration moves the artifact.**
   `Robot.attestation_handle` is a property (BLAKE3 over model + params); build
   the manifest with `source_attestation_handle=bytes.fromhex(handle)` so

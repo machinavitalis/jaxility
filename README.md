@@ -30,23 +30,29 @@ ship from a separate `jaxility-enterprise` repository.
 ```bash
 pip install jaxility
 
-# Compile the Cartpole zoo entry to a host binary, end-to-end
-jaxility build cartpole --target host --template LQR
+# Compile the Cartpole zoo entry to a host binary, end-to-end; the build
+# writes manifest.json into the work directory
+jaxility build cartpole --target host --template LQR --work-dir build/
 
 # Walk a build's provenance chain: binary → manifest → source robot
-jaxility verify path/to/manifest.json
+# (the library is .so on Linux)
+jaxility verify build/manifest.json --artifact build/c_generated_code/libacados_ocp_solver_cartpole.dylib
+
+# Every target, its pinned toolchain, and what reaches it today
+jaxility targets
 ```
 
 ```python
 from jaxility import build
 
-artifact = build(
-    robot=calibrated_robot,   # a CalibratedRobot from Jaxterity
-    target="pi5",             # Cortex-A76 profile
+bundle = build(
+    robot="cartpole",         # a zoo entry: closed-form calibrated dynamics
+    target="pi5",             # Cortex-A76 profile (needs the pinned Arm toolchain)
     template="LQR",
     template_options={"Q": Q, "R": R},
 )
-# artifact carries the binary bytes, the signed manifest, and the build log.
+# bundle carries the artifact (binary bytes, build log), the manifest, and
+# manifest_path.
 ```
 
 [`SKILL.md`](https://github.com/machinavitalis/jaxility/blob/main/SKILL.md) is the full CLI/API guide (`build`, `verify`,

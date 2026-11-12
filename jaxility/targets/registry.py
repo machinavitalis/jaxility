@@ -78,7 +78,14 @@ def target_status(target: Target) -> str:
             "experimental: fixed-law C compiles with the pinned toolchain; no OCP "
             "runtime (KNOWN_GAPS 'OCP controllers on bare-metal Cortex-M'), no HIL"
         )
-    return "experimental: profile and cross-compile flags only, no HIL"
+    from ..builder_cross import cflags_for_family
+    from ..errors import TargetError
+
+    try:
+        cflags_for_family(target.family)
+    except TargetError:
+        return "experimental: profile only; no cross-compile flags yet, no HIL"
+    return "experimental: OCP cross-compile flags only, no HIL"
 
 
 __all__ = [

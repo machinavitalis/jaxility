@@ -90,7 +90,12 @@ jaxonomy discrete-time block, or a one-rate diagram of them, into a pure
 anti-windup, matches a jaxonomy simulation sample for sample to `1e-12`
 through CasADi and through its compiled C, and a PID → gain →
 zero-order-hold diagram does through CasADi
-(`test/unit/test_discrete_step.py`). What it refuses is in
+(`test/unit/test_discrete_step.py`). A law holding a block with
+zero-crossing events but no state or mode (a hard limit, jaxonomy's
+`DeadZone`) is taken and matches the simulation to `1e-12`; a block with a
+mode (`Relay`) is refused by its name path; and an operation that does not
+lower names its block (`UnsupportedOp.block`, e.g. `law.dead_zone`)
+(`test/unit/test_discrete_step_events.py`). What it refuses is in
 `KNOWN_GAPS.md`.
 
 The lowering attaches an `implementation_hint`, a numerical-grade
@@ -139,6 +144,24 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   shared library wrapped in a content-addressed `Artifact` with a
   chain-linked `Manifest`. Works on macOS (Darwin) and Linux x86_64
   hosts.
+- **The command line matches `SKILL.md`.** `jaxility build <robot> --target
+  <name> [--template <name>]` takes every target profile and writes the
+  `manifest.json` that `jaxility verify` reads (`--artifact` also checks the
+  binary's hash); `jaxility targets` and `jaxility hil` exist; `from jaxility
+  import build` takes the arguments the manual passes; from a shell with no
+  acados environment the build finds acados or names the variable that fixes
+  it. Evidence: `test/unit/test_cli_matches_skill.py`.
+- **Self-contained OCP C project** (`jaxility.export_project`, `jaxility build
+  --project`). A copy of the project in another directory builds with `make`
+  and its example solver runs, with no acados environment; the Makefile has
+  no absolute path; the manifest records every vendored library and the header
+  tree by BLAKE3. Host builds. Evidence: `test/unit/test_project_export.py`.
+- **A lowered function's C in one call** (`jaxility.build_function`,
+  `jaxility.build_host`). Host builds load as a callable matching the CasADi
+  function to 1e-15 and step a `discrete_step` PID like its JAX step to
+  1e-12; Cortex-M4 builds are deterministic ELF32 ARM objects; each build
+  writes a manifest `jaxility verify` accepts. Evidence:
+  `test/unit/test_build_function.py`.
 - **Structural cross-compile wrapper** (T-031,
   `jaxility.builder_cross`): composes a deterministic `compiler_argv`
   for the deployment target's toolchain. Verifies the binary against
@@ -318,6 +341,12 @@ and unknown fields are an error.
   are calibrated to engineering-grade — acados sub-stepping precludes
   ULP-grade parity at the host level. Per-template tolerances live in
   `jaxility.testing.tolerances`.
+- **Tolerances stated per signal; a row for every family.**
+  `compare(..., tolerances=...)` and `run_hil` compare a controller's own
+  signals under bounds the caller states; every target profile's family has
+  rows (unmeasured ones mirror `cortex-a76`); a failed report names the first
+  violating step, the largest error and its trend, not a guessed cause.
+  Evidence: `test/unit/test_equivalence_tolerances.py`.
 - **Translation-validation report**
   (`jaxility.testing.validate_translation` →
   `TranslationValidationReport`). For a host build, compares two stages
@@ -351,6 +380,24 @@ and unknown fields are an error.
   verified on-Pi (HIL parity + ~103 µs mean solve, meets 1 kHz).
   `examples/cartpole_end_to_end.py` (with `JAXILITY_HIL_SSH_HOST`);
   `test/hil/test_robot_on_pi.py`.
+- **HIL from the command line and a library reference.** `jaxility hil
+  cartpole --target host` runs step-locked parity and prints the `HILReport`;
+  `jaxility.hil.ocp_closed_loop_reference` is the host reference (it matches
+  the generated binary under the `cortex-a76` × `float64` rows, and a planted
+  plant mismatch fails). Evidence: `test/unit/test_cli_matches_skill.py`,
+  `test/unit/test_build_function.py`.
+- **Live tuning** (`jaxility.build_tunable`, `LocalRunner.set_parameter`).
+  The parameters are one C struct (no gain is a literal in the generated C);
+  the A2L file's offsets equal the compiler's `offsetof`; a change made at a
+  stated cycle takes effect in the next output, is recorded in the run, and
+  leaves the artifact hash as the manifest states. Evidence:
+  `test/unit/test_live_tuning.py`.
+- **A plant in a separate process** (`jaxility.hil.run_with_plant`,
+  `PlantProcess`, `JaxonomyPlant`, `Fault`). A controller's step server
+  against a jaxonomy DC-motor simulation in another process matches the same
+  loop run in one process to 1e-9; faults hit the named signals at exactly the
+  stated steps; the `BenchRecord` carries each step's time. Evidence:
+  `test/unit/test_plant_process.py`.
 - **Benchmark harness** (`jaxility.bench`, `jaxility bench cartpole
   --target pi5`). Times the bare acados solve on the target and emits a
   `BenchRecord` (min/mean/p50/p99/σ, jitter, peak RSS, `meets_1khz`)

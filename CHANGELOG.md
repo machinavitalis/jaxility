@@ -12,7 +12,48 @@ live in commits, not here.
 
 ## [Unreleased]
 
+### Command line and build
+
+- **`jaxility build` reaches every target** (`jaxility build`,
+  `jaxility.build`). `--target` takes any profile (`pi5`, `cortex-m4`, ...),
+  `--template` picks the controller, and the build writes the `manifest.json`
+  `jaxility verify` reads; `verify --artifact` checks the binary against it.
+  `jaxility.api.build_spec` builds your own dynamics and spec for any target.
+- **`jaxility targets [--detail]`** lists every profile with its toolchain
+  pin, whether that toolchain is installed, and what reaches it today.
+- **acados found from a plain shell** (`jaxility.acados_env.ensure_acados`).
+  The install is resolved from `JAXILITY_ACADOS_DIR`, `ACADOS_SOURCE_DIR` or
+  the installed `acados_template`, its libraries loaded; a missing piece is a
+  `ToolchainError` naming the variable and install step (exit 20).
+- **Self-contained OCP project** (`jaxility.export_project`,
+  `jaxility build --project DIR`). The generated sources with acados' headers
+  and libraries copied in, a Makefile with relative paths, a lock of every
+  file, and a manifest recording each vendored file.
+- **A lowered function built in one call** (`jaxility.build_function`,
+  `jaxility.build_host`). Generates, compiles (host, Cortex-A or bare-metal)
+  and attests a translated function, writing `manifest.json`; on the host it
+  returns a callable `HostFunction` with `run_steps`.
+
+### HIL and live tuning
+
+- **`jaxility hil cartpole --target host|pi5`** runs step-locked HIL parity
+  and prints the `HILReport`; the host reference is a library call,
+  `jaxility.hil.ocp_closed_loop_reference`.
+- **Live tuning** (`jaxility.build_tunable`, `LocalRunner.set_parameter`,
+  `SshRunner.set_parameter`). A controller's parameters live in one C struct,
+  an A2L file describing it is written beside the manifest, and a change made
+  while it runs is recorded in the run without moving the artifact hash.
+- **A plant in its own process** (`jaxility.hil.run_with_plant`,
+  `PlantProcess`, `JaxonomyPlant`, `Fault`). A controller's step server runs
+  against a plant process over a pipe, with named signals, faults at stated
+  times, and a `BenchRecord` whose `step_ns` holds each step's time.
+
 ### Lowering
+
+- **Stateless event blocks in `discrete_step`.** A block with zero-crossing
+  events but no state or mode (jaxonomy's `DeadZone`) is taken; one with
+  state or a mode is refused by its name path. `UnsupportedOp.block` names
+  the diagram block an unsupported operation comes from.
 
 - **Saturation lowers.** `max` / `min` (`jnp.maximum`, `jnp.minimum`,
   `jnp.clip`) and `jnp.abs` translate to CasADi `fmax` / `fmin` / `fabs`,
@@ -33,6 +74,10 @@ live in commits, not here.
 
 ### Equivalence
 
+- **Tolerances per signal** (`compare(..., tolerances=...)`, `run_hil`). A
+  caller states the bound for a signal the table does not name (`"speed"`,
+  `"voltage"`); every target profile's family has rows, the unmeasured ones
+  mirroring `cortex-a76` and saying so.
 - **Translation-validation report.** `jaxility.testing.validate_translation`
   checks a host build against its JAX source stage by stage (CasADi
   translation, compiled acados C) and returns a
@@ -58,6 +103,19 @@ live in commits, not here.
 
 ### Changed
 
+- **Equivalence suggestions report the measurement.** A failed quantity's
+  `suggestion` gives the first violating step, the largest error, how many
+  steps exceed the bound and whether the error grows; it no longer guesses a
+  cause from the quantity's name.
+- **OCP builders check acados first.** `build_for_target` and
+  `cross_build_for_target` raise `ToolchainError` before code generation when
+  acados is not usable; the manifest's `acados-library` comes from the tree
+  the build loads.
+- **Runners refuse a trace run with parameter changes scheduled**
+  (`LocalRunner.run`, `SshRunner.run`): a trace has no parameter channel.
+- **Smaller changes.** `Tolerance.grade` and `rationale` default to
+  `"approximate"` and `"stated by the caller"`; `jaxility coverage --target`
+  takes a target name as well as a family.
 - **Casts follow JAX.** A float-to-integer cast truncates, saturates and
   maps NaN to 0 instead of passing the value through; a narrowing float
   cast, a narrowing integer cast and integer `div` raise `CoverageError`.

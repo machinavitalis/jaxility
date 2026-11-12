@@ -160,14 +160,19 @@ beyond the `1e-15` bar the other element-wise rows meet.
 `jaxility.lowering.discrete_step` turns a jaxonomy discrete-time block, or
 a diagram of blocks at one rate, into `step(state, *inputs, *params)` that
 `translate` lowers. It refuses, naming each case: continuous state
-(`jaxonomy[continuous-state]`), zero-crossing events
-(`jaxonomy[zero-crossing]`), more than one rate (`jaxonomy[multi-rate]`),
+(`jaxonomy[continuous-state]`), zero-crossing events on a block with state or
+a mode (`jaxonomy[zero-crossing]`, naming the block's path; a block with
+neither, such as `DeadZone`, gives the same outputs at every sample and is
+taken), more than one rate (`jaxonomy[multi-rate]`),
 an event that starts after `t = 0` (`jaxonomy[offset]`; jaxonomy's
 `UnitDelay` first updates at `t = dt`), and an update or output that reads
 the time (`jaxonomy[time-varying]`). Input shapes come from the caller
 (jaxonomy ports carry none). Parameters are fixed at their context values
 unless named in `params=`. The state is the discrete state flattened in
-`ravel_pytree` order (`DiscreteStep.unravel` maps it back).
+`ravel_pytree` order (`DiscreteStep.unravel` maps it back). When `translate`
+refuses the step, each operation names its block (`UnsupportedOp.block`),
+found by tracing each block alone with its inputs held; two blocks of one
+kind that hold the same operation are both named (`a or b`).
 
 **Workaround:** lower each rate's subsystem as its own step; feed the
 time in as an input port; start the deployed loop at the first sample
@@ -388,6 +393,61 @@ fails it. Tightening the host rows is the open equivalence follow-up. The
 compared inputs are one trajectory: the solved OCP's controls from the
 spec's initial state, not a sweep. `jaxility build` does not write the
 report yet; it is a library call.
+
+### What the command line reaches per target
+
+`jaxility build --target <name>` takes every profile. A Cortex-A profile
+(`pi5`, ...) checks its pinned Arm GNU toolchain, cross-builds acados'
+libraries from source in the work directory (ADR-018; minutes, rebuilt on
+every build: there is no cache yet), then cross-compiles. Arm ships no
+darwin-arm64 host build of that toolchain, so on Apple-silicon Macs the build
+stops with exit `20` naming it; the end-to-end command-line cross build is not
+exercised by a test that runs without the toolchain. Bare-metal profiles are
+refused for OCP controllers (exit `50`, the section above); `apple-silicon`
+has no cross-compile flags (below). `jaxility hil` and `jaxility bench` take
+`cartpole` only.
+
+### MCP server: `ping` only
+
+`jaxility mcp serve` starts a FastMCP server with one tool, `ping`. The build,
+verify, bench, HIL and targets operations are command-line and Python calls;
+no MCP tool wraps them yet.
+
+### Self-contained project: host builds only
+
+`export_project` (`jaxility build --project`) copies acados' headers and the
+host's shared libraries into the project and links them through a
+loader-relative rpath. A cross bundle is refused: its project would carry the
+cross-built static archives (ADR-018), which `export_project` does not take
+yet. The vendored libraries are the local install's build, recorded by
+BLAKE3; they are not rebuilt from the pinned source as the cross path's
+archives are.
+
+### Live tuning: a harness channel, not XCP
+
+`build_tunable` puts a `discrete_step` controller's named parameters
+(`params=`, as `double`) in one struct; its A2L file addresses each member by
+`SYMBOL_LINK` to the struct plus an offset with ECU address 0, for a
+calibration tool to resolve from the final link's map. There is no XCP slave:
+at run time a parameter changes through the step server's `set` command over
+the runner's pipe or SSH, a SIL/HIL harness rather than the deployable
+runtime.
+
+### Plant in a separate process: host-tested
+
+`run_with_plant` is tested on the host: the controller's step server as a
+local process, the plant as a Python process over a pipe. The same server
+over `SshRunner.open()` is the hardware-in-the-loop path; it has not been run
+against a board. A `JaxonomyPlant` advances with one `jaxonomy.simulate` call
+per period (tens of milliseconds each on a laptop), so the loop is lock-step,
+not real time; the recorded step times are the controller's alone.
+
+### Tolerance rows of families with no HIL
+
+Every target family has equivalence rows, but only `cortex-a76`'s were
+measured (on a Pi 5). The other Arm families' rows (`cortex-a55`, `cortex-m4`,
+...) copy them and say so in their `rationale`; each is re-derived when its
+HIL lands. A caller can state a tighter bound per signal (`tolerances=`).
 
 ### Extended target families in `_FAMILY_CFLAGS`
 
