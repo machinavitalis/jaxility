@@ -162,6 +162,23 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   1e-12; Cortex-M4 builds are deterministic ELF32 ARM objects; each build
   writes a manifest `jaxility verify` accepts. Evidence:
   `test/unit/test_build_function.py`.
+- **Fixed point** (`jaxility.lowering.to_fixed_point`,
+  `jaxility.build_fixed_point`). A PI with stated ranges and jaxonomy's
+  saturated `PIDController2DOF` with recorded ranges run in closed loop at 16
+  and 32 bits within the stated error bound of the float controller over a
+  200-step input sequence; the generated C includes only `<stdint.h>`, has no
+  floating-point type, is bit-exact with the Python model, compiles for a
+  Cortex-M0 with no soft-float helper, and its formats are in the manifest.
+  Evidence: `test/unit/test_fixed_point.py`, `test/unit/test_build_checks.py`.
+- **Checks on the generated C** (`jaxility.lowering.check_generated_c`,
+  `build_function(..., static_check=...)`). The checkers the host has run
+  (`clang --analyze`, GCC `-fanalyzer`, strict warnings from both compilers;
+  `cppcheck` and `clang-tidy` when installed, else reported skipped); planted
+  null dereferences, uninitialized reads, shadowing and narrowing are named
+  with their checker and rule; an unjustified finding fails the build; each
+  checker's name and version and every finding are in the manifest.
+  Evidence: `test/unit/test_static_check.py`,
+  `test/unit/test_build_checks.py`.
 - **Structural cross-compile wrapper** (T-031,
   `jaxility.builder_cross`): composes a deterministic `compiler_argv`
   for the deployment target's toolchain. Verifies the binary against
@@ -398,6 +415,12 @@ and unknown fields are an error.
   loop run in one process to 1e-9; faults hit the named signals at exactly the
   stated steps; the `BenchRecord` carries each step's time. Evidence:
   `test/unit/test_plant_process.py`.
+- **Rates mapped to cores** (`jaxility.schedule.place`, `rates_of`). A
+  model's periodic blocks (from a jaxonomy diagram) and their measured step
+  times (`BenchRecord`) are placed on cores with rate-monotonic response-time
+  analysis; the verdict and response times match a hand-worked example, and an
+  unschedulable set names the task and the deadline it misses. Evidence:
+  `test/unit/test_schedule.py`.
 - **Benchmark harness** (`jaxility.bench`, `jaxility bench cartpole
   --target pi5`). Times the bare acados solve on the target and emits a
   `BenchRecord` (min/mean/p50/p99/σ, jitter, peak RSS, `meets_1khz`)

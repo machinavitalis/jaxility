@@ -442,6 +442,36 @@ against a board. A `JaxonomyPlant` advances with one `jaxonomy.simulate` call
 per period (tens of milliseconds each on a laptop), so the loop is lock-step,
 not real time; the recorded step times are the controller's alone.
 
+### Fixed point: what converts
+
+`to_fixed_point` takes add, subtract, multiply, division by a constant,
+max/min (limits), abs, squares, constant matrix products and static reshapes;
+division by a signal, traced `cond` / `where`, comparisons and integer casts
+are refused by name (so jaxonomy's `clamping` anti-windup does not convert;
+`back_calc` does). The error bound is rigorous but can be loose: it holds
+while every float signal stays inside its analyzed range (stated, or recorded
+over the inputs given) and does not see a plant's stability. Constants round
+to nearest; values past a range saturate at the format's limit (the range
+widened to a power of two), not at the stated bound. The C uses `int64_t`
+products, which a Cortex-M0 computes with integer helpers.
+
+### Static checks: the host's checkers only
+
+`check_generated_c` runs the compilers' analyzers and strict warnings, and
+`cppcheck` / `clang-tidy` only when installed (they are not shipped or
+fetched). No coding-standard rule set is checked. CasADi's
+generated C draws `-Wunused-parameter` and `-Wmissing-prototypes` findings
+(its entry points and their header), which a build must justify.
+
+### Placement: cores only
+
+`jaxility.schedule.place` assigns periodic tasks to cores (first fit by
+utilization, rate-monotonic priorities, response-time analysis with deadlines
+at most the period). It has no buses or messages, so the end-to-end latency
+of a chain that crosses a core or a bus is not computed; blocking, release
+jitter and context-switch cost are not modelled; execution times are the
+worst measured cycle of a `BenchRecord`, not a WCET analysis.
+
 ### Tolerance rows of families with no HIL
 
 Every target family has equivalence rows, but only `cortex-a76`'s were

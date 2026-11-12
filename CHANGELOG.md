@@ -36,6 +36,12 @@ live in commits, not here.
 
 ### HIL and live tuning
 
+- **Rates mapped to cores** (`jaxility.schedule.place`, `rates_of`). Takes a
+  model's rates (or a jaxonomy system), each task's measured step time (a
+  `BenchRecord`) and a core count; returns a placement with per-core load,
+  worst-case response times from rate-monotonic analysis, and the deadline
+  each task would miss.
+
 - **`jaxility hil cartpole --target host|pi5`** runs step-locked HIL parity
   and prints the `HILReport`; the host reference is a library call,
   `jaxility.hil.ocp_closed_loop_reference`.
@@ -50,6 +56,19 @@ live in commits, not here.
 
 ### Lowering
 
+- **Fixed point** (`jaxility.lowering.to_fixed_point`). A controller (a JAX
+  step or a `discrete_step`) gets a Q format per signal for a 16- or 32-bit
+  word from stated or recorded ranges, integer-only C, a bit-accurate Python
+  model, and an error bound against the float controller, per step and over a
+  run (`error_bound_over`); `manifest_entries()` records the formats.
+- **Checks on the generated C** (`jaxility.lowering.check_generated_c`).
+  Runs the checkers the host has (`clang --analyze`, GCC `-fanalyzer`, strict
+  warnings; `cppcheck` / `clang-tidy` if installed, else reported skipped),
+  records each finding with the checker's name and version
+  (`manifest_entries()`), and `assert_clean()` fails on an unjustified one.
+  `build_function(..., static_check=...)` runs them before compiling and
+  writes the results into the manifest; `jaxility.build_fixed_point` builds a
+  fixed-point controller and records its formats.
 - **Stateless event blocks in `discrete_step`.** A block with zero-crossing
   events but no state or mode (jaxonomy's `DeadZone`) is taken; one with
   state or a mode is refused by its name path. `UnsupportedOp.block` names

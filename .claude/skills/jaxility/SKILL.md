@@ -222,6 +222,21 @@ hash.
 - **Mix in target-specific Python imports in user-facing code.** Use
   the `--target` flag; let Jaxility dispatch.
 
+## Fixed point, static checks, placement
+
+- **No FPU:** `jaxility.lowering.to_fixed_point(step, recorded=..., word_length=16)`
+  gives a Q format per signal, integer-only C (`.c_source`), a bit-accurate
+  model (`.step_int`) and an error bound (`.error_bound_over(n)`);
+  `jaxility.build_fixed_point(fx, target="cortex-m4", out_dir=...)` builds it
+  and records the formats in the manifest.
+- **Checks on the C:** `jaxility.lowering.check_generated_c(path)` runs the
+  checkers the host has and names each finding's checker and rule. In a build,
+  `build_function(..., static_check=True, justifications={...})` fails on an
+  unjustified finding and records the results in the manifest.
+- **Cores:** `jaxility.schedule.place(diagram, cores=2, step_times={"controller":
+  bench_record})` places the model's periodic blocks with rate-monotonic
+  response-time analysis and names any deadline missed.
+
 ## Coverage and limits
 
 The lowering pipeline supports a subset of JAX:
