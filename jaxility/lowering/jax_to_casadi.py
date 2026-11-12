@@ -96,6 +96,12 @@ class UnsupportedOp:
     suggestion: str
     """The documented workaround."""
 
+    block: str | None = None
+    """The name path of the jaxonomy block the operation comes from (when
+    a diagram is lowered through :func:`~jaxility.lowering.discrete_step`;
+    two names joined by ``" or "`` when blocks of one kind both hold it);
+    ``None`` otherwise."""
+
 
 @dataclass(frozen=True)
 class CasadiFunction:
@@ -1194,6 +1200,12 @@ def _trace(
         failures=[],
     )
     _walk(walk, list(jaxpr.eqns), env)
+    locate = getattr(jax_fn, "locate_unsupported", None)
+    if walk.failures and callable(locate):
+        # A discrete_step of a jaxonomy diagram: name each operation's block.
+        walk.failures = list(
+            locate(tuple(walk.failures), dtype=dtype, target_family=target_family)
+        )
     return ca, closed, ca_inputs, env, walk
 
 
@@ -1227,11 +1239,15 @@ def _coverage_error(
             f"suggestion; for {first.op!r}: {first.suggestion}",
         )
     if len(failures) == 1 and not loops:
+        block = f" in block {first.block}" if first.block else ""
         where = f" (at {first.source})" if first.source else ""
-        message = f"{headline}{where}"
+        message = f"{headline}{block}{where}"
     else:
         listing = "; ".join(
-            f"{f.op!r}" + (f" at {f.source}" if f.source else "") for f in failures
+            f"{f.op!r}"
+            + (f" in block {f.block}" if f.block else "")
+            + (f" at {f.source}" if f.source else "")
+            for f in failures
         )
         message = f"{headline} {len(failures)} operations do not lower: {listing}."
     return CoverageError(

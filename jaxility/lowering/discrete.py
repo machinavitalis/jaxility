@@ -21,15 +21,20 @@ simulation applies at each sample time ``t[n]``::
     y[n]   = g(t[n], x[n], u[n])     # the sample held until t[n+1]
 
 What is refused, and why, is in ``KNOWN_GAPS.md`` ("jaxonomy systems as
-step functions"): continuous state, zero-crossing events, more than one
-rate, and an update or output that reads the time.
+step functions"): continuous state, zero-crossing events on a block with
+state or a mode, more than one rate, and an update or output that reads the
+time. A block with zero-crossing events and neither state nor a mode
+(jaxonomy's ``DeadZone``) gives the same outputs at every sample, so it is
+taken. When :func:`~jaxility.lowering.translate` refuses the step, each
+:class:`~jaxility.lowering.UnsupportedOp` names the block it comes from
+(``UnsupportedOp.block``, the block's name path in the diagram).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import jax
@@ -75,6 +80,26 @@ class DiscreteStep:
 
     param_values: tuple[np.ndarray, ...]
     """The context's values of :attr:`param_names`, in order."""
+
+
+class _StepFunction:
+    """The step, plus a way for the translator to name the block an
+    unsupported operation comes from (jaxonomy records the library's source
+    line, not the user's block)."""
+
+    def __init__(self, fn: Callable[..., Any], locate: Callable[..., Any]) -> None:
+        self._fn = fn
+        self._locate = locate
+        self.__name__ = "step"
+
+    def __call__(self, *args: Any) -> Any:
+        return self._fn(*args)
+
+    def locate_unsupported(
+        self, failures: tuple[Any, ...], *, dtype: str, target_family: str
+    ) -> tuple[Any, ...]:
+        """Fill each failure's ``block`` with the name path of its block."""
+        return tuple(self._locate(failures, dtype=dtype, target_family=target_family))
 
 
 def _refuse(message: str, op: str, suggestion: str) -> CoverageError:
@@ -152,8 +177,9 @@ def discrete_step(
     Raises
     ------
     CoverageError
-        The system is not a jaxonomy system; it has continuous state or
-        zero-crossing events; its periodic events run at more than one rate
+        The system is not a jaxonomy system; it has continuous state, or
+        zero-crossing events on a block with state or a mode (named); its
+        periodic events run at more than one rate
         or start after t = 0; its update or outputs read the time; or
         ``input_shapes`` does not match its input ports.
     """
@@ -191,9 +217,31 @@ def discrete_step(
             "discretise the dynamics into a discrete block (or lower the "
             "continuous dynamics as an OCP model with translate()).",
         )
-    if system.zero_crossing_events.num_events:
+    leaves = list(getattr(system, "leaf_systems", None) or [system])
+    stateful = []
+    for leaf in leaves:
+        if not leaf.zero_crossing_events.num_events:
+            continue
+        sub = ctx[leaf.system_id]
+        held = [
+            what
+            for what, value in (
+                ("discrete state", sub.discrete_state),
+                ("continuous state", sub.continuous_state),
+            )
+            if ravel_pytree(value)[0].size
+        ]
+        if sub.has_mode:
+            held.append("a mode")
+        if held:
+            stateful.append(f"{leaf.name_path_str} ({' and '.join(held)})")
+    if stateful:
+        # A block with no state and no mode gives the same outputs at every
+        # sample whatever its events do between samples; one with state or a
+        # mode can switch between samples, which a step function cannot.
         raise _refuse(
-            f"{name!r} has zero-crossing events, which fire between samples",
+            f"{name!r} has zero-crossing events on blocks with state or a mode, "
+            f"which can switch between samples: {', '.join(stateful)}",
             "jaxonomy[zero-crossing]",
             "express the switching as a discrete update at the sample rate.",
         )
@@ -252,8 +300,50 @@ def discrete_step(
     def fn(state: Any, *args: Any) -> tuple[Any, ...]:
         return step_at(time0, state, *args)
 
+    def blocks_of(leaf: Any) -> Callable[..., Any]:
+        """The leaf's own outputs and updates, its inputs held: nothing upstream."""
+
+        def own(*values: Any) -> tuple[Any, ...]:
+            with ExitStack() as stack:
+                for port, value in zip(leaf.input_ports, values):
+                    stack.enter_context(port.fixed(value))
+                outputs = [port.eval(ctx) for port in leaf.output_ports]
+                updates = [e.callback(ctx) for e in leaf.periodic_events.events]
+            return (*outputs, *updates)
+
+        return own
+
+    def locate(failures: tuple[Any, ...], *, dtype: str, target_family: str) -> Any:
+        from .jax_to_casadi import find_unsupported
+
+        owners: dict[tuple[str, str | None], list[str]] = {}
+        with ExitStack() as stack:
+            for port, shape in zip(system.input_ports, input_shapes):
+                stack.enter_context(port.fixed(jnp.zeros(shape)))
+            for leaf in leaves:
+                try:
+                    values = [port.eval(ctx) for port in leaf.input_ports]
+                    found = find_unsupported(
+                        blocks_of(leaf),
+                        in_shapes=tuple(tuple(np.shape(v)) for v in values),
+                        dtype=dtype,  # type: ignore[arg-type]
+                        target_family=target_family,
+                    )
+                except Exception:  # noqa: BLE001 - attribution is best effort
+                    continue
+                for op in found:
+                    owners.setdefault((op.op, op.source), [])
+                    if leaf.name_path_str not in owners[(op.op, op.source)]:
+                        owners[(op.op, op.source)].append(leaf.name_path_str)
+        return tuple(
+            replace(f, block=" or ".join(owners[(f.op, f.source)]))
+            if (f.op, f.source) in owners
+            else f
+            for f in failures
+        )
+
     return DiscreteStep(
-        fn=fn,
+        fn=_StepFunction(fn, locate),
         in_shapes=(
             tuple(flat_state.shape),
             *(tuple(s) for s in input_shapes),
