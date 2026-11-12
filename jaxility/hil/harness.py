@@ -30,11 +30,13 @@ same trace contract and flows through this exact harness unchanged.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..testing.equivalence import EquivalenceReport, Trajectory, compare
+from ..testing.tolerances import Tolerance
 from .runner import TargetRunner
 from .trace import HIL_TRACE_SCHEMA_V0, StateSchema, parse_trace
 
@@ -81,6 +83,7 @@ def run_hil(
     schema: StateSchema,
     n_steps: int,
     seed: int = 0,
+    tolerances: Mapping[str, Tolerance | tuple[float, float]] | None = None,
 ) -> HILReport:
     """Run the artifact through ``runner`` and compare it to ``reference``.
 
@@ -101,6 +104,9 @@ def run_hil(
         The quantities and per-step shapes the trace must carry.
     n_steps, seed : int
         Cycle count and deterministic seed, passed through to the target.
+    tolerances : Mapping | None
+        Per-signal bounds stated by the caller (see
+        :func:`jaxility.testing.equivalence.compare`).
 
     Returns
     -------
@@ -116,7 +122,13 @@ def run_hil(
     """
     raw = runner.run(n_steps=n_steps, seed=seed)
     candidate = parse_trace(raw, schema, n_steps=n_steps)
-    report = compare(reference, candidate, target_family=target_family, dtype=dtype)
+    report = compare(
+        reference,
+        candidate,
+        target_family=target_family,
+        dtype=dtype,
+        tolerances=tolerances,
+    )
     return HILReport(
         runner_label=runner.label,
         n_steps=n_steps,

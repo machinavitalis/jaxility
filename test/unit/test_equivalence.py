@@ -106,8 +106,9 @@ def test_assert_passed_is_silent_on_pass() -> None:
 
 
 @pytest.mark.unit
-def test_actuator_corruption_fails_with_actuator_suggestion() -> None:
-    """Adding a constant offset to actuator_torque trips the actuator suggestion."""
+def test_actuator_corruption_fails_with_a_suggestion_of_what_was_measured() -> None:
+    """A constant offset on actuator_torque fails it alone; the suggestion
+    reports the measured error, not a cause guessed from the name."""
     source = _make_trajectory()
     candidate = {k: v.copy() for k, v in source.items()}
     # 10 N·m offset on every actuator at every step — well above the float64
@@ -126,33 +127,32 @@ def test_actuator_corruption_fails_with_actuator_suggestion() -> None:
     assert actuator.first_violation_step == 0
     assert actuator.max_abs_error >= 9.9
     assert actuator.suggestion is not None
-    assert "actuat" in actuator.suggestion.lower()
+    assert "first exceeds its bound at step 0" in actuator.suggestion
+    assert "holds about steady" in actuator.suggestion
+    assert "template" not in actuator.suggestion
     # The other quantities should still pass — the corruption is local.
     others = [qd for qd in report.per_quantity if qd.quantity != "actuator_torque"]
     assert all(qd.passed for qd in others)
 
 
 @pytest.mark.unit
-def test_early_step_divergence_suggests_integration_error() -> None:
-    """Large-magnitude early-step divergence trips the integration hint."""
+def test_growing_divergence_is_reported_as_growing() -> None:
+    """A drift that grows over the run is reported as growing, from step 1."""
     source = _make_trajectory(n_steps=200)
     candidate = {k: v.copy() for k, v in source.items()}
-    # 5-rad position offset at every step → both early and not actuator-related.
-    candidate["joint_position"] = candidate["joint_position"] + 5.0
+    drift = np.linspace(0.0, 5.0, 200)[:, None]
+    candidate["joint_position"] = candidate["joint_position"] + drift
 
     report = eqv.compare(
         source, candidate, target_family="mock-cortex-a", dtype="float64"
     )
 
-    assert report.overall_passed is False
     pos = next(qd for qd in report.per_quantity if qd.quantity == "joint_position")
     assert pos.passed is False
-    assert pos.first_violation_step == 0
+    assert pos.first_violation_step == 1
     assert pos.suggestion is not None
-    assert (
-        "integration" in pos.suggestion.lower()
-        or "instability" in pos.suggestion.lower()
-    )
+    assert "grows" in pos.suggestion and "at step 199" in pos.suggestion
+    assert "integration" not in pos.suggestion.lower()
 
 
 @pytest.mark.unit

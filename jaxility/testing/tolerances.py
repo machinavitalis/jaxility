@@ -63,10 +63,10 @@ class Tolerance(BaseModel):
     rel_tol: float
     """Relative-error bound on a per-step basis (``|a - b| / max(|a|, |b|)``)."""
 
-    grade: NumericalGrade
+    grade: NumericalGrade = "approximate"
     """Categorical grade; documents the *intent* of the bound."""
 
-    rationale: str
+    rationale: str = "stated by the caller"
     """One-line justification recorded in the contract; surfaces in PR review."""
 
 
@@ -323,6 +323,36 @@ TOLERANCE_TABLE: dict[tuple[str, str, str], Tolerance] = {
 }
 
 
+# Every other target profile's family. These targets have no HIL run yet, so
+# nothing has been measured on them; their rows are the cortex-a76 rows (the
+# same generated C, the same IEEE-754 arithmetic at each dtype), named as such.
+UNMEASURED_FAMILIES: tuple[str, ...] = (
+    "cortex-a55",
+    "cortex-a78",
+    "cortex-a710",
+    "neoverse-n1",
+    "qualcomm-iq10",
+    "apple-silicon",
+    "cortex-m4",
+    "ethos-u55",
+    "ethos-u65",
+)
+"""Families whose rows mirror ``cortex-a76`` until HIL measures them."""
+
+for _family in UNMEASURED_FAMILIES:
+    for (_src, _dtype, _quantity), _row in list(TOLERANCE_TABLE.items()):
+        if _src == "cortex-a76":
+            TOLERANCE_TABLE[(_family, _dtype, _quantity)] = _row.model_copy(
+                update={
+                    "rationale": (
+                        f"Mirrors cortex-a76 x {_dtype}: the same generated C and "
+                        f"IEEE-754 {_dtype} arithmetic; not measured on {_family} "
+                        "silicon (no HIL run on it yet)."
+                    )
+                }
+            )
+
+
 def lookup_tolerance(target_family: str, dtype: str, quantity: str) -> Tolerance:
     """Return the tolerance row for a ``(target_family, dtype, quantity)``.
 
@@ -338,9 +368,11 @@ def lookup_tolerance(target_family: str, dtype: str, quantity: str) -> Tolerance
     except KeyError:
         raise KeyError(
             f"No tolerance row for (target_family={target_family!r}, "
-            f"dtype={dtype!r}, quantity={quantity!r}). Add an entry to "
-            f"jaxility.testing.tolerances.TOLERANCE_TABLE and document it "
-            f"in test/EQUIVALENCE.md before lowering for this combination."
+            f"dtype={dtype!r}, quantity={quantity!r}). State one for this "
+            f"signal: compare(..., tolerances={{{quantity!r}: "
+            f"Tolerance(abs_tol=..., rel_tol=...)}}) (run_hil takes the same "
+            f"argument). The library's documented rows are "
+            f"jaxility.testing.tolerances.TOLERANCE_TABLE (test/EQUIVALENCE.md)."
         ) from None
 
 

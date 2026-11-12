@@ -169,6 +169,27 @@ the nx=4 Cartpole layout (`joint_position`/`joint_velocity` are 2-vectors).
 | `joint_velocity`    | `1e-9`   | `1e-7`   | `ulp-bounded` | Same closed-loop ULP regime as joint_position.   |
 | `actuator_torque`   | `1e-9`   | `1e-7`   | `ulp-bounded` | Control round-trips through the acados solve without an extra integration step; same ULP regime. |
 
+### Families with no HIL run yet (rows mirror `cortex-a76`)
+
+Every other target profile's family — `cortex-a55`, `cortex-a78`,
+`cortex-a710`, `neoverse-n1`, `qualcomm-iq10`, `apple-silicon`,
+`cortex-m4`, `ethos-u55`, `ethos-u65` — carries the `cortex-a76` rows at
+both `float32` and `float64`, for `joint_position`, `joint_velocity` and
+`actuator_torque`, with the same `abs_tol`, `rel_tol` and grade. The
+generated C and the IEEE-754 arithmetic at each dtype are the same; nothing
+has been measured on these chips (no HIL run on them yet), and each row's
+`rationale` says so. A family's rows are re-derived when its HIL lands.
+
+## Tolerances stated by the caller
+
+A comparison of signals the table does not name (a speed controller's
+`speed` and `voltage`, say) does not need a table row:
+`compare(..., tolerances={"voltage": Tolerance(abs_tol=..., rel_tol=...)})`
+(or an `(abs_tol, rel_tol)` pair) states the bound for that comparison, and
+`run_hil` takes the same argument. A stated bound replaces the table's row
+for that signal; it is recorded on the report (`rationale` "stated by the
+caller" unless given).
+
 ## Violation rule
 
 A quantity fails the equivalence check when **both** the per-step
@@ -190,8 +211,10 @@ This avoids two pathologies:
   permissive at large scale.
 
 The first time step where the conjunction holds is the
-`first_violation_step` on the report; the `_suggest` heuristic uses
-that step plus the quantity name to pick a structured hint.
+`first_violation_step` on the report. A failed quantity's `suggestion`
+reports only what the comparison measured: that step and its error against
+the bound, the largest error and its step, how many steps exceed the bound,
+and whether the error grows, shrinks or holds after the first violation.
 
 ## How to add a quantity
 

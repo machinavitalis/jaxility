@@ -24,6 +24,7 @@ tolerances come from the documented table (no magic numbers).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 import numpy as np
@@ -48,10 +49,10 @@ Trajectory = dict[str, QuantityArray]
 """A trajectory is a mapping from quantity name to its per-step array.
 
 Quantity names are free-form strings (``"joint_position"``,
-``"joint_velocity"``, ``"actuator_torque"``, ...) but must appear as
-keys of the tolerance table for the chosen ``(target_family, dtype)``
-or :func:`compare` raises a :class:`KeyError`-style miss (PATTERNS §7.4
-— no silent default).
+``"speed"``, ...). Each needs a tolerance: stated by the caller
+(``compare(..., tolerances=...)``) or a row of the tolerance table for the
+chosen ``(target_family, dtype)``; otherwise :func:`compare` raises a
+:class:`KeyError` (PATTERNS §7.4 — no silent default).
 """
 
 
@@ -131,56 +132,43 @@ class EquivalenceReport(BaseModel):
 
 def _suggest(
     quantity: str,
-    source: QuantityArray,
-    candidate: QuantityArray,
+    per_step_abs: np.ndarray,
+    violation_mask: np.ndarray,
     tolerance: Tolerance,
-    first_violation: int | None,
 ) -> str | None:
-    """Pick a structured suggestion for a failed quantity.
+    """Describe a failed quantity by what the comparison measured, and only that.
 
-    The heuristic is intentionally small for now — three named
-    patterns plus a generic fallback. The shape grows as real codegen
-    surfaces real bug modes (T-027 onward).
+    Names the first violating step and its error against the bound, the
+    largest error and its step, how many steps violate, and whether the error
+    grows, shrinks or holds after the first violation. It does not guess a
+    cause from the quantity's name.
     """
-    if first_violation is None:
+    if not violation_mask.any():
         return None
-
-    diffs = np.abs(source - candidate)
-    abs_max = float(diffs.max(initial=0.0))
-
-    # Actuation-quantity heuristic runs first: when the corruption is on an
-    # actuator output, the name of the quantity is a much stronger signal than
-    # the step at which the divergence first appears (a constant offset on the
-    # actuator output trips at step 0, which would otherwise look like an
-    # integration error).
-    quant_lower = quantity.lower()
-    if any(tag in quant_lower for tag in ("torque", "actuator", "motor")):
-        return (
-            f"Divergence is in an actuation quantity ({quantity!r}); the "
-            "actuator block in the candidate likely differs from the source "
-            "(quantisation, friction model, or gain). Inspect the "
-            "actuator template parameters."
-        )
-
-    early = first_violation < max(1, len(source) // 10)
-    if early and abs_max > 100 * tolerance.abs_tol:
-        return (
-            "Early-step divergence with magnitude >> tolerance suggests an "
-            "integration-error or numerical-instability issue; check the "
-            "integrator settings and the dtype of the candidate run."
-        )
-
-    if tolerance.grade == "ulp-bounded" and abs_max < 10 * tolerance.abs_tol:
-        return (
-            "Small divergence near ULP-bounded tolerance; check that the "
-            "candidate's dtype matches the target profile's expected dtype "
-            "(float32 vs. float64)."
-        )
-
+    first = int(np.argmax(violation_mask))
+    peak = int(np.argmax(per_step_abs))
+    count = int(violation_mask.sum())
+    after = per_step_abs[first:]
+    if after.size >= 3:
+        third = max(1, after.size // 3)
+        early = float(np.mean(after[:third]))
+        late = float(np.mean(after[-third:]))
+        if late >= 2.0 * early:
+            trend = "grows"
+        elif late <= 0.5 * early:
+            trend = "shrinks"
+        else:
+            trend = "holds about steady"
+        shape = f"After step {first} the error {trend} (mean {early:.3e} over the "
+        shape += f"first third, {late:.3e} over the last)."
+    else:
+        shape = f"Only {after.size} step(s) follow the first violation."
     return (
-        f"Divergence first exceeded tolerance at step {first_violation}; "
-        "no canonical-pattern match. Inspect the quantity's source vs. "
-        "candidate trace around that step."
+        f"{quantity!r} first exceeds its bound at step {first} (|error| "
+        f"{float(per_step_abs[first]):.3e} against abs_tol "
+        f"{tolerance.abs_tol:.3e}); the largest |error| is "
+        f"{float(per_step_abs[peak]):.3e} at step {peak}; {count} of "
+        f"{per_step_abs.size} steps exceed the bound. {shape}"
     )
 
 
@@ -236,7 +224,7 @@ def _compute_divergence(
         passed = True
 
     suggestion = (
-        _suggest(quantity, source, candidate, tolerance, first_violation)
+        _suggest(quantity, per_step_abs, violation_mask, tolerance)
         if not passed
         else None
     )
@@ -258,6 +246,7 @@ def compare(
     *,
     target_family: str,
     dtype: Literal["float32", "float64"],
+    tolerances: Mapping[str, Tolerance | tuple[float, float]] | None = None,
 ) -> EquivalenceReport:
     """Compare a source trajectory against a candidate trajectory.
 
@@ -282,6 +271,11 @@ def compare(
         Precision the candidate was evaluated at. The source is always
         evaluated at the highest available precision; ``dtype`` here
         names the *candidate's* precision.
+    tolerances : Mapping[str, Tolerance | tuple[float, float]] | None
+        Bounds stated by the caller, per signal: a :class:`Tolerance` or an
+        ``(abs_tol, rel_tol)`` pair. A signal named here is compared under
+        that bound instead of the table's row, so a controller's own
+        signals (``"speed"``, ``"voltage"``) need no library edit.
 
     Returns
     -------
@@ -294,10 +288,9 @@ def compare(
     ------
     KeyError
         Propagated from :func:`jaxility.testing.tolerances.lookup_tolerance`
-        when the tolerance table has no row for the chosen
-        ``(target_family, dtype, quantity)``. There is no silent
-        default — adding a quantity to a target is a deliberate
-        tolerance-table entry (PATTERNS §7.4).
+        when a quantity has no stated tolerance and the table has no row
+        for ``(target_family, dtype, quantity)``. There is no silent
+        default; the message says how to state one (PATTERNS §7.4).
     EquivalenceError
         If a quantity is in ``source`` but not in ``candidate`` (or
         vice versa), or if their shapes disagree. (Audit N-4 fix: the
@@ -319,9 +312,25 @@ def compare(
             f"{sorted(missing_in_source)}"
         )
 
+    stated: dict[str, Tolerance] = {}
+    for name, value in (tolerances or {}).items():
+        if isinstance(value, Tolerance):
+            stated[name] = value
+        else:
+            abs_tol, rel_tol = value
+            stated[name] = Tolerance(abs_tol=float(abs_tol), rel_tol=float(rel_tol))
+    unknown = set(stated) - set(source)
+    if unknown:
+        raise EquivalenceError(
+            f"tolerances given for signals the trajectories do not carry: "
+            f"{sorted(unknown)}"
+        )
+
     per_quantity: list[QuantityDivergence] = []
     for quantity in sorted(source):
-        tolerance = lookup_tolerance(target_family, dtype, quantity)
+        tolerance = stated.get(quantity) or lookup_tolerance(
+            target_family, dtype, quantity
+        )
         per_quantity.append(
             _compute_divergence(
                 quantity, source[quantity], candidate[quantity], tolerance
