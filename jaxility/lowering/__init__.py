@@ -22,6 +22,12 @@ from .coverage import (
     lookup,
 )
 from .discrete import DiscreteStep, discrete_step
+from .fixed_point import (
+    FixedPointController,
+    FixedPointReport,
+    QFormat,
+    to_fixed_point,
+)
 from .jax_to_casadi import (
     JAX_TO_CASADI_SCHEMA_V0,
     CasadiFunction,
@@ -44,8 +50,11 @@ __all__ = [
     "CheckerRun",
     "CoverageEntry",
     "DiscreteStep",
+    "FixedPointController",
+    "FixedPointReport",
     "JAX_TO_CASADI_SCHEMA_V0",
     "OcpTemplateSpec",
+    "QFormat",
     "StaticCheckReport",
     "StaticFinding",
     "UnsupportedOp",
@@ -57,5 +66,6 @@ __all__ = [
     "find_unsupported",
     "generate_dynamics",
     "lookup",
+    "to_fixed_point",
     "translate",
 ]
