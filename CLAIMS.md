@@ -169,7 +169,10 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   200-step input sequence; the generated C includes only `<stdint.h>`, has no
   floating-point type, is bit-exact with the Python model, compiles for a
   Cortex-M0 with no soft-float helper, and its formats are in the manifest.
-  Evidence: `test/unit/test_fixed_point.py`, `test/unit/test_build_checks.py`.
+  Word lengths can differ per signal: the PID with its state at 32 bits and
+  the rest at 16 stays within its bound over 400 steps, its mixed `int32_t` /
+  `int16_t` C bit-exact with the model. Evidence:
+  `test/unit/test_fixed_point.py`, `test/unit/test_build_checks.py`.
 - **Checks on the generated C** (`jaxility.lowering.check_generated_c`,
   `build_function(..., static_check=...)`). The checkers the host has run
   (`clang --analyze`, GCC `-fanalyzer`, strict warnings from both compilers;

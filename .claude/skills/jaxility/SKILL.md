@@ -224,8 +224,9 @@ hash.
 
 ## Fixed point, static checks, placement
 
-- **No FPU:** `jaxility.lowering.to_fixed_point(step, recorded=..., word_length=16)`
-  gives a Q format per signal, integer-only C (`.c_source`), a bit-accurate
+- **No FPU:** `jaxility.lowering.to_fixed_point(step, recorded=..., word_length=16,
+  word_lengths={"state": 32})` gives a Q format per signal (a word length per
+  named input or output), integer-only C (`.c_source`), a bit-accurate
   model (`.step_int`) and an error bound (`.error_bound_over(n)`);
   `jaxility.build_fixed_point(fx, target="cortex-m4", out_dir=...)` builds it
   and records the formats in the manifest.

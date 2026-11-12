@@ -453,7 +453,12 @@ while every float signal stays inside its analyzed range (stated, or recorded
 over the inputs given) and does not see a plant's stability. Constants round
 to nearest; values past a range saturate at the format's limit (the range
 widened to a power of two), not at the stated bound. The C uses `int64_t`
-products, which a Cortex-M0 computes with integer helpers.
+products, which a Cortex-M0 computes with integer helpers. Word lengths are 16
+or 32 bits, set per input and output (`word_lengths=`); an intermediate takes
+the widest word it reads, and an array signal has one format for all its
+elements (a state vector's format is set by its widest element). Nothing
+proposes the word lengths for a stated precision: the user widens a signal and
+reads the bound.
 
 ### Static checks: the host's checkers only
 

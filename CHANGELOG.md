@@ -61,6 +61,11 @@ live in commits, not here.
   word from stated or recorded ranges, integer-only C, a bit-accurate Python
   model, and an error bound against the float controller, per step and over a
   run (`error_bound_over`); `manifest_entries()` records the formats.
+- **A word length per signal** (`to_fixed_point(..., word_lengths=...)`).
+  Inputs and outputs take 16 or 32 bits by name (a fed-back state's width
+  follows its input), intermediates take the widest word they read, and the C,
+  the model, the bounds and the manifest follow each signal's format; so an
+  integrator state can be 32 bits and the rest 16.
 - **Checks on the generated C** (`jaxility.lowering.check_generated_c`).
   Runs the checkers the host has (`clang --analyze`, GCC `-fanalyzer`, strict
   warnings; `cppcheck` / `clang-tidy` if installed, else reported skipped),
