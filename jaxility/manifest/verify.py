@@ -30,6 +30,7 @@ import sys
 from pathlib import Path
 from typing import Literal
 
+import blake3
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ..errors import ManifestError
@@ -67,6 +68,10 @@ class ChainReport(BaseModel):
 
     signature_status: Literal["absent", "verified", "invalid"]
     """Whether a signature was present and, if so, the verifier's verdict."""
+
+    artifact_hash_matches: bool | None = None
+    """Whether the artifact file given to verification hashes to the
+    manifest's ``artifact_content_hash``; ``None`` when no file was given."""
 
 
 class ManifestVerificationError(ManifestError):
@@ -249,11 +254,14 @@ def load_manifest(path: Path) -> Manifest:
 def verify_cli(
     manifest_path: Path,
     expected_hash_hex: str | None,
+    artifact_path: Path | None = None,
 ) -> int:
     """The ``jaxility verify`` entry point. Emits JSON to stdout.
 
-    Returns the per-PATTERNS §8.3 exit code (``0`` ok / ``40`` manifest
-    error / ``2`` invalid args). Used by the CLI dispatcher.
+    With ``artifact_path`` the artifact file's BLAKE3 must also equal the
+    manifest's ``artifact_content_hash`` (the binary is the one the manifest
+    attests). Returns the per-PATTERNS §8.3 exit code (``0`` ok / ``40``
+    manifest error / ``2`` invalid args). Used by the CLI dispatcher.
     """
     try:
         manifest = load_manifest(manifest_path)
@@ -277,5 +285,23 @@ def verify_cli(
             return EXIT_INVALID_ARGS
 
     report = verify_manifest(manifest, expected_content_hash=expected_bytes)
+    if artifact_path is not None:
+        if not artifact_path.is_file():
+            msg = f"artifact file not found: {artifact_path}"
+            print(json.dumps({"ok": False, "reason": msg}), file=sys.stdout)
+            print(msg, file=sys.stderr)
+            return EXIT_INVALID_ARGS
+        digest = blake3.blake3(artifact_path.read_bytes()).digest()
+        matches = digest == manifest.artifact_content_hash
+        update: dict[str, object] = {"artifact_hash_matches": matches}
+        if not matches and report.ok:
+            update["ok"] = False
+            update["reason"] = (
+                f"artifact {artifact_path.name} hashes to {digest.hex()}, not the "
+                f"manifest's artifact_content_hash "
+                f"{manifest.artifact_content_hash.hex()}: it is not the attested "
+                "binary."
+            )
+        report = report.model_copy(update=update)
     print(report.model_dump_json(), file=sys.stdout)
     return EXIT_OK if report.ok else EXIT_MANIFEST_ERROR

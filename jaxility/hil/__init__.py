@@ -15,6 +15,8 @@ Public surface (T-033):
   real Cortex-A target such as the Raspberry Pi 5).
 * :class:`StateSchema` / :func:`parse_trace` / :data:`CARTPOLE_SCHEMA` —
   the JSONL trace contract the on-target artifact emits.
+* :func:`ocp_closed_loop_reference` — the host reference of an OCP
+  controller's HIL comparison (acados control, RK4 plant).
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from .controller import (
     generate_controller_hil_source,
 )
 from .harness import HIL_REPORT_SCHEMA_V0, HILReport, run_hil
+from .reference import ocp_closed_loop_reference, rk4_step
 from .remote import build_controller_on_target
 from .runner import (
     DEFAULT_TIMEOUT_S,
@@ -57,6 +60,8 @@ __all__ = [
     "build_controller_hil_binary",
     "build_controller_on_target",
     "generate_controller_hil_source",
+    "ocp_closed_loop_reference",
     "parse_trace",
+    "rk4_step",
     "run_hil",
 ]

@@ -31,7 +31,6 @@ time.
 
 from __future__ import annotations
 
-import os
 import subprocess
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -93,17 +92,20 @@ def detect_acados_template_version() -> str:
 
 
 def _acados_source_dir() -> Path:
-    raw = os.environ.get(JAXILITY_ACADOS_DIR_ENV)
-    if raw:
-        return Path(raw).expanduser()
-    return DEFAULT_ACADOS_DIR
+    # The same tree the build loads (``jaxility.acados_env``): the recorded
+    # version is the version of the acados that was used.
+    from ..acados_env import resolve_acados_root
+
+    return resolve_acados_root()[0]
 
 
 def detect_acados_library_version() -> str:
     """Return the acados C library version string.
 
-    Strategy: ``git describe --tags --always`` against
-    ``$JAXILITY_ACADOS_DIR`` (default ``~/Dev/acados``).
+    Strategy: ``git describe --tags --always`` against the acados tree
+    :func:`jaxility.acados_env.resolve_acados_root` finds
+    (``$JAXILITY_ACADOS_DIR``, ``$ACADOS_SOURCE_DIR``, the installed
+    ``acados_template``'s tree, then ``~/Dev/acados``).
     The acados C library does not expose its version through a macro
     or symbol, so the git tag of the build tree is the truth.
 

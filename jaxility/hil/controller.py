@@ -31,13 +31,12 @@ The acados C call sequence is the one proven during bring-up — see the
 
 from __future__ import annotations
 
-import os
 import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..errors import HILError, ToolchainError
+from ..errors import HILError
 
 DEFAULT_HIL_BUILD_TIMEOUT_S = 180.0
 """Wall-clock budget for compiling the HIL binary."""
@@ -71,19 +70,9 @@ CARTPOLE_LQR_TRACE = (
 
 def _acados_root() -> Path:
     """Resolve the acados install (headers + libs). Loud if absent."""
-    root = os.environ.get("ACADOS_SOURCE_DIR")
-    if not root:
-        raise ToolchainError(
-            "ACADOS_SOURCE_DIR is not set; cannot locate the acados headers/libs "
-            "to build the HIL controller binary. Export it to your acados install."
-        )
-    p = Path(root)
-    if not (p / "include").is_dir() or not (p / "lib").is_dir():
-        raise ToolchainError(
-            f"ACADOS_SOURCE_DIR={root!r} does not look like an acados install "
-            f"(missing include/ or lib/)."
-        )
-    return p
+    from ..acados_env import ensure_acados
+
+    return ensure_acados(need_renderer=False)
 
 
 def _printf_statement(trace: tuple[TraceQuantity, ...]) -> str:

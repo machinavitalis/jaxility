@@ -64,6 +64,9 @@ class BuildBundle:
     target: Target
     solver: Any  # acados_template.AcadosOcpSolver
     shared_library_path: Path
+    manifest_path: Path | None = None
+    """The ``manifest.json`` ``jaxility verify`` reads, when one was written
+    (:func:`jaxility.build` writes it; the lower-level builders do not)."""
 
 
 def _locate_shared_library(work_dir: Path, model_name: str) -> Path:
@@ -122,9 +125,18 @@ def build_for_target(
     -------
     BuildBundle
         Artifact + manifest + live solver + library path.
+
+    Raises
+    ------
+    ToolchainError
+        acados is not usable (see :func:`jaxility.acados_env.ensure_acados`;
+        the message names the variable or install step that fixes it).
     """
     from acados_template import AcadosOcpSolver
 
+    from .acados_env import ensure_acados
+
+    ensure_acados()
     work_dir.mkdir(parents=True, exist_ok=True)
 
     log: list[BuildLogEntry] = []

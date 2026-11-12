@@ -812,6 +812,10 @@ def cross_build_for_target(
         )
     )
 
+    from .acados_env import ensure_acados
+
+    ensure_acados()
+
     # acados writes generated C under cwd; force it into ``work_dir``
     # and run code generation only (no host link step).
     json_filename = f"{ocp.model.name}.json"

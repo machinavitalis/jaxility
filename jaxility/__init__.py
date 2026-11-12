@@ -21,6 +21,7 @@ Top-level package. The subpackages map one-to-one to the architecture in
 Concrete contracts land in T-010..T-018.
 """
 
+from .api import build
 from .builder import BuildBundle, build_for_target
 from .builder_cross import (
     CrossCompilePlan,
@@ -42,7 +43,14 @@ from .builder_deps import (
     plan_dep_build,
     toolchain_file_for_target,
 )
+from .builder_function import (
+    FunctionBuild,
+    HostFunction,
+    build_function,
+    build_host,
+)
 from .manifest import Artifact
+from .project import ProjectExport, export_project
 
 __version__ = "1.1.0"
 __all__ = [
@@ -51,14 +59,21 @@ __all__ = [
     "CrossBuiltDeps",
     "CrossCompilePlan",
     "DepBuildPlan",
+    "FunctionBuild",
+    "HostFunction",
+    "ProjectExport",
     "__version__",
     "blasfeo_target_for_family",
+    "build",
     "build_cross_deps",
+    "build_function",
+    "build_host",
     "build_for_target",
     "cflags_for_family",
     "cross_build_for_target",
     "execute_cross_compile",
     "execute_dep_build",
+    "export_project",
     "link_args_for_prefix",
     "plan_cross_compile",
     "plan_dep_build",

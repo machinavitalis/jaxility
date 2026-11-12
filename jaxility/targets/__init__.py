@@ -41,8 +41,17 @@ from .models import (
     VectorExtension,
 )
 from .pi5 import PI5
+from .registry import (
+    ALL_TARGETS,
+    is_bare_metal,
+    is_host,
+    is_mock,
+    resolve_target,
+    target_status,
+)
 
 __all__ = [
+    "ALL_TARGETS",
     "APPLE_SILICON",
     "CORTEX_A55",
     "CORTEX_A78",
@@ -72,4 +81,9 @@ __all__ = [
     "UNVERIFIED_SHA256",
     "VectorExtension",
     "current_host_target",
+    "is_bare_metal",
+    "is_host",
+    "is_mock",
+    "resolve_target",
+    "target_status",
 ]
