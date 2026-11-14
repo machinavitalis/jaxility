@@ -103,7 +103,7 @@ def _step() -> Any:
         output_min=-12.0,
         output_max=12.0,
         anti_windup_method="back_calc",
-        anti_windup_gain=0.1,
+        anti_windup_gain=0.1 / 6.0,
         name="controller",
     )
     return discrete_step(pid, input_shapes=((), ()))
