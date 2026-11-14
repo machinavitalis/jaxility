@@ -79,6 +79,10 @@ live in commits, not here.
   state or a mode is refused by its name path. `UnsupportedOp.block` names
   the diagram block an unsupported operation comes from.
 
+- **NaN guards clean under float warnings.** The C that `max` / `min` and
+  a float-to-integer cast lower to builds with `-Wfloat-conversion` and
+  `-Wdouble-promotion` as errors: NaN is detected by comparisons, with no
+  double used as a Boolean and no `float` `INFINITY`.
 - **Saturation lowers.** `max` / `min` (`jnp.maximum`, `jnp.minimum`,
   `jnp.clip`) and `jnp.abs` translate to CasADi `fmax` / `fmin` / `fabs`,
   so a controller's limits are in the generated C. NaN, signed zeros and

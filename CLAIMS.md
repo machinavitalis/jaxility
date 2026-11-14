@@ -67,6 +67,11 @@ float32 / cortex-m rows):**
   to 0 as XLA does; float to bool, widening casts and casts of constants
   match JAX exactly; a cast that would round or wrap is refused by name
   (`test/unit/test_lowering_casts.py`).
+- The NaN handling of `max` / `min` and of a float-to-integer cast uses
+  no double as a Boolean and no `float` infinity: the C builds with
+  `-Werror=float-conversion -Werror=double-promotion` on the host
+  compiler and the pinned Cortex-M one
+  (`test/unit/test_nan_guard_warnings.py`).
 - Linear algebra: `matmul`.
 - Indexing: `slice[static]`, `dynamic_slice[static]`, `split`.
 - Shapes: `reshape` in JAX's row-major order; every handler's result is

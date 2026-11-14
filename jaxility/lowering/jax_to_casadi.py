@@ -391,15 +391,27 @@ def _square(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     return [xs[0] * xs[0]]
 
 
+def _numbers(a: Any, b: Any) -> Any:
+    """``1.0`` when neither operand is NaN, else ``0.0``.
+
+    Exactly one of ``a <= b`` and ``b < a`` holds for two numbers (infinities
+    included) and neither does with a NaN. Written as a sum of comparisons, not
+    ``&&`` or ``?:`` on doubles, so the C has no double used as a Boolean
+    (``-Wfloat-conversion``) and no ``float`` ``INFINITY`` promoted to double
+    (``-Wdouble-promotion``); CasADi folds ``a == a`` to 1, so that is not used.
+    """
+    return (a <= b) + (b < a)
+
+
 # Saturation: ``jnp.maximum`` / ``jnp.minimum`` / ``jnp.clip``. C's
 # fmax/fmin return the non-NaN operand where JAX (XLA) propagates NaN, so
-# a NaN operand is put back by subtracting ``a + b`` (NaN exactly when an
-# operand is NaN). Subtracting the zero branch keeps the sign of a zero
-# result, and the guard has a zero derivative, so the derivative is
-# CasADi's fmax/fmin one: 0.5 to each operand at a tie, as in JAX.
+# a NaN operand is put back by subtracting ``sqrt(numbers - 1)``: ``+0`` for
+# two numbers, ``sqrt(-1)``, a NaN, otherwise. Subtracting ``+0`` keeps the
+# sign of a zero result, and the guard's derivative is structurally zero (it
+# reads comparisons only), so the derivative is CasADi's fmax/fmin one: 0.5
+# to each operand at a tie, as in JAX.
 def _nan_propagating(ca: Any, fn: Any, a: Any, b: Any) -> Any:
-    both_numbers = ca.logic_and(ca.fabs(a) <= ca.inf, ca.fabs(b) <= ca.inf)
-    return fn(a, b) - ca.if_else(both_numbers, 0, a + b)
+    return fn(a, b) - ca.sqrt(_numbers(a, b) - 1)
 
 
 @_register("max")
@@ -539,10 +551,12 @@ def _convert_element_type(
         return [x != 0]
     if dst_kind == "int" and src_kind == "float":
         # XLA: truncate toward zero, saturate at the type's bounds, NaN -> 0.
+        # fmin drops a NaN, so NaN clamps to ``hi`` (positive) and the product
+        # with ``_numbers`` (0 for NaN) gives +0; no Boolean or INFINITY in C.
         lo, hi = _int_range(dst)
-        clamped = ca.fmin(ca.fmax(x, float(lo)), float(hi))
+        clamped = ca.fmax(ca.fmin(x, float(hi)), float(lo))
         truncated = clamped - ca.fmod(clamped, 1.0)
-        return [ca.if_else(ca.fabs(x) <= ca.inf, truncated, 0)]
+        return [truncated * _numbers(x, 0.0)]
     if dst_kind == "int" and src_kind in ("int", "bool"):
         lo, hi = _int_range(dst)
         src_lo, src_hi = _int_range(src)
