@@ -450,7 +450,13 @@ def build_fixed_point(
     :func:`build_function` does, and records every signal's Q format (with
     the word length, rounding and overflow) in the manifest
     (``fixed-point:<signal>``), plus the static checks when asked.
+    ``controller`` may also be a
+    :class:`~jaxility.lowering.WordLengthProposal`: its controller is built
+    and each certified run bound is recorded too
+    (``fixed-point-bound:<output>``).
     """
+    entries = controller.manifest_entries()
+    controller = getattr(controller, "controller", controller)
     resolved = resolve_target(target)
     if is_mock(resolved):
         raise TargetError(f"{resolved.name!r} is a mock profile; it builds nothing.")
@@ -470,7 +476,7 @@ def build_fixed_point(
         flags=flags,
         out=out,
         versions={
-            **controller.manifest_entries(),
+            **entries,
             **(report.manifest_entries() if report is not None else {}),
         },
         source_attestation_handle=source_attestation_handle,

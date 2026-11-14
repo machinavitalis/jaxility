@@ -230,6 +230,10 @@ hash.
   model (`.step_int`) and an error bound (`.error_bound_over(n)`);
   `jaxility.build_fixed_point(fx, target="cortex-m4", out_dir=...)` builds it
   and records the formats in the manifest.
+  `jaxility.lowering.propose_word_lengths(step, tolerances={"voltage": 0.01},
+  n_steps=400, recorded=...)` chooses 16 or 32 bits per signal so the run
+  bound meets each tolerance (`.word_lengths`, `.bounds`, `.controller`);
+  `build_fixed_point(proposal, ...)` also records the certified bounds.
 - **Checks on the C:** `jaxility.lowering.check_generated_c(path)` runs the
   checkers the host has and names each finding's checker and rule. In a build,
   `build_function(..., static_check=True, justifications={...})` fails on an

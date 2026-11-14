@@ -26,6 +26,8 @@ from .fixed_point import (
     FixedPointController,
     FixedPointReport,
     QFormat,
+    WordLengthProposal,
+    propose_word_lengths,
     to_fixed_point,
 )
 from .jax_to_casadi import (
@@ -58,6 +60,7 @@ __all__ = [
     "StaticCheckReport",
     "StaticFinding",
     "UnsupportedOp",
+    "WordLengthProposal",
     "assert_supported",
     "build_ocp",
     "check_generated_c",
@@ -66,6 +69,7 @@ __all__ = [
     "find_unsupported",
     "generate_dynamics",
     "lookup",
+    "propose_word_lengths",
     "to_fixed_point",
     "translate",
 ]

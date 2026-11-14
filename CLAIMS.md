@@ -178,6 +178,15 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   the rest at 16 stays within its bound over 400 steps, its mixed `int32_t` /
   `int16_t` C bit-exact with the model. Evidence:
   `test/unit/test_fixed_point.py`, `test/unit/test_build_checks.py`.
+- **Word lengths proposed for a stated precision**
+  (`jaxility.lowering.propose_word_lengths`). For a tolerance of 12/1024 V
+  on the limited PID's voltage it widens the state and the reference to 32
+  bits and leaves the rest at 16; the certified run bound (0.29 mV over 400
+  steps) is within the tolerance, the measured error of each scenario of the
+  suite (two sines and a step) is within the bound, no widened signal can be
+  narrowed and keep it, an unreachable tolerance is refused with the 32-bit
+  bound, and `build_fixed_point` records the bound in the manifest. Evidence:
+  `test/unit/test_word_length_proposal.py`.
 - **Checks on the generated C** (`jaxility.lowering.check_generated_c`,
   `build_function(..., static_check=...)`). The checkers the host has run
   (`clang --analyze`, GCC `-fanalyzer`, strict warnings from both compilers;

@@ -77,6 +77,8 @@ __all__ = [
     "FixedPointController",
     "FixedPointReport",
     "QFormat",
+    "WordLengthProposal",
+    "propose_word_lengths",
     "to_fixed_point",
 ]
 
@@ -2691,3 +2693,200 @@ def to_fixed_point(
         _program=prog,
         _out_tree=jax.tree_util.tree_structure(out_shape),
     )
+
+
+# ---------------------------------------------------------------------------
+# Word lengths proposed for a stated precision.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WordLengthProposal:
+    """Word lengths chosen by :func:`propose_word_lengths`, with their certificate.
+
+    :attr:`bounds` bounds ``|fixed - float|`` for each output at every one of
+    :attr:`n_steps` steps of a run (:meth:`FixedPointController.error_bound_over`),
+    under the same premise as that bound: every float signal stays inside the
+    range the analysis gave it (for recorded ranges, on the recorded inputs).
+    Each output named in :attr:`tolerances` has its bound within its
+    tolerance.
+    """
+
+    word_lengths: dict[str, int]
+    """16 or 32 for every input and output, by name (a fed-back output has its
+    input's)."""
+
+    controller: FixedPointController
+    """The controller converted with :attr:`word_lengths`; pass it, or the
+    proposal, to :func:`jaxility.build_fixed_point`."""
+
+    bounds: dict[str, float]
+    """The run bound of every output over :attr:`n_steps` steps, by name."""
+
+    tolerances: dict[str, float]
+    """The stated precision: output name to the largest ``|fixed - float|``."""
+
+    n_steps: int
+    """The run length the bounds certify."""
+
+    def manifest_entries(self) -> dict[str, str]:
+        """The controller's formats plus one ``"fixed-point-bound:<output>"``
+        entry per tolerance: ``"<bound> <= <tolerance> over <n> steps"``."""
+        entries = self.controller.manifest_entries()
+        for out, tol in self.tolerances.items():
+            entries[f"fixed-point-bound:{out}"] = (
+                f"{self.bounds[out]!r} <= {tol!r} over {self.n_steps} steps"
+            )
+        return entries
+
+
+def propose_word_lengths(
+    fn: Callable[..., Any] | DiscreteStep,
+    *,
+    tolerances: Mapping[str, float],
+    n_steps: int,
+    feedback: Mapping[int, int] | None = None,
+    input_names: Sequence[str] | None = None,
+    output_names: Sequence[str] | None = None,
+    **convert: Any,
+) -> WordLengthProposal:
+    """Choose 16 or 32 bits per signal so the run bound meets ``tolerances``.
+
+    Every input and output of ``fn`` gets a word length (a fed-back output
+    takes its input's) such that the run bound of the converted controller
+    over ``n_steps`` steps is within the tolerance of each output named in
+    ``tolerances``. With every signal at 16 bits meeting them, that is the
+    proposal; otherwise the search starts from every signal at 32 bits and
+    narrows one signal at a time back to 16, each time the one that leaves the
+    most slack, while the bound still meets every tolerance. No signal left at
+    32 bits can be narrowed alone and keep the certificate.
+
+    Args
+    ----
+    fn
+        As for :func:`to_fixed_point`.
+    tolerances
+        Output name to the largest ``|fixed - float|`` allowed at any step
+        (a positive, finite number, in the output's units).
+    n_steps
+        The run length to certify: the longest scenario of the suite.
+    feedback, input_names, output_names
+        As for :func:`to_fixed_point`.
+    **convert
+        The other :func:`to_fixed_point` arguments (``in_ranges``,
+        ``recorded``, ``in_shapes``, ``rounding``, ``overflow``, ``name``);
+        not ``word_length`` or ``word_lengths``, which the search chooses.
+
+    Returns
+    -------
+    WordLengthProposal
+
+    Raises
+    ------
+    CoverageError
+        A tolerance names no output or is not a positive finite number
+        (``op`` ``"fixed-point[tolerance]"``); the tolerance is not met even
+        with every signal at 32 bits (the message gives that bound); or any
+        error of :func:`to_fixed_point`.
+    """
+    for key in ("word_length", "word_lengths"):
+        if key in convert:
+            raise _refuse(
+                f"propose_word_lengths chooses {key} itself",
+                "fixed-point[tolerance]",
+                "leave word_length and word_lengths out.",
+                16,
+            )
+    narrow, wide = WORD_LENGTHS
+
+    def converted(widths: Mapping[str, int]) -> FixedPointController:
+        return to_fixed_point(
+            fn,
+            word_length=narrow,
+            word_lengths=widths,
+            feedback=feedback,
+            input_names=input_names,
+            output_names=output_names,
+            **convert,
+        )
+
+    base = converted({})
+    outs = base.output_names
+    tol: dict[str, float] = {}
+    for out, value in tolerances.items():
+        if out not in outs:
+            raise _refuse(
+                f"tolerances names {out!r}, which is not an output ({', '.join(outs)})",
+                "fixed-point[tolerance]",
+                "name outputs by output_names (by default out0, out1, ...).",
+                narrow,
+            )
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise _refuse(
+                f"the tolerance of {out!r} must be a positive finite number, got "
+                f"{value!r}",
+                "fixed-point[tolerance]",
+                "state the largest |fixed - float| the output may have.",
+                narrow,
+            )
+        tol[out] = float(value)
+
+    def bounds_of(ctrl: FixedPointController) -> dict[str, float]:
+        return dict(zip(outs, ctrl.error_bound_over(n_steps)))
+
+    def ratio(bounds: Mapping[str, float]) -> float:
+        return max(bounds[o] / t for o, t in tol.items()) if tol else 0.0
+
+    def proposal(
+        ctrl: FixedPointController, bounds: dict[str, float]
+    ) -> WordLengthProposal:
+        names = (*ctrl.input_names, *ctrl.output_names)
+        formats = (*ctrl.input_formats, *ctrl.output_formats)
+        return WordLengthProposal(
+            word_lengths={n: f.word_length for n, f in zip(names, formats)},
+            controller=ctrl,
+            bounds=bounds,
+            tolerances=dict(tol),
+            n_steps=n_steps,
+        )
+
+    bounds = bounds_of(base)
+    if ratio(bounds) <= 1.0:
+        return proposal(base, bounds)
+    fed = {outs[o] for o in base.feedback}
+    free = [*base.input_names, *(o for o in outs if o not in fed)]
+    widths = dict.fromkeys(free, wide)
+    ctrl = converted(widths)
+    bounds = bounds_of(ctrl)
+    if ratio(bounds) > 1.0:
+        missed = ", ".join(
+            f"{o} (run bound {bounds[o]:.3g} against a tolerance of {t:.3g})"
+            for o, t in tol.items()
+            if bounds[o] > t
+        )
+        raise _refuse(
+            f"no word lengths meet the tolerance of {missed} over {n_steps} "
+            f"steps, even with every signal at {wide} bits",
+            "fixed-point[tolerance]",
+            "state a looser tolerance, narrower ranges or a shorter run.",
+            wide,
+        )
+    while True:
+        best: tuple[float, str, FixedPointController, dict[str, float]] | None = None
+        for signal in free:
+            if widths[signal] == narrow:
+                continue
+            trial = converted({**widths, signal: narrow})
+            trial_bounds = bounds_of(trial)
+            r = ratio(trial_bounds)
+            if r <= 1.0 and (best is None or r < best[0]):
+                best = (r, signal, trial, trial_bounds)
+        if best is None:
+            return proposal(ctrl, bounds)
+        _, signal, ctrl, bounds = best
+        widths[signal] = narrow

@@ -456,9 +456,12 @@ widened to a power of two), not at the stated bound. The C uses `int64_t`
 products, which a Cortex-M0 computes with integer helpers. Word lengths are 16
 or 32 bits, set per input and output (`word_lengths=`); an intermediate takes
 the widest word it reads, and an array signal has one format for all its
-elements (a state vector's format is set by its widest element). Nothing
-proposes the word lengths for a stated precision: the user widens a signal and
-reads the bound.
+elements (a state vector's format is set by its widest element).
+`propose_word_lengths` chooses them for a stated tolerance per output, but
+only between 16 and 32 bits for inputs and outputs, by a greedy narrowing from
+every signal at 32: the result is one no single signal can be narrowed from,
+not the fewest bits overall, and its certificate is the run bound above, with
+the same premise (the float signals stay inside their analyzed ranges).
 
 ### Static checks: the host's checkers only
 

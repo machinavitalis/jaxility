@@ -66,6 +66,11 @@ live in commits, not here.
   follows its input), intermediates take the widest word they read, and the C,
   the model, the bounds and the manifest follow each signal's format; so an
   integrator state can be 32 bits and the rest 16.
+- **Word lengths proposed for a stated precision**
+  (`jaxility.lowering.propose_word_lengths`, `WordLengthProposal`). Given a
+  tolerance per output and a run length, it chooses 16 or 32 bits per input
+  and output so the run bound certifies each tolerance; `build_fixed_point`
+  takes the proposal and records the bounds (`fixed-point-bound:<output>`).
 - **Checks on the generated C** (`jaxility.lowering.check_generated_c`).
   Runs the checkers the host has (`clang --analyze`, GCC `-fanalyzer`, strict
   warnings; `cppcheck` / `clang-tidy` if installed, else reported skipped),
