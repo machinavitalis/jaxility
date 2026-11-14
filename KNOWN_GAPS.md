@@ -423,6 +423,21 @@ yet. The vendored libraries are the local install's build, recorded by
 BLAKE3; they are not rebuilt from the pinned source as the cross path's
 archives are.
 
+### Firmware packages: ROS 2 and PX4 generated, not built
+
+`export_ros2_package` writes an `ament_cmake` package (a node on an
+`rclcpp` wall timer) and `export_px4_module` a PX4 work-queue module
+(`px4_add_module`, uORB subscriptions and publications); neither has been
+built or run: this host has no ROS 2 (`colcon`, `ament`, `rclcpp`) or PX4
+tree, and none is fetched. The tests check the topic mapping in the
+generated code field by field, and the controller library inside both is
+the host package's, which is built and run. Field paths are not checked
+against the message definitions (that needs the message packages), an
+indexed field of a ROS 2 sequence must already have the element, and the
+API takes scalar and vector signals only (`double`). Only
+`build_function` builds of a `discrete_step` are packaged; a fixed-point or
+an OCP controller is not.
+
 ### Live tuning: a harness channel, not XCP
 
 `build_tunable` puts a `discrete_step` controller's named parameters

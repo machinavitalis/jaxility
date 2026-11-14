@@ -34,6 +34,15 @@ live in commits, not here.
   and attests a translated function, writing `manifest.json`; on the host it
   returns a callable `HostFunction` with `run_steps`.
 
+- **Code that drops into existing firmware** (`jaxility.firmware`).
+  `export_host_package` writes a `discrete_step` controller's build as a
+  CMake package (a static library, a header with `<name>_init` /
+  `<name>_step` / `<name>_reset`, a `find_package` config and a sample host
+  project); `export_ros2_package` and `export_px4_module` generate an
+  `ament_cmake` node and a PX4 work-queue module from a topic map of topics,
+  fields and unit scales (`load_topic_map`). The ROS 2 and PX4 packages are
+  not built here.
+
 ### HIL and live tuning
 
 - **Rates mapped to cores** (`jaxility.schedule.place`, `rates_of`). Takes a

@@ -137,6 +137,21 @@ to the source robot's attestation handle: with `--artifact`, the binary's
 BLAKE3 must match the manifest. Returns 0 on a valid chain, 40 on a
 manifest error.
 
+### Into existing firmware
+
+`jaxility.firmware.export_host_package(build, "pkg", name="speed_ctl",
+input_names=(...), output_names=(...))` turns a `build_function` build of a
+`discrete_step` into a CMake package: a static library and
+`include/speed_ctl/speed_ctl.h` with `speed_ctl_init`, `speed_ctl_step`
+(one sample, every `SPEED_CTL_PERIOD_S`) and `speed_ctl_reset`; install it
+and a host project finds it with `find_package(speed_ctl)` and links
+`speed_ctl::speed_ctl` (`pkg/example/` is one).
+`export_ros2_package(build, "ros", topics="topics.json", ...)` writes an
+`ament_cmake` package whose node maps topics and fields to the inputs and
+outputs; `export_px4_module(build, "px4", topics=...)` a PX4 module on uORB
+topics. Those two are generated, not built here: they need ROS 2 or a PX4
+tree.
+
 For a host build, `jaxility.testing.validate_translation(bundle, f, cf,
 source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`
 returns a `TranslationValidationReport`: the CasADi translation and the

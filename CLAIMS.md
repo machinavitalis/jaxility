@@ -167,6 +167,24 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   1e-12; Cortex-M4 builds are deterministic ELF32 ARM objects; each build
   writes a manifest `jaxility verify` accepts. Evidence:
   `test/unit/test_build_function.py`.
+- **A host-project package** (`jaxility.firmware.export_host_package`). A
+  `discrete_step` speed controller built with `build_function` becomes a
+  CMake package (a static library, `include/<name>/<name>.h` with
+  `<name>_init` / `<name>_step` / `<name>_reset`, a config `find_package`
+  finds); built, installed and found here with plain CMake, its sample host
+  project run step-locked over 400 steps (the 12 V limit reached) matches the
+  JAX step within the host `float64` `actuator_torque` row (`1e-10` abs,
+  `1e-9` rel), and the SIL lane's library; paced, it runs one step per
+  period; `reset` restores the initial state; the package holds the built C
+  byte for byte, its manifest and a lock of every file. Evidence:
+  `test/unit/test_firmware_packages.py`.
+- **A ROS 2 package and a PX4 module, generated**
+  (`jaxility.firmware.export_ros2_package`, `export_px4_module`). From a
+  topic map the user writes (JSON), every input is read from its topic's
+  field (or held at a stated constant) and every mapped output published to
+  its field, at the controller's rate or the map's; the mapping is checked
+  field by field and a bad map is refused by what is wrong. They are not
+  built (see `KNOWN_GAPS.md`). Evidence: `test/unit/test_firmware_packages.py`.
 - **Fixed point** (`jaxility.lowering.to_fixed_point`,
   `jaxility.build_fixed_point`). A PI with stated ranges and jaxonomy's
   saturated `PIDController2DOF` with recorded ranges run in closed loop at 16
