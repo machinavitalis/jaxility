@@ -177,6 +177,9 @@ class FunctionBuild:
     manifest_path: Path
     static_check: Any = None
     """The :class:`~jaxility.lowering.StaticCheckReport`, when one ran."""
+    source: Any = None
+    """The :class:`~jaxility.lowering.DiscreteStep` it was built from, when it
+    was given one, to trace the code to its blocks."""
 
     def load(self) -> HostFunction:
         """Load the compiled C (host builds only).
@@ -415,6 +418,7 @@ def build_function(
         manifest=manifest,
         manifest_path=manifest_path,
         static_check=report,
+        source=fn if isinstance(fn, DiscreteStep) else None,
     )
 
 

@@ -32,9 +32,10 @@ taken. When :func:`~jaxility.lowering.translate` refuses the step, each
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import jax
@@ -81,16 +82,53 @@ class DiscreteStep:
     param_values: tuple[np.ndarray, ...]
     """The context's values of :attr:`param_names`, in order."""
 
+    system: Any = field(default=None, repr=False, compare=False)
+    """The jaxonomy system the step was built from."""
+
+    def block_operations(self) -> dict[str, dict[str, int]]:
+        """Each block's own operations, by its name path in the diagram.
+
+        For every leaf block of :attr:`system`: the JAX primitives its outputs
+        and periodic updates compute (inputs held, nothing upstream), with how
+        many times each occurs, walking into ``jit`` bodies and ``cond``
+        branches. This is the trace from the generated function back to the
+        model's blocks; a block that computes nothing (a constant) maps to an
+        empty dict.
+        """
+        trace = getattr(self.fn, "block_operations", None)
+        return trace() if callable(trace) else {}
+
+
+def _primitives(jaxpr: Jaxpr, counts: Counter[str]) -> None:
+    for eqn in jaxpr.eqns:
+        counts[eqn.primitive.name] += 1
+        for value in eqn.params.values():
+            for sub in value if isinstance(value, (tuple, list)) else (value,):
+                if isinstance(sub, ClosedJaxpr):
+                    _primitives(sub.jaxpr, counts)
+                elif isinstance(sub, Jaxpr):
+                    _primitives(sub, counts)
+
 
 class _StepFunction:
     """The step, plus a way for the translator to name the block an
     unsupported operation comes from (jaxonomy records the library's source
-    line, not the user's block)."""
+    line, not the user's block), and each block's own operations."""
 
-    def __init__(self, fn: Callable[..., Any], locate: Callable[..., Any]) -> None:
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        locate: Callable[..., Any],
+        trace: Callable[[], dict[str, dict[str, int]]] | None = None,
+    ) -> None:
         self._fn = fn
         self._locate = locate
+        self._trace = trace
         self.__name__ = "step"
+
+    def block_operations(self) -> dict[str, dict[str, int]]:
+        """Each block's own primitives and their counts, by name path."""
+        return self._trace() if self._trace is not None else {}
 
     def __call__(self, *args: Any) -> Any:
         return self._fn(*args)
@@ -342,8 +380,20 @@ def discrete_step(
             for f in failures
         )
 
+    def trace() -> dict[str, dict[str, int]]:
+        found: dict[str, dict[str, int]] = {}
+        with ExitStack() as stack:
+            for port, shape in zip(system.input_ports, input_shapes):
+                stack.enter_context(port.fixed(jnp.zeros(shape)))
+            for leaf in leaves:
+                values = [port.eval(ctx) for port in leaf.input_ports]
+                counts: Counter[str] = Counter()
+                _primitives(jax.make_jaxpr(blocks_of(leaf))(*values).jaxpr, counts)
+                found[leaf.name_path_str] = dict(sorted(counts.items()))
+        return found
+
     return DiscreteStep(
-        fn=_StepFunction(fn, locate),
+        fn=_StepFunction(fn, locate, trace),
         in_shapes=(
             tuple(flat_state.shape),
             *(tuple(s) for s in input_shapes),
@@ -354,4 +404,5 @@ def discrete_step(
         period=period,
         param_names=tuple(params),
         param_values=param_values,
+        system=system,
     )
