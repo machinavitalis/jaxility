@@ -747,9 +747,11 @@ def _slice(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
 # expression and a dynamic-shape coverage row).
 @_register("dynamic_slice")
 def _dynamic_slice(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
-    # xs[0] is the source; xs[1:] are the start indices (one per axis).
+    # xs[0] is the source; xs[1:] are the start indices (one per axis). A
+    # start computed from constants (an index held as an array, put through
+    # JAX's negative-index check) arrives as a numeric ``DM``.
     operand = xs[0]
-    starts = xs[1:]
+    starts = [np.asarray(s.full()).reshape(()) if _is_dm(ca, s) else s for s in xs[1:]]
     sizes = params["slice_sizes"]
     # Only accept literal-integer starts.
     if not all(
@@ -786,6 +788,63 @@ def _dynamic_slice(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
         target_family="host",
         suggestion="only rank-1 and rank-2 are supported.",
     )
+
+
+def _is_dm(ca: Any, value: Any) -> bool:
+    """A numeric CasADi value (a constant), not a symbolic one."""
+    return isinstance(value, ca.DM)
+
+
+_COMPARISONS: dict[str, Callable[[Any, Any], Any]] = {
+    "lt": np.less,
+    "le": np.less_equal,
+    "gt": np.greater,
+    "ge": np.greater_equal,
+    "eq": np.equal,
+    "ne": np.not_equal,
+}
+
+
+def _comparison(name: str) -> ShapedHandler:
+    """A comparison of values known at trace time, folded to its result.
+
+    jaxonomy's ``Demultiplexer`` indexes with an array, which JAX checks for a
+    negative index (``lt``) and selects on (``select_n``); with constant
+    operands both fold, and the ``dynamic_slice`` takes a static start. A
+    comparison of a traced value is refused: its result is a branch, outside
+    the smooth-op subset, and the ``jnp.where`` it feeds is named after it.
+    """
+    compare = _COMPARISONS[name]
+
+    def handler(
+        ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
+    ) -> list[Any]:
+        if not all(_is_concrete(ca, x) for x in xs):
+            raise CoverageError(
+                f"{name!r} compares a traced value: the result is a branch, "
+                "outside the smooth-op subset",
+                op=name,
+                dtype="float64",
+                target_family="host",
+                suggestion=(
+                    "compare constants only (an index or a flag known at trace "
+                    "time); for a branch on a signal use max/min (jnp.clip, "
+                    "jnp.maximum), jnp.abs or a smoothing approximation with a "
+                    "named sharpness factor."
+                ),
+            )
+        operands = [
+            np.asarray(x.full()).reshape(aval.shape) if _is_dm(ca, x) else np.asarray(x)
+            for x, aval in zip(xs, shapes.in_avals)
+        ]
+        out = np.asarray(compare(*operands)).reshape(shapes.out_avals[0].shape)
+        return [out]
+
+    return handler
+
+
+for _name in _COMPARISONS:
+    _register_shaped(_name)(_comparison(_name))
 
 
 # Static-predicate where folds through here. JAX wraps the operation

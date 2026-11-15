@@ -203,6 +203,13 @@ _SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
         (),
     ),
     "split": ("static-size slices along axis 0 or 1 (jnp.split).", ()),
+    "compare[static]": (
+        "a comparison (lt, le, gt, ge, eq, ne) of values known at trace time "
+        "folds to its result, as JAX computes it; with the select_n it feeds, "
+        "an index held as an array (jaxonomy's Demultiplexer) slices "
+        "statically. A comparison of a traced value is refused.",
+        (),
+    ),
     "convert_element_type[exact]": (
         "identity: a widening float, integer or bool cast, a cast to the "
         "same dtype, or (in a float32 trace) a cast to float32. A cast of a "

@@ -73,7 +73,13 @@ float32 / cortex-m rows):**
   compiler and the pinned Cortex-M one
   (`test/unit/test_nan_guard_warnings.py`).
 - Linear algebra: `matmul`.
-- Indexing: `slice[static]`, `dynamic_slice[static]`, `split`.
+- Indexing: `slice[static]`, `dynamic_slice[static]`, `split`; an index
+  held as an array (jaxonomy's `Demultiplexer`) folds its negative-index
+  check (`compare[static]`) and slices statically, so a cartpole LQR whose
+  force goes through a `Demultiplexer` lowers, builds and matches the
+  closed-loop simulation to `1e-9` N; a comparison of a traced value, and
+  the `jnp.where` on it, are still named
+  (`test/unit/test_lowering_constant_index.py`).
 - Shapes: `reshape` in JAX's row-major order; every handler's result is
   checked against its JAX shape, and a mismatch is refused
   (`test/unit/test_lowering_casts.py`).
