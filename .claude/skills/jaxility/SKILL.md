@@ -255,7 +255,10 @@ hash.
   unjustified finding and records the results in the manifest.
 - **Cores:** `jaxility.schedule.place(diagram, cores=2, step_times={"controller":
   bench_record})` places the model's periodic blocks with rate-monotonic
-  response-time analysis and names any deadline missed.
+  response-time analysis and names any deadline missed. A step time measured
+  in C on the host: `jaxility.bench.bench_step(build_function(step,
+  target="host", ...), n_steps=10_000)` (a warm loop; best, median and worst
+  pass per step; not a WCET) returns the `BenchRecord`.
 
 ## Coverage and limits
 

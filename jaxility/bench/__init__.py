@@ -13,6 +13,8 @@ Public surface (T-035):
 * :class:`BenchRecord` / :class:`SolveTiming` — the structured result.
 * :func:`generate_controller_bench_source` / :func:`run_controller_bench` —
   generate the timing binary for an acados controller and run it on the target.
+* :func:`bench_step` — time a host build of a lowered step function in C (a
+  warm loop; best, median and worst step), for placement; not a WCET.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from .record import (
     SolveTiming,
 )
 from .run import BenchTarget, run_cartpole_benchmark
+from .step_bench import bench_step
 
 __all__ = [
     "BENCH_HARNESS_VERSION",
@@ -35,6 +38,7 @@ __all__ = [
     "BenchRecord",
     "BenchTarget",
     "SolveTiming",
+    "bench_step",
     "generate_controller_bench_source",
     "run_cartpole_benchmark",
     "run_controller_bench",

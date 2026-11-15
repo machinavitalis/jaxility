@@ -471,6 +471,14 @@ and unknown fields are an error.
   analysis; the verdict and response times match a hand-worked example, and an
   unschedulable set names the task and the deadline it misses. Evidence:
   `test/unit/test_schedule.py`.
+- **A step time measured in C on the host** (`jaxility.bench.bench_step`). A
+  host `build_function` build of a cartpole LQR and of a DC motor's speed PI
+  is timed by a C harness linked against the built library: a warm loop of
+  2000 steps per pass, five passes, the state fed back and each step waiting
+  on the last. The `BenchRecord` holds each pass's time per step, its manifest
+  hash and the build's target; the loop ends on the state stepping the library
+  from Python reaches, and `place` takes both records. A host measurement, not
+  a WCET. Evidence: `test/unit/test_step_bench.py`.
 - **Benchmark harness** (`jaxility.bench`, `jaxility bench cartpole
   --target pi5`). Times the bare acados solve on the target and emits a
   `BenchRecord` (min/mean/p50/p99/σ, jitter, peak RSS, `meets_1khz`)

@@ -492,8 +492,11 @@ generated C draws `-Wunused-parameter` and `-Wmissing-prototypes` findings
 utilization, rate-monotonic priorities, response-time analysis with deadlines
 at most the period). It has no buses or messages, so the end-to-end latency
 of a chain that crosses a core or a bus is not computed; blocking, release
-jitter and context-switch cost are not modelled; execution times are the
-worst measured cycle of a `BenchRecord`, not a WCET analysis.
+jitter and context-switch cost are not modelled; execution times are a
+`BenchRecord`'s `solve.max_ns` (the worst measured cycle of a run against a
+plant, or the worst pass of `bench_step`'s warm loop on the build host), not
+a WCET analysis. `bench_step` times host builds only: a pass's time per step
+averages its steps, and the host is not the target.
 
 ### Tolerance rows of families with no HIL
 

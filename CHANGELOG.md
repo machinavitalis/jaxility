@@ -51,6 +51,14 @@ live in commits, not here.
   worst-case response times from rate-monotonic analysis, and the deadline
   each task would miss.
 
+- **A step time measured in C** (`jaxility.bench.bench_step`). A host
+  `build_function` build of a step is linked into a timing harness that runs a
+  warm loop of a stated number of steps, several passes, the state fed back and
+  each step waiting on the last; the `BenchRecord` gives the best, median and
+  worst pass's time per step (`solve.min_ns`, `p50_ns`, `max_ns`) and
+  `schedule.place` takes it. A measurement on the build host, not a WCET; no
+  tunable build is needed.
+
 - **`jaxility hil cartpole --target host|pi5`** runs step-locked HIL parity
   and prints the `HILReport`; the host reference is a library call,
   `jaxility.hil.ocp_closed_loop_reference`.
