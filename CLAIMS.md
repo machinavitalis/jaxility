@@ -207,6 +207,20 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   its field, at the controller's rate or the map's; the mapping is checked
   field by field and a bad map is refused by what is wrong. They are not
   built (see `KNOWN_GAPS.md`). Evidence: `test/unit/test_firmware_packages.py`.
+- **A compiled FMU, run-only by default** (`jaxility.fmu.export_fmu`). A DC
+  motor's discrete speed PI and the cartpole's LQR, each built with
+  `build_function`, become FMI 2.0 co-simulation FMUs that FMPy (a master
+  that is not jaxility) validates, loads and steps: the PI in closed loop
+  against the motor over 600 steps (the 12 V limit reached), the LQR under
+  FMPy's own `simulate_fmu` over a recorded closed-loop run; both match the
+  build's own step within the host `float64` `actuator_torque` row, and
+  exactly. The default FMU's members are `modelDescription.xml` and one
+  binary that exports only `fmi2*` functions, with no source, model document,
+  Python or internal block name; with `sources=True` the C is there and a
+  binary rebuilt from it runs the same steps. The same build gives the same
+  FMU bytes; its manifest's artifact is the `.fmu`, which `jaxility verify
+  --artifact` checks. A continuous model is refused (see `KNOWN_GAPS.md`,
+  "FMU export"). Evidence: `test/unit/test_fmu_export.py`.
 - **Fixed point** (`jaxility.lowering.to_fixed_point`,
   `jaxility.build_fixed_point`). A PI with stated ranges and jaxonomy's
   saturated `PIDController2DOF` with recorded ranges run in closed loop at 16

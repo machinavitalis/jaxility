@@ -42,6 +42,14 @@ live in commits, not here.
   `ament_cmake` node and a PX4 work-queue module from a topic map of topics,
   fields and unit scales (`load_topic_map`). The ROS 2 and PX4 packages are
   not built here.
+- **A compiled FMU to share a model run-only** (`jaxility.fmu.export_fmu`).
+  A host `build_function` build of a `discrete_step` (or the step, or a
+  discrete jaxonomy system) becomes an FMI 2.0 co-simulation FMU whose binary
+  is the build's own C, compiled for this host, with its fixed communication
+  step and its variables' causality, variability, units and start values; it
+  holds no source, model document or Python unless `sources=True`. Its
+  `manifest.json` attests the `.fmu` and chains to the build's manifest. A
+  continuous model is refused with the reason to discretise it first.
 
 ### HIL and live tuning
 

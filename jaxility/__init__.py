@@ -13,6 +13,7 @@ Top-level package. The subpackages map one-to-one to the architecture in
 * :mod:`jaxility.compose` — dual-path MPC + policy composition.
 * :mod:`jaxility.manifest` — attestation manifest schema, signing, verify.
 * :mod:`jaxility.firmware` — a controller as a CMake package, ROS 2 node or PX4 module.
+* :mod:`jaxility.fmu` — a built step as a compiled FMI 2.0 co-simulation FMU.
 * :mod:`jaxility.bench` — benchmark harness and result schema.
 * :mod:`jaxility.hil` — hardware-in-the-loop co-simulation.
 * :mod:`jaxility.cli` — top-level CLI entry points.

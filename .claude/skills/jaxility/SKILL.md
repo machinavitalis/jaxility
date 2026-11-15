@@ -152,6 +152,20 @@ outputs; `export_px4_module(build, "px4", topics=...)` a PX4 module on uORB
 topics. Those two are generated, not built here: they need ROS 2 or a PX4
 tree.
 
+### As an FMU, run-only
+
+`jaxility.fmu.export_fmu(build, "fmu", input_names=(...),
+output_names=(...))` writes `fmu/<name>.fmu`, an FMI 2.0 co-simulation FMU
+whose binary is the build's C compiled for this host, and `fmu/manifest.json`
+attesting it (`jaxility verify fmu/manifest.json --artifact fmu/<name>.fmu`).
+Any FMI 2.0 master runs it at its period (`DefaultExperiment` `stepSize`; a
+step of several periods holds the inputs): set the inputs of a sample, read
+its outputs (the build's), then `doStep` to the next. The recipient needs no
+Python. By
+default it holds only `modelDescription.xml` and the binary; `sources=True`
+adds the C. A stateless law has no period: pass `period_s`. A continuous
+jaxonomy model is refused: discretise it first.
+
 For a host build, `jaxility.testing.validate_translation(bundle, f, cf,
 source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`
 returns a `TranslationValidationReport`: the CasADi translation and the

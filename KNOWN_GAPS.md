@@ -442,6 +442,23 @@ API takes scalar and vector signals only (`double`). Only
 `build_function` builds of a `discrete_step` are packaged; a fixed-point or
 an OCP controller is not.
 
+### FMU export: FMI 2.0 co-simulation, for this host
+
+`jaxility.fmu.export_fmu` writes FMI 2.0 co-simulation only: no FMI 3.0 and
+no model exchange (a step function has no derivatives to expose). The binary
+is built for the build host (`darwin64` or `linux64`) with its compiler; only
+the macOS one has been built and run (the Linux path is not exercised). An
+FMU for another platform or an Arm target is not built, and a build for a
+target other than the host is refused. It takes `build_function` builds of a
+`discrete_step` (Real scalars and vectors; a fixed-point or an OCP controller
+is not exported) and a continuous model only once discretised. The
+communication step is a whole number of the step's period (the inputs held
+over it); a master cannot save or restore its state (`canGetAndSetFMUstate`
+is false) or ask for directional derivatives, and a parameter's unit is not
+carried. Run-only means no source and no model document: the machine code
+still holds the controller's constants, and a disassembler reads it; the FMU
+is not encrypted or obfuscated.
+
 ### Live tuning: a harness channel, not XCP
 
 `build_tunable` puts a `discrete_step` controller's named parameters
