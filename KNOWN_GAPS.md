@@ -507,13 +507,21 @@ fetched). No coding-standard rule set is checked. CasADi's
 generated C draws `-Wunused-parameter` and `-Wmissing-prototypes` findings
 (its entry points and their header), which a build must justify.
 
-### Placement: cores only
+### Placement: cores, buses and chains, by bounds
 
-`jaxility.schedule.place` assigns periodic tasks to cores (first fit by
-utilization, rate-monotonic priorities, response-time analysis with deadlines
-at most the period). It has no buses or messages, so the end-to-end latency
-of a chain that crosses a core or a bus is not computed; blocking, release
-jitter and context-switch cost are not modelled; execution times are a
+`jaxility.schedule.place` assigns periodic tasks to cores (pinned, or first
+fit by utilization; rate-monotonic priorities, response-time analysis with
+deadlines at most the period). A bus is a point-to-point link of stated
+latency and bandwidth, first in, first out; its messages are counted once
+each (the bound holds only while the bus delivers one of each between two
+sends of every producer on it, which is checked), with no priorities,
+arbitration, framing overhead or shared medium among more than two cores. A
+chain's latency, from the first task's sample, is the sum-of-periods bound
+for unsynchronised tasks reading the last value: safe, and loose for tasks
+whose releases are aligned; the wait of a change for the first sample, data
+age, logical execution time and time-triggered offsets are not modelled. On
+a core, blocking, release jitter and context-switch cost are not modelled;
+execution times are a
 `BenchRecord`'s `solve.max_ns` (the worst measured cycle of a run against a
 plant, or the worst pass of `bench_step`'s warm loop on the build host), not
 a WCET analysis. `bench_step` times host builds only: a pass's time per step

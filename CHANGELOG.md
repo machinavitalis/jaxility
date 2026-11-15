@@ -58,6 +58,12 @@ live in commits, not here.
   `BenchRecord`) and a core count; returns a placement with per-core load,
   worst-case response times from rate-monotonic analysis, and the deadline
   each task would miss.
+- **Chains across cores, on buses** (`jaxility.schedule.Bus`, `Chain`,
+  `place(pinned=, buses=, chains=)`). Pin tasks to cores, state the buses
+  between cores (latency, bandwidth) and the chains of tasks that feed each
+  other with their deadlines; the placement gives each bus's load and each
+  chain's worst end-to-end latency (`placement.chains`), and names a chain
+  over its deadline or without a bound, with the reason (`chain_misses`).
 
 - **A step time measured in C** (`jaxility.bench.bench_step`). A host
   `build_function` build of a step is linked into a timing harness that runs a

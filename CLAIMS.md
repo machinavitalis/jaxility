@@ -499,6 +499,16 @@ and unknown fields are an error.
   analysis; the verdict and response times match a hand-worked example, and an
   unschedulable set names the task and the deadline it misses. Evidence:
   `test/unit/test_schedule.py`.
+- **Chains across cores, on stated buses** (`jaxility.schedule.Bus`,
+  `Chain`, `place(pinned=, buses=, chains=)`). Tasks pinned to two cores
+  and a chain between them on a bus of stated latency and bandwidth get the
+  chain's worst end-to-end latency from the first task's sample (its
+  response, each later task's period and response, each hop's latency and
+  the bus's queue), matching hand-worked examples, with
+  each bus's load; a chain over its deadline, or unbounded (a task that
+  misses, two cores no bus links, a bus that cannot deliver between two
+  sends), is named with the reason. Evidence:
+  `test/unit/test_schedule_chains.py`.
 - **A step time measured in C on the host** (`jaxility.bench.bench_step`). A
   host `build_function` build of a cartpole LQR and of a DC motor's speed PI
   is timed by a C harness linked against the built library: a warm loop of

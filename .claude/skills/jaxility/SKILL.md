@@ -272,7 +272,13 @@ hash.
   response-time analysis and names any deadline missed. A step time measured
   in C on the host: `jaxility.bench.bench_step(build_function(step,
   target="host", ...), n_steps=10_000)` (a warm loop; best, median and worst
-  pass per step; not a WCET) returns the `BenchRecord`.
+  pass per step; not a WCET) returns the `BenchRecord`. With
+  `pinned={"estimator": 0, "controller": 1}`, `buses=[Bus(cores=(0, 1),
+  latency_s=20e-6, bandwidth_bytes_per_s=1e6)]` and
+  `chains=[Chain(name="loop", tasks=("estimator", "controller"),
+  deadline_s=2.5e-3, message_bytes=64)]`, each chain gets its worst
+  end-to-end latency (`placement.chains`, `.chain_misses` with the reason),
+  each bus its load (`placement.buses`).
 
 ## Coverage and limits
 
