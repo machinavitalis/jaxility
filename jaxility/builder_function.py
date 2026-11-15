@@ -11,7 +11,9 @@ function to a built artifact in one call:
 
 1. CasADi writes ``<name>.c`` (and ``<name>.h``) into ``out_dir`` (no change of
    working directory);
-2. the target's compiler builds it: the host compiler into a shared library;
+2. the target's compiler builds it: the host compiler into a shared library
+   that names itself by ``@rpath`` (its ``SONAME`` on Linux) rather than by
+   the path it was written to, so its bytes do not depend on ``out_dir``;
    a Cortex-A target's pinned Arm GNU toolchain into a shared object; a
    bare-metal target's into a relocatable object (both through
    :func:`plan_cross_compile`, so the flags are the family's);
@@ -206,6 +208,25 @@ class FunctionBuild:
         )
 
 
+def _host_library_name(name: str) -> str:
+    """The host library's file name: ``lib<name>.dylib`` or ``lib<name>.so``."""
+    return f"lib{name}.dylib" if sys.platform == "darwin" else f"lib{name}.so"
+
+
+def _host_library_id(name: str) -> str:
+    """The linker flag that names the library by itself, not by its path.
+
+    Left alone, macOS' linker records the output path as the library's install
+    name, so the bytes (and the manifest's artifact hash) would depend on the
+    build directory; ``@rpath/lib<name>.dylib`` (the ``SONAME``
+    ``lib<name>.so`` on Linux) does not. Loading the file by its path is
+    unaffected; a program linked against it finds it through its rpath.
+    """
+    if sys.platform == "darwin":
+        return f"-Wl,-install_name,@rpath/{_host_library_name(name)}"
+    return f"-Wl,-soname,{_host_library_name(name)}"
+
+
 def _compile(
     c_path: Path, name: str, resolved: Target, out: Path, timeout_s: float
 ) -> tuple[Path, str]:
@@ -213,11 +234,11 @@ def _compile(
     from .builder_cross import execute_cross_compile, plan_cross_compile
 
     if is_host(resolved):
-        ext = "dylib" if sys.platform == "darwin" else "so"
-        artifact_path = out / f"lib{name}.{ext}"
+        artifact_path = out / _host_library_name(name)
+        host_flags = (*HOST_CFLAGS, _host_library_id(name))
         argv = [
             resolved.toolchain.detect_command[0],
-            *HOST_CFLAGS,
+            *host_flags,
             str(c_path),
             "-o",
             str(artifact_path),
@@ -231,7 +252,7 @@ def _compile(
                 f"host compile of {c_path.name} failed ({done.returncode}):\n"
                 f"{done.stderr[-2000:]}"
             )
-        return artifact_path, " ".join(HOST_CFLAGS)
+        return artifact_path, " ".join(host_flags)
     suffix = ".o" if is_bare_metal(resolved) else ".so"
     stem = name if is_bare_metal(resolved) else f"lib{name}"
     plan = plan_cross_compile(

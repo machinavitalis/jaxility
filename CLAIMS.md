@@ -164,9 +164,11 @@ near identity — large-attitude geodesic cost is a documented follow-on).
 - **A lowered function's C in one call** (`jaxility.build_function`,
   `jaxility.build_host`). Host builds load as a callable matching the CasADi
   function to 1e-15 and step a `discrete_step` PID like its JAX step to
-  1e-12; Cortex-M4 builds are deterministic ELF32 ARM objects; each build
-  writes a manifest `jaxility verify` accepts. Evidence:
-  `test/unit/test_build_function.py`.
+  1e-12; Cortex-M4 builds are deterministic ELF32 ARM objects; a host
+  library built from the same inputs in two directories is byte-identical
+  (it names itself by `@rpath`, not by its path) and loads from wherever it
+  is copied; each build writes a manifest `jaxility verify` accepts.
+  Evidence: `test/unit/test_build_function.py`.
 - **A host-project package** (`jaxility.firmware.export_host_package`). A
   `discrete_step` speed controller built with `build_function` becomes a
   CMake package (a static library, `include/<name>/<name>.h` with

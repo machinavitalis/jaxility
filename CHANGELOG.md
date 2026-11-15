@@ -145,6 +145,14 @@ live in commits, not here.
 
 ### Changed
 
+- **A host library's bytes no longer depend on its build directory**
+  (`jaxility.build_function`, `build_fixed_point`). On macOS the library's
+  install name is `@rpath/lib<name>.dylib` (on Linux its `SONAME` is
+  `lib<name>.so`) instead of the absolute path it was written to, so the same
+  inputs built in two directories give the same bytes and the same manifest.
+  Artifact hashes of earlier macOS host builds change; loading the library by
+  its path is unaffected, and a program linked against it needs an rpath to
+  its directory.
 - **Equivalence suggestions report the measurement.** A failed quantity's
   `suggestion` gives the first violating step, the largest error, how many
   steps exceed the bound and whether the error grows; it no longer guesses a

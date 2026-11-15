@@ -90,6 +90,40 @@ def test_build_function_writes_the_manifest_verify_reads(
     assert code == 0 and report["artifact_hash_matches"] is True
 
 
+@_CC
+def test_host_library_bytes_do_not_depend_on_its_build_directory(
+    tmp_path: Path,
+) -> None:
+    """The same inputs built in two directories give the same bytes and hash.
+
+    The library names itself by ``@rpath`` (macOS) or its ``SONAME`` (Linux),
+    not by the path it was written to, and still loads wherever it is put.
+    """
+    import casadi
+
+    dirs = (tmp_path / "first" / "nested" / "build", tmp_path / "b")
+    builds = [
+        build_function(
+            _pi, in_shapes=((), ()), name="pi_step", out_dir=d, build_timestamp_utc=1
+        )
+        for d in dirs
+    ]
+    first, second = (b.artifact_path.read_bytes() for b in builds)
+    assert first == second
+    assert builds[0].manifest.content_hash() == builds[1].manifest.content_hash()
+    assert builds[0].manifest_path.read_bytes() == builds[1].manifest_path.read_bytes()
+    for d in (*dirs, tmp_path):
+        assert str(d).encode() not in first
+    elsewhere = tmp_path / "copied" / builds[0].artifact_path.name
+    elsewhere.parent.mkdir()
+    shutil.copyfile(builds[0].artifact_path, elsewhere)
+    moved = casadi.external("pi_step", str(elsewhere))
+    want = [float(v) for v in moved(0.5, -2.0)]
+    assert np.allclose(want, _pi(0.5, -2.0), rtol=1e-15, atol=0)
+    for build in builds:
+        assert [float(v) for v in build.load()(0.5, -2.0)] == want
+
+
 @pytest.mark.skipif(
     shutil.which("arm-none-eabi-gcc") is None, reason="arm-none-eabi-gcc required"
 )
