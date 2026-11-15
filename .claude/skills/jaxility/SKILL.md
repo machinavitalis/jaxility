@@ -272,7 +272,11 @@ predicates only), matrix multiplication, static-index slicing.
 `lax.while_loop`, dynamic shapes, dynamic indexing, custom
 `jax.custom_vjp` not in the equivalence-validated set.
 
-`jaxility coverage --target <soc>` prints the current matrix.
+`jaxility coverage --target <soc>` prints the current matrix: for a real
+target, a row per primitive the translator lowers and a refused row per kind
+of refusal. `find_unsupported(fn, in_shapes=..., target_family=...)` names
+each operation that does not lower with its block (through `discrete_step`)
+and its row (`UnsupportedOp.row`), before any build.
 If the user hits a coverage error, the error message names the op and
 suggests either (a) a smoothing approximation, (b) a different
 template that doesn't need that op, or (c) waiting for a future

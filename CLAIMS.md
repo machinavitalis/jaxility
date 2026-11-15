@@ -93,6 +93,20 @@ not lower, with a count and the source line JAX recorded for each, in
 `CoverageError.unsupported`; `jaxility.lowering.find_unsupported` returns
 the same list without building (`test/unit/test_coverage_report.py`).
 
+**Every real target has its rows, generated from the lowering.** Each family
+of a non-mock target profile (`host-darwin`, `host-linux`, `cortex-a76` and
+the other Cortex-A families, `cortex-m4`, `ethos-u55`, `ethos-u65`,
+`qualcomm-iq10`, `apple-silicon`) has a supported row per primitive the
+translator's handlers lower (keyed as `CasadiFunction.primitives_used` names
+them) and a refused row per kind of refusal, at float64 and float32; the rows
+follow the handlers (a handler added changes them), and `jaxility coverage
+--target cortex-m4` prints them. For a jaxonomy law with a dead band, a floor,
+a `while_loop` and a narrowing cast, `find_unsupported` names every operation
+with its block and its row (`UnsupportedOp.row`), and each row is a refused
+entry of the Cortex-M4, Cortex-A76 and host tables; every primitive a lowered
+law uses is a supported entry of its target's table
+(`test/unit/test_coverage_real_targets.py`).
+
 **jaxonomy discrete controllers lower.**
 `jaxility.lowering.discrete_step(system, input_shapes=...)` turns a
 jaxonomy discrete-time block, or a one-rate diagram of them, into a pure

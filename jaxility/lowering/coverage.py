@@ -24,12 +24,21 @@ A miss is *not* silent — :func:`assert_supported` raises a structured
 :class:`CoverageError` with a documented suggestion. PATTERNS: loud,
 not silent.
 
+Every family of a non-mock target profile (``host-darwin``, ``cortex-a76``,
+``cortex-m4``, ...) has a row for each primitive the translator lowers, keyed
+by the primitive's name as :attr:`CasadiFunction.primitives_used` records it,
+and the refused rows of :data:`REFUSAL_ROWS`. Those rows are generated from
+the translator's handlers when it is imported (:func:`lowering_rows`), so
+they follow the lowering: a handler is its own declaration, and its row's
+hint and known issues are declared here.
+
 The lowering pipeline (T-020+) calls :func:`assert_supported` on every
 op it would emit. The schema declares the contract; the coverage gate enforces it.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -87,11 +96,11 @@ class CoverageEntry(BaseModel):
     )
 
 
-# The coverage table itself. The current entries cover the canonical
-# smooth-op subset acados consumes (per SKILL.md) on both mock targets,
-# plus the deliberate "not supported" rows that PATTERNS §6 / SKILL.md
-# call out (``lax.cond`` over traced predicates, ``lax.while_loop``,
-# dynamic shapes). Real-target rows arrive later.
+# The coverage table itself. The mock targets' rows cover the canonical
+# smooth-op subset acados consumes (per SKILL.md), named as the user writes
+# them (``jnp.sin``); every family has the deliberate "not supported" rows
+# that PATTERNS §6 / SKILL.md call out (``REFUSAL_ROWS``). The real targets'
+# rows are generated from the translator's handlers (``lowering_rows``).
 
 _SUPPORTED_OPS_SMOOTH = (
     "add",
@@ -234,6 +243,91 @@ def _unsupported_entry(
     )
 
 
+REFUSAL_ROWS: dict[str, tuple[str, str]] = {
+    # row -> (reason, suggestion). Every refusal the translator names falls
+    # under one of these (``UnsupportedOp.row``); every family has them all.
+    "convert_element_type[narrowing]": (
+        "the lowering computes in double precision: rounding to a float "
+        "narrower than the trace dtype, wrapping to a narrower integer type, "
+        "or a type other than bool, integer and float has no equivalent.",
+        "trace at dtype='float32' for single-precision arithmetic (the "
+        "approximate grade), remove the cast, or write integer wrap-around "
+        "explicitly. The error names the exact cast, e.g. "
+        "convert_element_type[float64->float32].",
+    ),
+    "div[integer]": (
+        "integer division rounds toward zero in JAX; the lowering divides in "
+        "double precision.",
+        "divide in floating point, or cast the quotient with "
+        ".astype(<int type>), which truncates.",
+    ),
+    "jnp.where[traced]": (
+        "jnp.where over traced predicates produces a non-smooth graph that "
+        "acados cannot consume.",
+        "use a smoothing approximation (sigmoid/softmax with a named sharpness "
+        "factor; mirrors Jaxterity invariant 6) or pick a different template "
+        "that does not need a traced predicate.",
+    ),
+    "compare[traced]": (
+        "a comparison of a traced value is a branch, outside the smooth-op "
+        "subset; a comparison of constants folds (compare[static]).",
+        "compare constants only (an index or a flag known at trace time); for "
+        "a branch on a signal use max/min (jnp.clip, jnp.maximum), jnp.abs or "
+        "a smoothing approximation with a named sharpness factor.",
+    ),
+    "lax.cond[traced]": (
+        "lax.cond over traced predicates is rejected for the same "
+        "non-smoothness reason as jnp.where[traced].",
+        "replace with a smoothed branch or restructure the dynamics to avoid "
+        "the conditional.",
+    ),
+    "lax.while_loop": (
+        "acados' OCP formulation does not consume dynamic iteration counts. "
+        "Also: MJX's forward-dynamics path runs the constraint solver under a "
+        "while_loop unconditionally, so MJX-driven Jaxterity Robot dynamics "
+        "cannot translate directly (see ADR-016).",
+        "bound the loop statically (Python ``range``) or fold the loop body "
+        "into the OCP horizon. For MJX-emitted while_loops (constraint "
+        "solver), supply a closed-form per-robot dynamics function instead of "
+        "going through MJX.",
+    ),
+    "lax.scan": (
+        "a scan is a loop the translator does not unroll.",
+        "unroll it with a Python ``for`` over a static range, or fold the loop "
+        "into the OCP horizon.",
+    ),
+    "dynamic_slice[traced]": (
+        "traced start indices require a CasADi conditional / case expression "
+        "at every load; this exits the smooth-op subset.",
+        "use ``jax.lax.dynamic_slice`` with literal start indices (supported "
+        "via the ``dynamic_slice[static]`` row) or rewrite as a plain "
+        "``operand[a:b]`` slice.",
+    ),
+    "dynamic_shape": (
+        "dynamic array shapes are incompatible with embedded codegen.",
+        "fix the shape at trace time, or move the dynamic-shape code outside "
+        "the lowered region.",
+    ),
+    "primitive[no handler]": (
+        "the primitive has no lowering handler: it is outside the smooth-op "
+        "subset the translator covers.",
+        "restructure the source to use only supported primitives (the "
+        "supported rows of this table), or register a handler in "
+        "``jaxility.lowering.jax_to_casadi``; its row follows from it.",
+    ),
+    "operands[unsupported]": (
+        "the primitive lowers, but not with these operands: a value of rank 3 "
+        "or more, a strided slice, a batched contraction, a layout its handler "
+        "does not cover, or a result whose shape would differ from JAX's.",
+        "restructure the source around the operation (the error names the "
+        "exact form, e.g. slice[strided] or dot_general[batched]).",
+    ),
+}
+"""The refused rows, shared by every target family. Each record
+:func:`~jaxility.lowering.find_unsupported` returns names its row
+(:attr:`~jaxility.lowering.UnsupportedOp.row`)."""
+
+
 def _build_table() -> dict[tuple[str, str, str], CoverageEntry]:
     rows: dict[tuple[str, str, str], CoverageEntry] = {}
     for (target_family, dtype), grade in _DTYPE_GRADE.items():
@@ -245,115 +339,155 @@ def _build_table() -> dict[tuple[str, str, str], CoverageEntry]:
             rows[(op, dtype, target_family)] = _supported_entry(
                 op, target_family, dtype, grade, hint=hint, known_issues=issues
             )
-        rows[("convert_element_type[narrowing]", dtype, target_family)] = (
-            _unsupported_entry(
-                "convert_element_type[narrowing]",
-                target_family,
-                dtype,
-                reason=(
-                    "the lowering computes in double precision: rounding to a float "
-                    "narrower than the trace dtype, or wrapping to a narrower "
-                    "integer type, has no equivalent."
-                ),
-                suggestion=(
-                    "trace at dtype='float32' for single-precision arithmetic (the "
-                    "approximate grade), remove the cast, or write integer "
-                    "wrap-around explicitly. The error names the exact cast, e.g. "
-                    "convert_element_type[float64->float32]."
-                ),
-            )
-        )
-        rows[("div[integer]", dtype, target_family)] = _unsupported_entry(
-            "div[integer]",
-            target_family,
-            dtype,
-            reason=(
-                "integer division rounds toward zero in JAX; the lowering "
-                "divides in double precision."
-            ),
-            suggestion=(
-                "divide in floating point, or cast the quotient with "
-                ".astype(<int type>), which truncates."
-            ),
-        )
         # ``jnp.where`` is supported only over *static* predicates;
         # the lowering distinguishes by inspecting the JAX trace.
         rows[("jnp.where[static]", dtype, target_family)] = _supported_entry(
             "jnp.where[static]", target_family, dtype, grade
         )
-        # The deliberate "loud rejection" rows. These cover the cases
-        # SKILL.md and CONTEXT.md call out as the unsupported edge.
-        rows[("jnp.where[traced]", dtype, target_family)] = _unsupported_entry(
-            "jnp.where[traced]",
-            target_family,
-            dtype,
-            reason=(
-                "jnp.where over traced predicates produces a non-smooth "
-                "graph that acados cannot consume."
-            ),
-            suggestion=(
-                "use a smoothing approximation (sigmoid/softmax with a "
-                "named sharpness factor; mirrors Jaxterity invariant 6) "
-                "or pick a different template that does not need a "
-                "traced predicate."
-            ),
-        )
-        rows[("lax.cond[traced]", dtype, target_family)] = _unsupported_entry(
-            "lax.cond[traced]",
-            target_family,
-            dtype,
-            reason=(
-                "lax.cond over traced predicates is rejected for the same "
-                "non-smoothness reason as jnp.where[traced]."
-            ),
-            suggestion=(
-                "replace with a smoothed branch or restructure the dynamics "
-                "to avoid the conditional."
-            ),
-        )
-        rows[("lax.while_loop", dtype, target_family)] = _unsupported_entry(
-            "lax.while_loop",
-            target_family,
-            dtype,
-            reason=(
-                "acados' OCP formulation does not consume dynamic iteration "
-                "counts. Also: MJX's forward-dynamics path runs the "
-                "constraint solver under a while_loop unconditionally, so "
-                "MJX-driven Jaxterity Robot dynamics cannot translate "
-                "directly (see ADR-016)."
-            ),
-            suggestion=(
-                "bound the loop statically (Python ``range``) or fold the "
-                "loop body into the OCP horizon. For MJX-emitted while_loops "
-                "(constraint solver), supply a closed-form per-robot "
-                "dynamics function instead of going through MJX."
-            ),
-        )
-        rows[("dynamic_slice[traced]", dtype, target_family)] = _unsupported_entry(
-            "dynamic_slice[traced]",
-            target_family,
-            dtype,
-            reason=(
-                "traced start indices require a CasADi conditional / case "
-                "expression at every load; this exits the smooth-op subset."
-            ),
-            suggestion=(
-                "use ``jax.lax.dynamic_slice`` with literal start indices "
-                "(supported via the ``dynamic_slice[static]`` row) or "
-                "rewrite as a plain ``operand[a:b]`` slice."
-            ),
-        )
-        rows[("dynamic_shape", dtype, target_family)] = _unsupported_entry(
-            "dynamic_shape",
-            target_family,
-            dtype,
-            reason="dynamic array shapes are incompatible with embedded codegen.",
-            suggestion=(
-                "fix the shape at trace time, or move the dynamic-shape "
-                "code outside the lowered region."
-            ),
-        )
+        rows.update(_refused_rows(target_family, dtype))
     return rows
+
+
+def _refused_rows(
+    target_family: str, dtype: str
+) -> dict[tuple[str, str, str], CoverageEntry]:
+    return {
+        (op, dtype, target_family): _unsupported_entry(
+            op, target_family, dtype, reason=reason, suggestion=suggestion
+        )
+        for op, (reason, suggestion) in REFUSAL_ROWS.items()
+    }
+
+
+# Rows of the real target families, generated from the translator's handlers.
+_PRIMITIVE_ROWS: dict[str, str] = {
+    # primitive -> the row of _SPECIFIC_ROWS that documents it
+    "max": "max",
+    "min": "min",
+    "abs": "jnp.abs",
+    "cond[static]": "lax.cond[static]",
+    "split": "split",
+    **{p: "compare[static]" for p in ("lt", "le", "gt", "ge", "eq", "ne")},
+}
+
+_PRIMITIVE_HINTS: dict[str, str] = {
+    "convert_element_type": (
+        "an exact cast is the identity; float to integer truncates toward "
+        "zero, saturates and maps NaN to 0 (XLA's conversion); float to bool "
+        "is x != 0; a cast of a constant is evaluated by JAX. A cast that "
+        "rounds or wraps is refused (convert_element_type[narrowing])."
+    ),
+    "dot_general": (
+        "CasADi matrix product (matmul and contractions over rank 2 or less); "
+        "a batched contraction is refused (operands[unsupported])."
+    ),
+    "slice": "static-index slicing (x[a:b]); a strided slice is refused.",
+    "dynamic_slice": (
+        "a slice at a start known at trace time (dynamic_slice[static]); a "
+        "traced start is refused (dynamic_slice[traced])."
+    ),
+    "select_n": (
+        "jnp.where over a predicate known at trace time folds to the selected "
+        "case, element-wise for a constant mask (jnp.where[static]); a traced "
+        "predicate is refused (jnp.where[traced])."
+    ),
+}
+
+_LIBM = frozenset(
+    {
+        "sin",
+        "cos",
+        "tan",
+        "exp",
+        "log",
+        "pow",
+        "tanh",
+        "sinh",
+        "cosh",
+        "asin",
+        "acos",
+        "atan",
+        "atan2",
+        "asinh",
+        "acosh",
+        "log1p",
+        "expm1",
+        "logistic",
+    }
+)
+"""Primitives the generated C computes with the C library's math functions."""
+
+_REAL_GRADE: dict[str, NumericalGrade] = {
+    "float64": "ulp-bounded",
+    "float32": "approximate",
+}
+"""The grade of a lowered primitive on a real target: the C computes in
+double; a float32 trace gives JAX float32 results the double C does not."""
+
+
+def _real_families() -> list[str]:
+    # ``jaxility.targets`` imports cleanly only once ``jaxility.manifest`` has
+    # (its models hash through the manifest's canonical JSON, whose toolchain
+    # detection reads ``Target``); the translator calls this at import time.
+    from .. import manifest  # noqa: F401
+    from ..targets import ALL_TARGETS
+    from ..targets.registry import is_mock
+
+    return sorted({t.family for t in ALL_TARGETS.values() if not is_mock(t)})
+
+
+def lowering_rows(
+    lowered: Iterable[str],
+) -> dict[tuple[str, str, str], CoverageEntry]:
+    """The rows of every real target family, from the primitives the
+    translator lowers.
+
+    One supported row per primitive in ``lowered`` (named as
+    :attr:`~jaxility.lowering.CasadiFunction.primitives_used` names it, the
+    form the walk folds included) and one refused row per entry of
+    :data:`REFUSAL_ROWS`, for each family of a non-mock target profile and
+    each dtype. The translator calls this once its handlers are registered;
+    the handlers decide what lowers, so the table cannot drift from them.
+    """
+    rows: dict[tuple[str, str, str], CoverageEntry] = {}
+    for family in _real_families():
+        host = family.startswith("host-")
+        for dtype, grade in _REAL_GRADE.items():
+            for prim in sorted(set(lowered)):
+                specific = _SPECIFIC_ROWS.get(_PRIMITIVE_ROWS.get(prim, ""))
+                hint = (
+                    specific[0]
+                    if specific is not None
+                    else _PRIMITIVE_HINTS.get(
+                        prim,
+                        f"the translator's `{prim}` handler: the CasADi "
+                        "operation that computes it, checked against JAX.",
+                    )
+                )
+                issues = specific[1] if specific is not None else ()
+                if prim in _LIBM and not host:
+                    issues = (
+                        *issues,
+                        "graded against JAX with the build host's C library; "
+                        "this target's C library computes the function and "
+                        "may differ in the last bits.",
+                    )
+                rows[(prim, dtype, family)] = _supported_entry(
+                    prim,
+                    family,
+                    dtype,
+                    grade,
+                    hint=f"lowered: {hint}",
+                    known_issues=issues,
+                )
+            rows.update(_refused_rows(family, dtype))
+    return rows
+
+
+def add_lowering_rows(lowered: Iterable[str]) -> None:
+    """Put :func:`lowering_rows` into :data:`COVERAGE_TABLE` (called once, by
+    the translator, after its handlers are registered)."""
+    COVERAGE_TABLE.update(lowering_rows(lowered))
 
 
 COVERAGE_TABLE: dict[tuple[str, str, str], CoverageEntry] = _build_table()

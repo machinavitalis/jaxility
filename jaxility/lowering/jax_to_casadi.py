@@ -6,9 +6,12 @@
 This module is the first of the three lowering passes named in ADR-001
 (JAX → CasADi → acados). It walks the jaxpr emitted by
 :func:`jax.make_jaxpr` and dispatches each primitive to a small CasADi
-handler. Every primitive is gated through
-:func:`jaxility.lowering.coverage.assert_supported` so the coverage
-table (T-013) is the source of truth for what is allowed.
+handler. The handlers decide what lowers: every real target family's rows of
+the coverage table are generated from them when this module is imported
+(:func:`jaxility.lowering.coverage.lowering_rows`), the refusals the walk
+names each fall under a refused row (:attr:`UnsupportedOp.row`), and the
+explicitly rejected primitives go through
+:func:`jaxility.lowering.coverage.assert_supported`.
 
 Design points worth recording:
 
@@ -63,7 +66,7 @@ from jax.extend import source_info_util
 from jax.extend.core import ClosedJaxpr, Jaxpr, JaxprEqn, Literal, Var
 
 from ..errors import CoverageError
-from .coverage import assert_supported, lookup
+from .coverage import REFUSAL_ROWS, add_lowering_rows, assert_supported, lookup
 
 JAX_TO_CASADI_SCHEMA_V0 = 0
 """Schema version of the ``CasadiFunction`` payload."""
@@ -101,6 +104,12 @@ class UnsupportedOp:
     a diagram is lowered through :func:`~jaxility.lowering.discrete_step`;
     two names joined by ``" or "`` when blocks of one kind both hold it);
     ``None`` otherwise."""
+
+    row: str | None = None
+    """The coverage row the refusal falls under, a key of
+    :data:`~jaxility.lowering.coverage.REFUSAL_ROWS`: every target family's
+    ``COVERAGE_TABLE[(row, dtype, family)]`` is its refused entry (e.g.
+    ``"convert_element_type[narrowing]"`` for the cast ``op`` names)."""
 
 
 @dataclass(frozen=True)
@@ -949,8 +958,25 @@ class _Walk:
                 source=source,
                 message=message,
                 suggestion=exc.suggestion,
+                row=_row_of(eqn.primitive.name, exc.op),
             )
         )
+
+
+def _row_of(primitive: str, op: str) -> str:
+    """The :data:`~jaxility.lowering.coverage.REFUSAL_ROWS` key a refusal of
+    ``primitive`` named ``op`` falls under."""
+    if op in REFUSAL_ROWS:
+        return op
+    if primitive == "convert_element_type":
+        return "convert_element_type[narrowing]"
+    if primitive in _FLOAT_ONLY:
+        return f"{primitive}[integer]"
+    if primitive in _COMPARISONS:
+        return "compare[traced]"
+    if not _has_handler(primitive):
+        return "primitive[no handler]"
+    return "operands[unsupported]"
 
 
 def _sub_jaxprs(eqn: JaxprEqn) -> Iterator[Jaxpr]:
@@ -1191,6 +1217,17 @@ _REJECTED_PRIMITIVES: dict[str, str] = {
 # ---------------------------------------------------------------------------
 # Translator core.
 # ---------------------------------------------------------------------------
+
+
+def lowered_primitives() -> frozenset[str]:
+    """What the translator lowers, as :attr:`CasadiFunction.primitives_used`
+    names it: every registered handler and ``cond[static]`` (a ``lax.cond``
+    with a constant index, walked as its branch)."""
+    return frozenset({*_PRIMITIVE_HANDLERS, *_SHAPED_HANDLERS, "cond[static]"})
+
+
+# Every real target family's coverage rows follow from the handlers above.
+add_lowering_rows(lowered_primitives())
 
 
 def _resolve_var(env: dict[Var, Any], var: Any) -> Any:

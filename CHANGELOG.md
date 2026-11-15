@@ -124,6 +124,14 @@ live in commits, not here.
   `arccos`, `arctan`, `arctan2`, `arcsinh`, `arccosh`, `log1p`, `expm1`,
   `square` and `jax.nn.sigmoid` lower, each within `1e-15` of JAX; so do
   `jnp.split` and a `lax.cond` / `lax.switch` with a constant index.
+- **Coverage rows for every real target** (`COVERAGE_TABLE`,
+  `jaxility coverage --target cortex-m4`, `UnsupportedOp.row`). Each family of
+  a non-mock target profile has a supported row per primitive the translator
+  lowers and a refused row per kind of refusal, generated from the
+  translator's handlers so the table follows the lowering; each operation
+  `find_unsupported` names carries the row it falls under
+  (`coverage.REFUSAL_ROWS`, now with `lax.scan`, `compare[traced]`,
+  `primitive[no handler]` and `operands[unsupported]` for every family).
 - **Every unsupported op in one error.** `CoverageError.unsupported` lists
   each operation `translate` cannot lower as an `UnsupportedOp`, with its
   source line; `jaxility.lowering.find_unsupported` returns the same list

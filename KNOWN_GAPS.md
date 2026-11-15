@@ -37,8 +37,12 @@ gap, you get a structured error naming the documented workaround.
 ## JAX-side translation gaps
 
 These are surfaces the coverage table (`jaxility/lowering/coverage.py`)
-explicitly marks unsupported. Every row carries a `suggestion` field
-naming the documented workaround.
+explicitly marks unsupported, for every target family (the real targets'
+rows are generated from the translator's handlers). Every row carries a
+`suggestion` field naming the documented workaround, and every operation
+`find_unsupported` names carries its row (`UnsupportedOp.row`). The grades of
+the real targets' rows were measured against JAX on the build host only; on
+another target the C library computes the transcendental functions.
 
 ### MJX-driven Robot dynamics
 
