@@ -211,8 +211,15 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   steps) is within the tolerance, the measured error of each scenario of the
   suite (two sines and a step) is within the bound, no widened signal can be
   narrowed and keep it, an unreachable tolerance is refused with the 32-bit
-  bound, and `build_fixed_point` records the bound in the manifest. Evidence:
-  `test/unit/test_word_length_proposal.py`.
+  bound, and `build_fixed_point` records the bound in the manifest. A
+  stateless controller (a cartpole LQR with a 20 N limit, whose
+  `discrete_step` state has no elements) gets 16 bits for every signal for
+  a 0.05 N tolerance, with a certified bound of 0.012 N over 300 steps that
+  the measured error of a closed-loop run stays within; its empty state
+  needs no range and has no format in the manifest, and it builds for the
+  host (its C bit-exact with the model) and for a Cortex-M4. Evidence:
+  `test/unit/test_word_length_proposal.py`,
+  `test/unit/test_fixed_point_stateless.py`.
 - **Checks on the generated C** (`jaxility.lowering.check_generated_c`,
   `build_function(..., static_check=...)`). The checkers the host has run
   (`clang --analyze`, GCC `-fanalyzer`, strict warnings from both compilers;

@@ -453,15 +453,19 @@ class FixedPointController:
 
         One entry per input and output, keyed ``"fixed-point:<signal>"``,
         valued ``"<Q format>/int<W>/<rounding>/<overflow>"`` with the
-        signal's own word length ``W``.
+        signal's own word length ``W``. A signal with no elements (the state
+        of a stateless step) has no format and no entry.
         """
         rep = self.report
         tag = f"{rep.rounding}/{rep.overflow}"
         entries: dict[str, str] = {}
-        for name, fmt in zip(
+        for name, fmt, shape in zip(
             (*self.input_names, *self.output_names),
             (*self.input_formats, *self.output_formats),
+            (*self.input_shapes, *self.output_shapes),
         ):
+            if math.prod(shape) == 0:
+                continue
             entries[f"fixed-point:{name}"] = f"{fmt}/int{fmt.word_length}/{tag}"
         return entries
 
@@ -2309,7 +2313,10 @@ def _input_ranges(
                 "give one (lo, hi) per input, in argument order.",
                 w,
             )
-        for i, (lo, hi) in enumerate(in_ranges):
+        for i, rng in enumerate(in_ranges):
+            if sizes[i] == 0:
+                continue  # an empty input (a stateless step's state): no range
+            lo, hi = rng
             lo_arr = np.broadcast_to(np.asarray(lo, dtype=np.float64), shapes[i])
             hi_arr = np.broadcast_to(np.asarray(hi, dtype=np.float64), shapes[i])
             in_lo[i] = np.minimum(in_lo[i], lo_arr.reshape(-1))
@@ -2506,7 +2513,9 @@ def to_fixed_point(
     in_ranges
         One ``(lo, hi)`` per input, applied element-wise (``lo`` and ``hi``
         may also be arrays broadcastable to the input's shape). Every
-        intermediate and output range follows by interval arithmetic.
+        intermediate and output range follows by interval arithmetic. An
+        input with no elements (the zero-size state :func:`discrete_step`
+        gives a stateless law) needs none: its entry may be ``None``.
     in_shapes
         Input shapes; default: the ``DiscreteStep``'s, else those of the
         first record, else one scalar per entry of ``in_ranges``.
@@ -2661,7 +2670,11 @@ def to_fixed_point(
     report_ranges: dict[str, tuple[float, float]] = {}
     for i, n in enumerate(names_in):
         formats[n] = prog.input_formats[i]
-        report_ranges[n] = (float(np.min(in_lo[i])), float(np.max(in_hi[i])))
+        report_ranges[n] = (
+            (float(np.min(in_lo[i])), float(np.max(in_hi[i])))
+            if in_lo[i].size
+            else (0.0, 0.0)  # an empty input (a stateless step's state)
+        )
     for k, ins in enumerate(prog.temps):
         formats[f"t{k}"] = ins.fmt
         report_ranges[f"t{k}"] = (ins.lo, ins.hi)

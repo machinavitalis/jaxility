@@ -80,6 +80,11 @@ live in commits, not here.
   tolerance per output and a run length, it chooses 16 or 32 bits per input
   and output so the run bound certifies each tolerance; `build_fixed_point`
   takes the proposal and records the bounds (`fixed-point-bound:<output>`).
+- **Fixed point takes a controller with no state** (`to_fixed_point`,
+  `propose_word_lengths`, `build_fixed_point`). The zero-size state
+  `discrete_step` gives a stateless law (an LQR with a limit) needs no range
+  (its `in_ranges` entry may be `None`) and has no format in the manifest;
+  conversion no longer fails inside numpy on it.
 - **Checks on the generated C** (`jaxility.lowering.check_generated_c`).
   Runs the checkers the host has (`clang --analyze`, GCC `-fanalyzer`, strict
   warnings; `cppcheck` / `clang-tidy` if installed, else reported skipped),
