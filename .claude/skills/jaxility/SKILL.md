@@ -118,7 +118,9 @@ bundle = build(
 manifest, the host solver, and `manifest_path`. The manifest references the
 source robot's attestation handle, so the chain is intact.
 `jaxility.api.build_spec(dynamics, spec, target=..., ...)` does the same for
-dynamics and a template spec of your own.
+dynamics and a template spec of your own. A jaxonomy plant becomes those
+dynamics with `dyn = jaxility.lowering.continuous_dynamics(plant,
+input_shapes=...)`, then `translate(dyn.fn, in_shapes=dyn.in_shapes)`.
 
 A fixed control law (a PI, an LQR gain, a `discrete_step` controller) needs
 no acados: `jaxility.build_function(fn, target="cortex-m4", out_dir=...)`
@@ -295,8 +297,9 @@ predicates only), matrix multiplication, static-index slicing.
 `jaxility coverage --target <soc>` prints the current matrix: for a real
 target, a row per primitive the translator lowers and a refused row per kind
 of refusal. `find_unsupported(fn, in_shapes=..., target_family=...)` names
-each operation that does not lower with its block (through `discrete_step`)
-and its row (`UnsupportedOp.row`), before any build.
+each operation that does not lower with its block (through `discrete_step`
+for a controller, `continuous_dynamics` for a template's plant) and its row
+(`UnsupportedOp.row`), before any build.
 If the user hits a coverage error, the error message names the op and
 suggests either (a) a smoothing approximation, (b) a different
 template that doesn't need that op, or (c) waiting for a future

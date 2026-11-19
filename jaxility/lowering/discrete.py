@@ -140,15 +140,66 @@ class _StepFunction:
         return tuple(self._locate(failures, dtype=dtype, target_family=target_family))
 
 
-def _refuse(message: str, op: str, suggestion: str) -> CoverageError:
+def _refuse(
+    message: str,
+    op: str,
+    suggestion: str,
+    section: str = "jaxonomy systems as step functions",
+) -> CoverageError:
     return CoverageError(
         message,
         op=op,
         dtype="float64",
         target_family="host",
-        suggestion=suggestion
-        + " See KNOWN_GAPS.md, 'jaxonomy systems as step functions'.",
+        suggestion=suggestion + f" See KNOWN_GAPS.md, '{section}'.",
     )
+
+
+def _locator(
+    system: Any,
+    leaves: list[Any],
+    ctx: Any,
+    input_shapes: tuple[tuple[int, ...], ...],
+    own: Callable[[Any], Callable[..., Any]],
+    extra_shapes: Callable[[Any], tuple[tuple[int, ...], ...]] | None = None,
+) -> Callable[..., Any]:
+    """``locate(failures, dtype=, target_family=)``: each failure with the
+    name path of the block it comes from, found by running
+    :func:`find_unsupported` on ``own(leaf)`` (the leaf's own computation,
+    its inputs held, then any arguments of ``extra_shapes(leaf)``) for every
+    leaf, with the system's inputs held at zero."""
+
+    def locate(failures: tuple[Any, ...], *, dtype: str, target_family: str) -> Any:
+        from .jax_to_casadi import find_unsupported
+
+        owners: dict[tuple[str, str | None], list[str]] = {}
+        with ExitStack() as stack:
+            for port, shape in zip(system.input_ports, input_shapes):
+                stack.enter_context(port.fixed(jnp.zeros(shape)))
+            for leaf in leaves:
+                try:
+                    values = [port.eval(ctx) for port in leaf.input_ports]
+                    extra = extra_shapes(leaf) if extra_shapes is not None else ()
+                    found = find_unsupported(
+                        own(leaf),
+                        in_shapes=(*(tuple(np.shape(v)) for v in values), *extra),
+                        dtype=dtype,  # type: ignore[arg-type]
+                        target_family=target_family,
+                    )
+                except Exception:  # noqa: BLE001 - attribution is best effort
+                    continue
+                for op in found:
+                    owners.setdefault((op.op, op.source), [])
+                    if leaf.name_path_str not in owners[(op.op, op.source)]:
+                        owners[(op.op, op.source)].append(leaf.name_path_str)
+        return tuple(
+            replace(f, block=" or ".join(owners[(f.op, f.source)]))
+            if (f.op, f.source) in owners
+            else f
+            for f in failures
+        )
+
+    return locate
 
 
 def _live_invars(jaxpr: Jaxpr, live_out: list[bool]) -> list[bool]:
@@ -253,7 +304,8 @@ def discrete_step(
             f"{name!r} has continuous state; a step function is discrete-time",
             "jaxonomy[continuous-state]",
             "discretise the dynamics into a discrete block (or lower the "
-            "continuous dynamics as an OCP model with translate()).",
+            "continuous dynamics as an OCP model: continuous_dynamics(), then "
+            "translate()).",
         )
     leaves = list(getattr(system, "leaf_systems", None) or [system])
     stateful = []
@@ -351,34 +403,7 @@ def discrete_step(
 
         return own
 
-    def locate(failures: tuple[Any, ...], *, dtype: str, target_family: str) -> Any:
-        from .jax_to_casadi import find_unsupported
-
-        owners: dict[tuple[str, str | None], list[str]] = {}
-        with ExitStack() as stack:
-            for port, shape in zip(system.input_ports, input_shapes):
-                stack.enter_context(port.fixed(jnp.zeros(shape)))
-            for leaf in leaves:
-                try:
-                    values = [port.eval(ctx) for port in leaf.input_ports]
-                    found = find_unsupported(
-                        blocks_of(leaf),
-                        in_shapes=tuple(tuple(np.shape(v)) for v in values),
-                        dtype=dtype,  # type: ignore[arg-type]
-                        target_family=target_family,
-                    )
-                except Exception:  # noqa: BLE001 - attribution is best effort
-                    continue
-                for op in found:
-                    owners.setdefault((op.op, op.source), [])
-                    if leaf.name_path_str not in owners[(op.op, op.source)]:
-                        owners[(op.op, op.source)].append(leaf.name_path_str)
-        return tuple(
-            replace(f, block=" or ".join(owners[(f.op, f.source)]))
-            if (f.op, f.source) in owners
-            else f
-            for f in failures
-        )
+    locate = _locator(system, leaves, ctx, input_shapes, blocks_of)
 
     def trace() -> dict[str, dict[str, int]]:
         found: dict[str, dict[str, int]] = {}

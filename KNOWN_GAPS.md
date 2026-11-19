@@ -182,6 +182,26 @@ kind that hold the same operation are both named (`a or b`).
 time in as an input port; start the deployed loop at the first sample
 where every event is active.
 
+### jaxonomy plants as OCP dynamics
+
+`jaxility.lowering.continuous_dynamics` turns a jaxonomy plant (a model, or
+a diagram of blocks around an `Integrator`) into the `f(x, u)` an OCP
+template takes: `x` the continuous state flattened in `ravel_pytree` order,
+`u` the input ports flattened one after the other. It refuses, naming each
+case: no continuous state (`jaxonomy[no-continuous-state]`), a block with
+discrete state, which `f(x, u)` would hold fixed (`jaxonomy[discrete-state]`,
+naming the blocks), zero-crossing events on a block with state or a mode,
+which can reset or switch it (`jaxonomy[zero-crossing]`; an `Integrator`
+with limits or a reset, say), and derivatives that read the time
+(`jaxonomy[time-varying]`). Parameters are fixed at their context values.
+When `translate` refuses the dynamics, each operation names its block
+(`UnsupportedOp.block`), found as for `discrete_step`; a plain function
+closed over the same diagram names none.
+
+**Workaround:** take the sampled blocks out of the plant (a template
+replaces the controller's blocks), remove or smooth a reset, limits or mode,
+and feed a time-varying source in as an input port.
+
 ---
 
 ## Template gaps

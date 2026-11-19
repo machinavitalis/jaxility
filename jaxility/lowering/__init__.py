@@ -14,6 +14,7 @@ from .casadi_to_acados import (
     OcpTemplateSpec,
     build_ocp,
 )
+from .continuous import ContinuousDynamics, continuous_dynamics
 from .coverage import (
     COVERAGE_TABLE,
     CoverageEntry,
@@ -50,6 +51,7 @@ __all__ = [
     "COVERAGE_TABLE",
     "CasadiFunction",
     "CheckerRun",
+    "ContinuousDynamics",
     "CoverageEntry",
     "DiscreteStep",
     "FixedPointController",
@@ -64,6 +66,7 @@ __all__ = [
     "assert_supported",
     "build_ocp",
     "check_generated_c",
+    "continuous_dynamics",
     "coverage_markdown",
     "discrete_step",
     "find_unsupported",

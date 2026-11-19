@@ -124,6 +124,13 @@ live in commits, not here.
   a float-to-integer cast lower to builds with `-Wfloat-conversion` and
   `-Wdouble-promotion` as errors: NaN is detected by comparisons, with no
   double used as a Boolean and no `float` `INFINITY`.
+- **A jaxonomy plant as an OCP's dynamics, refusals naming their blocks**
+  (`jaxility.lowering.continuous_dynamics`, `ContinuousDynamics`). A model or
+  a diagram with continuous state becomes the `f(x, u)` a template takes,
+  with its initial state and each state's block name; when `translate`
+  refuses it, each `UnsupportedOp.block` names the block the operation comes
+  from. Discrete state, a reset or a mode, and a clock in the plant are
+  refused by name.
 - **Products lower, so a plant drawn with `Product` blocks takes an OCP
   template.** `reduce_prod` (`jnp.prod`, jaxonomy's `Product`) over a static
   number of terms is a chain of multiplications, for every target family:
