@@ -213,6 +213,30 @@ _SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
         "of multiplications; an empty product is 1.",
         (_MORE_THAN_32,),
     ),
+    "jnp.sum": (
+        "a sum over a static number of terms (jnp.sum over an axis or all of "
+        "a rank 0, 1 or 2 value; jaxonomy's SumOfElements) is a chain of "
+        "additions; an empty sum is 0.",
+        (_MORE_THAN_32,),
+    ),
+    "jnp.max": (
+        "the largest of a static number of terms (jnp.max, jaxonomy's MinMax) "
+        "is a chain of max, NaN propagating as in JAX.",
+        (
+            _NON_SMOOTH,
+            "the sign of a zero result from zeros of opposite sign follows the "
+            "C library's fmax.",
+        ),
+    ),
+    "jnp.min": (
+        "the smallest of a static number of terms (jnp.min, jaxonomy's MinMax) "
+        "is a chain of min, NaN propagating as in JAX.",
+        (
+            _NON_SMOOTH,
+            "the sign of a zero result from zeros of opposite sign follows the "
+            "C library's fmin.",
+        ),
+    ),
     "convert_element_type[float->int]": (
         "truncate toward zero, saturate at the integer type's bounds, NaN -> 0 "
         "(XLA's conversion), held in double.",
@@ -379,6 +403,9 @@ _PRIMITIVE_ROWS: dict[str, str] = {
     "min": "min",
     "abs": "jnp.abs",
     "reduce_prod": "jnp.prod",
+    "reduce_sum": "jnp.sum",
+    "reduce_max": "jnp.max",
+    "reduce_min": "jnp.min",
     "cond[static]": "lax.cond[static]",
     "split": "split",
     **{p: "compare[static]" for p in ("lt", "le", "gt", "ge", "eq", "ne")},
@@ -400,6 +427,18 @@ _PRIMITIVE_HINTS: dict[str, str] = {
         "a slice at a start known at trace time (dynamic_slice[static]); a "
         "traced start is refused (dynamic_slice[traced])."
     ),
+    "iota": ("a constant, each element its index (jnp.arange, jnp.eye, jnp.diag)."),
+    "pad": (
+        "static padding (jnp.pad with a constant, jnp.diag): the operand's "
+        "elements placed, the padding value between them."
+    ),
+    "gather": (
+        "a gather at indices known at trace time (jnp.take, x[index_array]; "
+        "jaxonomy's Product with a divisor) picks the elements statically; a "
+        "traced index is refused (dynamic_slice[traced]) and an index out of "
+        "range is refused by name."
+    ),
+    "copy": "the identity (a copy of a value).",
     "select_n": (
         "jnp.where over a predicate known at trace time folds to the selected "
         "case, element-wise for a constant mask (jnp.where[static]); a traced "

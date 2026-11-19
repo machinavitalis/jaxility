@@ -229,9 +229,9 @@ of its fixed-size SQP graph.
 | Transcendentals | `jnp.sin`, `jnp.cos`, `jnp.tan`, `jnp.exp`, `jnp.log`, `jnp.sqrt`, `jnp.tanh`, `sinh`, `cosh`, `arcsin`, `arccos`, `arctan`, `arctan2`, `arcsinh`, `arccosh`, `log1p`, `expm1`, `jax.nn.sigmoid` | ✅ |
 | Saturation | `max` / `min` (`jnp.maximum`, `jnp.minimum`, `jnp.clip`), `jnp.abs` | ✅ |
 | Linear algebra | `dot_general` (matmul + tensor contractions) | ✅ |
-| Reductions | `reduce_prod` (`jnp.prod`, jaxonomy's `Product`) over a static number of terms | ✅ |
-| Indexing (compile-time) | `slice`, `dynamic_slice` with literal start indices, rank ≤ 2 | ✅ |
-| Shape ops | `broadcast_in_dim`, `squeeze`, `concatenate`, `reshape`, `split`, `transpose` | ✅ |
+| Reductions | `reduce_prod`, `reduce_sum`, `reduce_max`, `reduce_min` (`jnp.prod`, `jnp.sum`, `jnp.max`, `jnp.min`; jaxonomy's `Product`, `SumOfElements`, `MinMax`) over a static number of terms | ✅ |
+| Indexing (compile-time) | `slice`, `dynamic_slice` with literal start indices, `gather` at constant indices, rank ≤ 2 | ✅ |
+| Shape ops | `broadcast_in_dim`, `squeeze`, `concatenate`, `reshape`, `split`, `transpose`, static `pad`, `iota`, `copy` | ✅ |
 | Casts | `convert_element_type`: float → int truncates and saturates like XLA; narrowing casts refused | ✅ |
 | Control flow | `select_n` / `jnp.where` over a **literal** predicate; `lax.cond` with a constant index; `jit` (transparent recursion) | ✅ |
 | Non-smooth control flow | `lax.cond[traced]`, `jnp.where[traced]`, `lax.while_loop`, `lax.scan`, `dynamic_slice[traced]`, `dynamic_update_slice` | ❌ |

@@ -288,7 +288,9 @@ The lowering pipeline supports a subset of JAX:
 
 **Supported:** `+`, `-`, `*`, `/`, `**`, `jnp.sin`, `jnp.cos`,
 `jnp.tan`, `jnp.exp`, `jnp.log`, `jnp.sqrt`, `jnp.where` (static
-predicates only), matrix multiplication, static-index slicing.
+predicates only), matrix multiplication, static-index slicing, and
+`jnp.prod` / `jnp.sum` / `jnp.max` / `jnp.min` over a static number of
+terms (jaxonomy's `Product`, `SumOfElements`, `MinMax`).
 
 **Not supported (yet):** `lax.cond` over traced predicates,
 `lax.while_loop`, dynamic shapes, dynamic indexing, custom

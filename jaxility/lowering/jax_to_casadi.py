@@ -438,14 +438,17 @@ def _min(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
 # Reductions over a static number of terms: the terms in order, combined
 # pairwise from the first, as XLA's CPU reduction does over one axis of up to
 # 32 terms (it associates more terms, or both axes of a matrix, otherwise).
-# An empty reduction is the identity.
-_REDUCTIONS: dict[str, tuple[Callable[[Any, Any, Any], Any], float]] = {
-    "reduce_prod": (lambda ca, a, b: a * b, 1.0),
+# An empty reduction is JAX's own result (1, 0, the type's lowest or highest).
+_REDUCTIONS: dict[str, Callable[[Any, Any, Any], Any]] = {
+    "reduce_prod": lambda ca, a, b: a * b,
+    "reduce_sum": lambda ca, a, b: a + b,
+    "reduce_max": lambda ca, a, b: _nan_propagating(ca, ca.fmax, a, b),
+    "reduce_min": lambda ca, a, b: _nan_propagating(ca, ca.fmin, a, b),
 }
 
 
 def _reduction(name: str) -> ShapedHandler:
-    combine, identity = _REDUCTIONS[name]
+    combine = _REDUCTIONS[name]
 
     def handler(
         ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
@@ -457,7 +460,8 @@ def _reduction(name: str) -> ShapedHandler:
         if not axes:
             return [x]
         if any(shape[a] == 0 for a in axes):
-            return [np.full(tuple(shapes.out_avals[0].shape), identity)]
+            empty = jnp.zeros(shape, dtype=shapes.in_avals[0].dtype)
+            return [np.asarray(getattr(jax.lax, f"{name}_p").bind(empty, **params))]
         if len(shape) == 1:
             terms = [x[i] for i in range(shape[0])]
         elif axes == (0,):
@@ -703,6 +707,104 @@ def _split(
         out.append(x[start:stop, :] if axis == 0 else x[:, start:stop])
         start = stop
     return out
+
+
+@_register("copy")
+def _copy(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
+    return [xs[0]]
+
+
+@_register_shaped("iota")
+def _iota(ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes) -> list[Any]:
+    # A constant: each element's index along ``dimension`` (``jnp.arange``,
+    # ``jnp.eye`` and ``jnp.diag`` build one).
+    shape = tuple(int(n) for n in params["shape"])
+    index = np.indices(shape)[int(params["dimension"])]
+    return [index.astype(np.dtype(params["dtype"]))]
+
+
+def _sources(fn: Callable[[Any], Any], in_shape: tuple[int, ...]) -> np.ndarray:
+    """Where each element of ``fn(operand)`` comes from, for an ``fn`` that
+    only moves elements: the operand's row-major flat index, or the marker
+    ``fn`` puts where none of them goes. Found by running ``fn`` on the
+    indices."""
+    size = int(np.prod(in_shape, dtype=np.int64))
+    marks = np.arange(size, dtype=np.float64).reshape(in_shape)
+    return np.asarray(fn(jnp.asarray(marks)))
+
+
+def _pick(
+    ca: Any, x: Any, in_shape: tuple[int, ...], sources: np.ndarray, fill: Any
+) -> Any:
+    """The value whose elements are ``x``'s at ``sources`` (row-major flat
+    indices), and ``fill`` where a source is negative."""
+    x = _as_casadi(ca, x)
+    cols = _layout(in_shape)[1]
+    rows_out, cols_out = _layout(tuple(sources.shape))
+    if sources.size == 0:
+        return ca.DM.zeros(rows_out, cols_out)
+    filler = _as_casadi(ca, fill) if fill is not None else None
+
+    def element(k: float) -> Any:
+        if k < 0:
+            return filler
+        i, j = divmod(int(k), cols)
+        return x[i, j]
+
+    grid = sources.reshape(rows_out, cols_out)
+    return ca.vertcat(*(ca.horzcat(*(element(k) for k in row)) for row in grid))
+
+
+@_register_shaped("pad")
+def _pad(ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes) -> list[Any]:
+    # Static padding (``jnp.pad`` with a constant, ``jnp.diag``): the operand's
+    # elements moved, the padding value between them; negative padding crops.
+    in_shape = tuple(shapes.in_avals[0].shape)
+    _layout(in_shape)
+    config = params["padding_config"]
+    sources = _sources(lambda m: jax.lax.pad(m, -1.0, config), in_shape)
+    return [_pick(ca, xs[0], in_shape, sources, xs[1])]
+
+
+@_register_shaped("gather")
+def _gather(
+    ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
+) -> list[Any]:
+    # A gather at indices known at trace time (``jnp.take`` or ``x[idx]`` with
+    # a constant index array; jaxonomy's ``Product`` with a divisor) picks
+    # elements statically.
+    operand, indices = xs
+    if not _is_concrete(ca, indices):
+        raise CoverageError(
+            "gather at a traced index is rejected",
+            op="gather[traced]",
+            dtype="float64",
+            target_family="host",
+            suggestion=(
+                "index with constants (a Python int or a constant index "
+                "array), or rewrite as a plain ``operand[a:b]`` slice."
+            ),
+        )
+    index_aval = shapes.in_avals[1]
+    index = np.asarray(indices.full()) if _is_dm(ca, indices) else np.asarray(indices)
+    index = index.reshape(index_aval.shape).astype(index_aval.dtype)
+    in_shape = tuple(shapes.in_avals[0].shape)
+    _layout(in_shape)
+    rule = {k: v for k, v in params.items() if k != "fill_value"}
+
+    def moved(marks: Any) -> Any:
+        return jax.lax.gather(marks, jnp.asarray(index), fill_value=np.nan, **rule)
+
+    sources = _sources(moved, in_shape)
+    if np.isnan(sources).any():
+        raise CoverageError(
+            f"gather reads outside its operand of shape {in_shape}",
+            op="gather[out-of-bounds]",
+            dtype="float64",
+            target_family="host",
+            suggestion="index inside the array; an index out of range is a bug.",
+        )
+    return [_pick(ca, operand, in_shape, sources, None)]
 
 
 @_register_shaped("reshape")
@@ -1011,6 +1113,8 @@ def _row_of(primitive: str, op: str) -> str:
     ``primitive`` named ``op`` falls under."""
     if op in REFUSAL_ROWS:
         return op
+    if op == "gather[traced]":
+        return "dynamic_slice[traced]"
     if primitive == "convert_element_type":
         return "convert_element_type[narrowing]"
     if primitive in _FLOAT_ONLY:
@@ -1081,10 +1185,15 @@ def _walk(
             # JAX < 0.5 names this ``jit``; >= 0.5 names it ``pjit``. The
             # boundary is transparent: ``jnp.where`` over a static predicate
             # is a ``jit`` around a ``select_n`` with a literal predicate.
-            inner: Jaxpr = eqn.params["jaxpr"].jaxpr
+            closed_inner: ClosedJaxpr = eqn.params["jaxpr"]
+            inner: Jaxpr = closed_inner.jaxpr
             inner_env: dict[Var, Any] = dict(env)
             for inner_var, in_val in zip(inner.invars, in_vals):
                 inner_env[inner_var] = in_val
+            # A jitted function that closes over arrays carries them as the
+            # body's own constants.
+            for constvar, constval in zip(inner.constvars, closed_inner.consts):
+                inner_env[constvar] = np.asarray(constval)
             _walk(walk, list(inner.eqns), inner_env, source)
             out_vals = [_resolve_var(inner_env, v) for v in inner.outvars]
         elif prim_name == "cond" and _is_concrete(ca, in_vals[0]):

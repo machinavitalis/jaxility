@@ -136,6 +136,13 @@ live in commits, not here.
   number of terms is a chain of multiplications, for every target family:
   bit-exact with JAX over one axis of up to 32 terms, within rounding beyond.
   A product over a number of terms known only at run time is still refused.
+- **Sums, maxima, padding and constant gathers lower.** `reduce_sum`,
+  `reduce_max` and `reduce_min` over a static number of terms (`jnp.sum`,
+  `jnp.max`, `jnp.min`; jaxonomy's `SumOfElements` and `MinMax`), `iota`,
+  static `pad` (`jnp.pad`, `jnp.diag`), `gather` at constant indices
+  (`jnp.take`, `x[index_array]`, a `Product` with a divisor) and `copy` (the
+  `Slice` block), so jaxonomy's quadcopter model lowers. A gather at a
+  traced index is refused under `dynamic_slice[traced]`.
 - **Constant comparisons fold, so `Demultiplexer` lowers.** A comparison
   (`lt`, `le`, `gt`, `ge`, `eq`, `ne`) whose operands are known at trace time
   folds to its result, with the `select_n` it feeds; an index held as an
@@ -198,6 +205,9 @@ live in commits, not here.
 
 ### Changed
 
+- **A jitted function with its own constants translates.** `translate` and
+  `find_unsupported` bind the constants a `jit` body closes over (jaxonomy's
+  quadcopter has one); they raised a bare `KeyError` before.
 - **A host library's bytes no longer depend on its build directory**
   (`jaxility.build_function`, `build_fixed_point`). On macOS the library's
   install name is `@rpath/lib<name>.dylib` (on Linux its `SONAME` is

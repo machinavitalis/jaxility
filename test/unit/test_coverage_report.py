@@ -28,7 +28,7 @@ jax.config.update("jax_enable_x64", True)
 def _three_unsupported(e):
     s = jnp.sign(e)
     f = jnp.floor(e)
-    return jnp.sum(s * f)
+    return jnp.round(s * f)
 
 
 def _line_of(fn, offset: int) -> int:
@@ -42,9 +42,9 @@ def test_coverage_error_names_every_unsupported_primitive_with_count_and_line() 
     err = excinfo.value
     msg = str(err)
     assert "3 operations" in msg
-    for prim in ("sign", "floor", "reduce_sum"):
+    for prim in ("sign", "floor", "round"):
         assert repr(prim) in msg, msg
-    assert [u.primitive for u in err.unsupported] == ["sign", "floor", "reduce_sum"]
+    assert [u.primitive for u in err.unsupported] == ["sign", "floor", "round"]
     for u, offset in zip(err.unsupported, (1, 2, 3)):
         assert u.source is not None
         assert u.source.endswith(
@@ -81,10 +81,10 @@ def test_saturated_tanh_abs_law_lowers_with_nothing_left() -> None:
 def test_every_failure_downstream_of_a_failure_is_still_named() -> None:
     def law(x):
         y = jnp.floor(x)  # unsupported; its result is unknown to the walk
-        return jnp.sum(jnp.sign(y) * x)  # both still named
+        return jnp.round(jnp.sign(y) * x)  # both still named
 
     names = [u.primitive for u in find_unsupported(law, in_shapes=((3,),))]
-    assert names == ["floor", "sign", "reduce_sum"]
+    assert names == ["floor", "sign", "round"]
 
 
 @pytest.mark.unit

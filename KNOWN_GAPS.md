@@ -202,6 +202,36 @@ closed over the same diagram names none.
 replaces the controller's blocks), remove or smooth a reset, limits or mode,
 and feed a time-varying source in as an input port.
 
+### Plants in jaxonomy's public models
+
+Through `continuous_dynamics`, jaxonomy's `CartPole`, `Pendulum`,
+`PlanarQuadrotor`, `VanDerPol` and quadcopter lower for every target
+family, as does a plant drawn with `Product`, `MinMax`, `SumOfElements` and
+`Slice` blocks. These still do not, each operation named with its block:
+
+- **A linear solve or inverse** (`Acrobot` and `QubeServoModel`, whose
+  derivatives call `jnp.linalg.inv` / `solve`; the `MatrixInversion`
+  block): `lu`, `custom_linear_solve` and `stop_gradient` have no handler.
+  LU factorisation pivots on the values, so it is not a static rewrite.
+  **Workaround:** write the inverse of a small matrix in closed form (the
+  adjugate over the determinant, for the 2 x 2 mass matrix of these models),
+  or for a chain of bodies the articulated-body algorithm the `so100` zoo
+  entry uses.
+- **Interpolation in a table** (`Battery`'s `jnp.interp`; the
+  `LookupTable1d` block): the search for the interval is a `lax.scan` with
+  traced comparisons (`lt_to`, `lt`, `gt`) and the `jnp.where` on them.
+  **Workaround:** for fixed breakpoints, write the table as clipped ramps,
+  `fp[0] + sum(slope_i * clip(x - xp[i], 0, xp[i+1] - xp[i]))`, which lowers
+  through `max` / `min` and matches `jnp.interp` to rounding, including the
+  clamping outside the table.
+- **Rounding** (the `Quantizer` block): `round` and `stop_gradient` have
+  no handler; a quantiser is not smooth. **Workaround:** leave the
+  quantisation out of the plant an OCP steers, or smooth it.
+- **`CompactEV`** is refused as a plant: it holds discrete state
+  (`jaxonomy[discrete-state]`), and its derivatives also round, combine
+  Booleans (`and`, `or`) and branch on traced values (`lax.cond[traced]`).
+  **Workaround:** a reduced continuous model of the drive for the OCP.
+
 ---
 
 ## Template gaps

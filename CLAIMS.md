@@ -78,7 +78,19 @@ float32 / cortex-m rows):**
   terms and within rounding beyond; a cart-pole drawn with seven `Product`
   blocks takes the `lqr` template over its own plant, builds for the host
   and passes both host stages of the translation validation
-  (`test/unit/test_lowering_product.py`).
+  (`test/unit/test_lowering_product.py`). `jnp.sum`, `jnp.max` and `jnp.min`
+  (jaxonomy's `SumOfElements`, `MinMax`) likewise, NaN propagating through
+  `max` / `min` as in JAX (`test/unit/test_lowering_static_rewrites.py`).
+- Static rewrites: `iota` (a constant), static `pad` (`jnp.pad`,
+  `jnp.diag`), `gather` at constant indices (`jnp.take`, `x[index_array]`,
+  a `Product` with a divisor) and `copy`, each equal to JAX; a gather at a
+  traced or out-of-range index is refused by name
+  (`test/unit/test_lowering_static_rewrites.py`).
+- jaxonomy's public plants: `CartPole`, `Pendulum`, `PlanarQuadrotor`,
+  `VanDerPol` and the quadcopter, through `continuous_dynamics`, lower for
+  every target family and match JAX to `1e-14` relative; `Acrobot`,
+  `QubeServoModel` and `Battery` name what they still refuse by block
+  (`test/unit/test_public_plant_coverage.py`).
 - Indexing: `slice[static]`, `dynamic_slice[static]`, `split`; an index
   held as an array (jaxonomy's `Demultiplexer`) folds its negative-index
   check (`compare[static]`) and slices statically, so a cartpole LQR whose
