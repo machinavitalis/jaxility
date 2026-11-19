@@ -124,6 +124,11 @@ live in commits, not here.
   a float-to-integer cast lower to builds with `-Wfloat-conversion` and
   `-Wdouble-promotion` as errors: NaN is detected by comparisons, with no
   double used as a Boolean and no `float` `INFINITY`.
+- **Products lower, so a plant drawn with `Product` blocks takes an OCP
+  template.** `reduce_prod` (`jnp.prod`, jaxonomy's `Product`) over a static
+  number of terms is a chain of multiplications, for every target family:
+  bit-exact with JAX over one axis of up to 32 terms, within rounding beyond.
+  A product over a number of terms known only at run time is still refused.
 - **Constant comparisons fold, so `Demultiplexer` lowers.** A comparison
   (`lt`, `le`, `gt`, `ge`, `eq`, `ne`) whose operands are known at trace time
   folds to its result, with the `select_n` it feeds; an index held as an

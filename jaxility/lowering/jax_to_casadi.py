@@ -435,6 +435,49 @@ def _min(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     return [_nan_propagating(ca, ca.fmin, a, b)]
 
 
+# Reductions over a static number of terms: the terms in order, combined
+# pairwise from the first, as XLA's CPU reduction does over one axis of up to
+# 32 terms (it associates more terms, or both axes of a matrix, otherwise).
+# An empty reduction is the identity.
+_REDUCTIONS: dict[str, tuple[Callable[[Any, Any, Any], Any], float]] = {
+    "reduce_prod": (lambda ca, a, b: a * b, 1.0),
+}
+
+
+def _reduction(name: str) -> ShapedHandler:
+    combine, identity = _REDUCTIONS[name]
+
+    def handler(
+        ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
+    ) -> list[Any]:
+        shape = tuple(shapes.in_avals[0].shape)
+        _layout(shape)  # refuses rank 3 and more
+        axes = tuple(sorted(int(a) for a in params["axes"]))
+        x = _as_casadi(ca, xs[0])
+        if not axes:
+            return [x]
+        if any(shape[a] == 0 for a in axes):
+            return [np.full(tuple(shapes.out_avals[0].shape), identity)]
+        if len(shape) == 1:
+            terms = [x[i] for i in range(shape[0])]
+        elif axes == (0,):
+            terms = [x[i, :] for i in range(shape[0])]  # a row: conformed to (cols,)
+        elif axes == (1,):
+            terms = [x[:, j] for j in range(shape[1])]
+        else:  # every element, in row-major order
+            terms = [x[i, j] for i in range(shape[0]) for j in range(shape[1])]
+        acc = terms[0]
+        for term in terms[1:]:
+            acc = combine(ca, acc, term)
+        return [acc]
+
+    return handler
+
+
+for _name in _REDUCTIONS:
+    _register_shaped(_name)(_reduction(_name))
+
+
 # Shape ops.
 @_register_shaped("broadcast_in_dim")
 def _broadcast_in_dim(

@@ -174,6 +174,13 @@ _NON_SMOOTH = (
     "is a discontinuous gradient to a Newton-type solver."
 )
 
+_MORE_THAN_32 = (
+    "the terms are combined in order, as XLA's CPU reduction does over one "
+    "axis of up to 32 terms (bit-exact with JAX on the build host, measured); "
+    "over more terms, or over both axes of a matrix, XLA associates them "
+    "otherwise, so the result differs from JAX's by rounding."
+)
+
 _SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
     # op -> (implementation hint, known issues)
     "max": (
@@ -199,6 +206,12 @@ _SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
     "jnp.abs": (
         "CasADi fabs; the derivative at 0 is 0, as in JAX.",
         (_NON_SMOOTH,),
+    ),
+    "jnp.prod": (
+        "a product over a static number of terms (jnp.prod over an axis or "
+        "all of a rank 0, 1 or 2 value; jaxonomy's Product block) is a chain "
+        "of multiplications; an empty product is 1.",
+        (_MORE_THAN_32,),
     ),
     "convert_element_type[float->int]": (
         "truncate toward zero, saturate at the integer type's bounds, NaN -> 0 "
@@ -365,6 +378,7 @@ _PRIMITIVE_ROWS: dict[str, str] = {
     "max": "max",
     "min": "min",
     "abs": "jnp.abs",
+    "reduce_prod": "jnp.prod",
     "cond[static]": "lax.cond[static]",
     "split": "split",
     **{p: "compare[static]" for p in ("lt", "le", "gt", "ge", "eq", "ne")},

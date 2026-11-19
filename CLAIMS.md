@@ -73,6 +73,12 @@ float32 / cortex-m rows):**
   compiler and the pinned Cortex-M one
   (`test/unit/test_nan_guard_warnings.py`).
 - Linear algebra: `matmul`.
+- Reductions: `jnp.prod` (`reduce_prod`, jaxonomy's `Product` block) over a
+  static number of terms, bit-exact with JAX over one axis of up to 32
+  terms and within rounding beyond; a cart-pole drawn with seven `Product`
+  blocks takes the `lqr` template over its own plant, builds for the host
+  and passes both host stages of the translation validation
+  (`test/unit/test_lowering_product.py`).
 - Indexing: `slice[static]`, `dynamic_slice[static]`, `split`; an index
   held as an array (jaxonomy's `Demultiplexer`) folds its negative-index
   check (`compare[static]`) and slices statically, so a cartpole LQR whose
