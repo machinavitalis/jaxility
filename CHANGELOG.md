@@ -223,6 +223,12 @@ live in commits, not here.
 
 ### Changed
 
+- **A refused tolerance names the run that holds**
+  (`propose_word_lengths`, `jaxility.errors.FixedPointBoundError`). When no
+  word lengths meet a tolerance over `n_steps`, the refusal gives each
+  output's bound over that run at 32 bits (`bounds`) and the longest run the
+  tolerances hold over (`certified_steps`), and suggests both as numbers. It
+  is a `CoverageError` with the same `op`, as before.
 - **A plant's refused blocks are rows** (`continuous_dynamics`). A refusal
   for discrete state, a reset or a mode carries one `UnsupportedOp` per
   block in `CoverageError.unsupported`, its `block` the name path, as

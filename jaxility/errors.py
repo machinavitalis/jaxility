@@ -102,6 +102,54 @@ class CoverageError(JaxilityError):
         )
 
 
+class FixedPointBoundError(CoverageError):
+    """No word lengths certify a stated tolerance over the run asked for.
+
+    Raised by :func:`jaxility.lowering.propose_word_lengths` when the run
+    bound misses a tolerance over ``n_steps`` even with every signal at 32
+    bits. It carries the two numbers to choose the next step from: the bound
+    the whole run certifies (:attr:`bounds`) and the longest run the stated
+    tolerances hold over (:attr:`certified_steps`). ``op`` is
+    ``"fixed-point[tolerance]"``.
+    """
+
+    bounds: dict[str, float]
+    """Each output's run bound over :attr:`n_steps` steps with every signal at
+    32 bits: the tightest tolerance that run certifies."""
+
+    tolerances: dict[str, float]
+    """The stated tolerances, by output."""
+
+    n_steps: int
+    """The run asked for."""
+
+    certified_steps: int
+    """The longest run, in steps from the first, over which every stated
+    tolerance holds at 32 bits; 0 when not even one step does."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        suggestion: str,
+        bounds: dict[str, float],
+        tolerances: dict[str, float],
+        n_steps: int,
+        certified_steps: int,
+    ) -> None:
+        super().__init__(
+            message,
+            op="fixed-point[tolerance]",
+            dtype="int32",
+            target_family="fixed-point",
+            suggestion=suggestion,
+        )
+        self.bounds = bounds
+        self.tolerances = tolerances
+        self.n_steps = n_steps
+        self.certified_steps = certified_steps
+
+
 class EquivalenceError(JaxilityError):
     """A numerical equivalence check rejected its inputs or failed.
 

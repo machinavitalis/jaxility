@@ -58,7 +58,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
@@ -70,7 +70,7 @@ import numpy as np
 from jax.extend import source_info_util
 from jax.extend.core import Jaxpr, JaxprEqn, Literal
 
-from ..errors import CoverageError
+from ..errors import CoverageError, FixedPointBoundError
 from .discrete import DiscreteStep
 
 __all__ = [
@@ -406,6 +406,15 @@ class FixedPointController:
         bound is ``inf`` once the accumulated error could push a value past
         its format.
         """
+        worst: tuple[float, ...] = ()
+        for worst in self._running_bounds(n_steps, feedback):
+            pass
+        return worst
+
+    def _running_bounds(
+        self, n_steps: int, feedback: Mapping[int, int] | None = None
+    ) -> Iterator[tuple[float, ...]]:
+        """:meth:`error_bound_over` after each of ``n_steps`` steps, in turn."""
         prog = self._program
         if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 1:
             raise _refuse(
@@ -427,10 +436,12 @@ class FixedPointController:
         ]
         in_err = [list(e) for e in fresh]
         worst = [0.0] * len(self.output_shapes)
-        for _ in range(n_steps):
+        wrapped = tuple(math.inf for _ in worst)
+        for k in range(n_steps):
             _, o_err, roomy = _bounds(prog, in_err)
             if prog.overflow == "wrap" and not roomy:
-                return tuple(math.inf for _ in worst)
+                yield from (wrapped for _ in range(k, n_steps))
+                return
             worst = [max(w, max(e, default=0.0)) for w, e in zip(worst, o_err)]
             in_err = [list(e) for e in fresh]
             for o, i in loop.items():
@@ -443,8 +454,9 @@ class FixedPointController:
                     lo - reach < dst.min_value or hi + reach > dst.max_value
                 ):
                     # Requantized into its input's format, the output could wrap.
-                    return tuple(math.inf for _ in worst)
-        return tuple(worst)
+                    yield from (wrapped for _ in range(k, n_steps))
+                    return
+            yield tuple(worst)
 
     # -- provenance --------------------------------------------------------
 
@@ -2753,6 +2765,45 @@ class WordLengthProposal:
         return entries
 
 
+def _tolerance_refusal(
+    bounds: dict[str, float],
+    tol: dict[str, float],
+    n_steps: int,
+    held: int,
+    wide: int,
+) -> FixedPointBoundError:
+    """The refusal of a tolerance missed over ``n_steps`` at ``wide`` bits:
+    the whole run's bound and the ``held`` first steps that meet it."""
+    missed = [o for o, t in tol.items() if bounds[o] > t]
+    against = ", ".join(
+        f"{o} (run bound {bounds[o]:.3g} against a tolerance of {tol[o]:.3g})"
+        for o in missed
+    )
+    looser = ", ".join(f"{bounds[o]:.3g} for {o}" for o in missed)
+    if held:
+        holds = f"the stated tolerances hold over the first {held} steps only"
+        suggestion = (
+            f"certify a run of at most {held} steps (n_steps={held}), state a "
+            f"tolerance of at least {looser} over {n_steps} steps, or narrower "
+            "ranges."
+        )
+    else:
+        holds = "the stated tolerances hold not even over one step"
+        suggestion = (
+            f"state a looser tolerance (at least {looser} over {n_steps} "
+            "steps), or narrower ranges."
+        )
+    return FixedPointBoundError(
+        f"no word lengths meet the tolerance of {against} over {n_steps} steps, "
+        f"even with every signal at {wide} bits: {holds}",
+        suggestion=suggestion,
+        bounds=dict(bounds),
+        tolerances=dict(tol),
+        n_steps=n_steps,
+        certified_steps=held,
+    )
+
+
 def propose_word_lengths(
     fn: Callable[..., Any] | DiscreteStep,
     *,
@@ -2796,11 +2847,16 @@ def propose_word_lengths(
 
     Raises
     ------
+    FixedPointBoundError
+        The tolerance is not met over ``n_steps`` even with every signal at
+        32 bits. It gives each output's bound over the run at 32 bits
+        (``bounds``, the tightest tolerance the run certifies) and the
+        longest run the tolerances hold over (``certified_steps``), so the
+        next step is a number: a tolerance, or a shorter run.
     CoverageError
         A tolerance names no output or is not a positive finite number
-        (``op`` ``"fixed-point[tolerance]"``); the tolerance is not met even
-        with every signal at 32 bits (the message gives that bound); or any
-        error of :func:`to_fixed_point`.
+        (``op`` ``"fixed-point[tolerance]"``), or any error of
+        :func:`to_fixed_point`.
     """
     for key in ("word_length", "word_lengths"):
         if key in convert:
@@ -2875,20 +2931,16 @@ def propose_word_lengths(
     free = [*base.input_names, *(o for o in outs if o not in fed)]
     widths = dict.fromkeys(free, wide)
     ctrl = converted(widths)
-    bounds = bounds_of(ctrl)
-    if ratio(bounds) > 1.0:
-        missed = ", ".join(
-            f"{o} (run bound {bounds[o]:.3g} against a tolerance of {t:.3g})"
-            for o, t in tol.items()
-            if bounds[o] > t
-        )
-        raise _refuse(
-            f"no word lengths meet the tolerance of {missed} over {n_steps} "
-            f"steps, even with every signal at {wide} bits",
-            "fixed-point[tolerance]",
-            "state a looser tolerance, narrower ranges or a shorter run.",
-            wide,
-        )
+    # One pass gives the whole run's bound and the longest run that holds: the
+    # bound after each step is a running maximum, so the steps within every
+    # tolerance are the run's first ones.
+    held = 0
+    worst: tuple[float, ...] = ()
+    for worst in ctrl._running_bounds(n_steps):
+        held += ratio(dict(zip(outs, worst))) <= 1.0
+    bounds = dict(zip(outs, worst))
+    if held < n_steps:
+        raise _tolerance_refusal(bounds, tol, n_steps, held, wide)
     while True:
         best: tuple[float, str, FixedPointController, dict[str, float]] | None = None
         for signal in free:

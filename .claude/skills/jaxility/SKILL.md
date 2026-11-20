@@ -272,7 +272,9 @@ hash.
   `jaxility.lowering.propose_word_lengths(step, tolerances={"voltage": 0.01},
   n_steps=400, recorded=...)` chooses 16 or 32 bits per signal so the run
   bound meets each tolerance (`.word_lengths`, `.bounds`, `.controller`);
-  `build_fixed_point(proposal, ...)` also records the certified bounds.
+  `build_fixed_point(proposal, ...)` also records the certified bounds. A
+  tolerance no word lengths meet raises `FixedPointBoundError`: `.bounds`
+  over the run at 32 bits and `.certified_steps`, the longest run that holds.
 - **Checks on the C:** `jaxility.lowering.check_generated_c(path)` runs the
   checkers the host has and names each finding's checker and rule. In a build,
   `build_function(..., static_check=True, justifications={...})` fails on an
