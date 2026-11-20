@@ -213,6 +213,10 @@ live in commits, not here.
 
 ### Changed
 
+- **A sampled block in a plant is refused** (`continuous_dynamics`). A
+  block with a periodic update and no state of its own (jaxonomy's
+  `ZeroOrderHold`) is named under `jaxonomy[discrete-state]`; `f(x, u)`
+  passed its input straight through before, with no hold.
 - **A jitted function with its own constants translates.** `translate` and
   `find_unsupported` bind the constants a `jit` body closes over (jaxonomy's
   quadcopter has one); they raised a bare `KeyError` before.

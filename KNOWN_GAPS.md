@@ -190,7 +190,8 @@ template takes: `x` the continuous state flattened in `ravel_pytree` order,
 `u` the input ports flattened one after the other. It refuses, naming each
 case: no continuous state (`jaxonomy[no-continuous-state]`), a block with
 discrete state, which `f(x, u)` would hold fixed (`jaxonomy[discrete-state]`,
-naming the blocks), zero-crossing events on a block with state or a mode,
+naming the blocks; a sampled block with no state of its own, such as a
+`ZeroOrderHold`, likewise), zero-crossing events on a block with state or a mode,
 which can reset or switch it (`jaxonomy[zero-crossing]`; an `Integrator`
 with limits or a reset, say), and derivatives that read the time
 (`jaxonomy[time-varying]`). Parameters are fixed at their context values.

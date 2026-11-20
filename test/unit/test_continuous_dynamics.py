@@ -148,6 +148,13 @@ def _delayed(builder, gain):
     return delay
 
 
+def _held(builder, gain):
+    """A sample-and-hold, whose held value is no discrete state of its own."""
+    hold = builder.add(lib.ZeroOrderHold(dt=0.1, name="held drive"))
+    builder.connect(gain.output_ports[0], hold.input_ports[0])
+    return hold
+
+
 def _clocked(builder, gain):
     clock = builder.add(lib.Clock(name="clock"))
     total = builder.add(lib.Adder(2, name="drive plus time"))
@@ -170,6 +177,12 @@ def _clocked(builder, gain):
             "sampled drive",
         ),
         (
+            lambda: _integrator_plant(extra=_held),
+            ((),),
+            "jaxonomy[discrete-state]",
+            "held drive",
+        ),
+        (
             lambda: _integrator_plant(enable_limits=True, upper_limit=1.0),
             ((),),
             "jaxonomy[zero-crossing]",
@@ -182,7 +195,15 @@ def _clocked(builder, gain):
             None,
         ),
     ],
-    ids=["not-a-system", "shapes", "no-state", "sampled", "limits", "clock"],
+    ids=[
+        "not-a-system",
+        "shapes",
+        "no-state",
+        "sampled",
+        "sample-and-hold",
+        "limits",
+        "clock",
+    ],
 )
 def test_what_is_not_a_continuous_plant_is_refused_by_name(make, shapes, op, named):
     with pytest.raises(CoverageError) as excinfo:

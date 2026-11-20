@@ -141,15 +141,19 @@ def continuous_dynamics(
             _SECTION,
         )
     leaves = list(getattr(system, "leaf_systems", None) or [system])
+    # A sampled block holds its value between samples whether or not it has
+    # discrete state of its own (jaxonomy's ZeroOrderHold holds it in its
+    # periodic update): f(x, u) would hold it fixed, or not hold it at all.
     discrete = [
         leaf.name_path_str
         for leaf in leaves
         if ravel_pytree(ctx[leaf.system_id].discrete_state)[0].size
+        or leaf.periodic_events.num_events
     ]
     if discrete:
         raise _refuse(
-            f"{name!r} has blocks with discrete state, which f(x, u) would hold "
-            f"fixed: {', '.join(discrete)}",
+            f"{name!r} has blocks with discrete state or sampled updates, which "
+            f"f(x, u) would hold fixed: {', '.join(discrete)}",
             "jaxonomy[discrete-state]",
             "take the sampled blocks out of the plant (a controller's blocks "
             "are what the template replaces), or model them in continuous "
