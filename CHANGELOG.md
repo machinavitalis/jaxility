@@ -56,6 +56,10 @@ live in commits, not here.
   parity against the engine's own run is the export's report
   (`fmu.parity`, `parity.json`), and a step that does not hold the plant
   within `tolerance` is refused naming one that does.
+- **An FMU's ports carry the model's units.** Each input and output takes
+  the unit declared on it or on the block behind it, or derived by
+  jaxonomy's unit rules (an unnamed derived unit gets its SI name, else its
+  base units).
 
 ### HIL and live tuning
 

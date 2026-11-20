@@ -434,14 +434,79 @@ def _shape_names(name: str, shape: Sequence[int]) -> list[str]:
     return [f"{name}[{k + 1}]" for k in range(math.prod(shape))]
 
 
+_SI_DERIVED = ("N", "J", "W", "Pa", "Hz", "C", "V", "ohm", "F", "H", "Wb", "T")
+"""Named SI units a unit the model derives (and so leaves unnamed) is given."""
+_SI_BASE = ("kg", "m", "s", "A", "K", "mol", "cd")
+"""jaxonomy's ``Unit.dims`` order."""
+
+
 def _unit_of(port: Any) -> str | None:
     unit = getattr(port, "units", None)
+    if unit is None or getattr(unit, "is_dimensionless", False):
+        return None
     label = getattr(unit, "name", None)
-    if not isinstance(label, str) or not label or label == "dimensionless":
+    if isinstance(label, str) and label and label != "dimensionless":
+        return label
+    # A unit the model's own rules derived carries no name: give it the SI
+    # name it equals, else its base units (``kg.m.s-2``, Modelica's form).
+    try:
+        from jaxonomy.framework.units import parse_unit
+    except ImportError:  # pragma: no cover - an older jaxonomy
         return None
-    if getattr(unit, "is_dimensionless", False):
+    for symbol in _SI_DERIVED:
+        if parse_unit(symbol) == unit:
+            return symbol
+    dims = getattr(unit, "dims", None)
+    plain = (
+        getattr(unit, "scale", 1.0) == 1.0
+        and getattr(unit, "offset", 0.0) == 0.0
+        and not any(getattr(unit, "currency", ()) or ())
+        and getattr(unit, "physical_quantity", None) is None
+    )
+    if dims is None or len(dims) != len(_SI_BASE) or not plain:
         return None
-    return label
+    parts = [b if e == 1 else f"{b}{e}" for b, e in zip(_SI_BASE, dims) if e]
+    return ".".join(parts) or None
+
+
+def _port_unit(system: Any, which: str, index: int) -> str | None:
+    """A port's unit: its own, else the unit of the port it exports from a
+    block inside the diagram, followed down to the block that states one."""
+    ports = getattr(system, which, None) or []
+    if index >= len(ports):
+        return None
+    unit = _unit_of(ports[index])
+    if unit is not None:
+        return unit
+    exported = getattr(
+        system,
+        "exported_input_ports" if which == "input_ports" else "exported_output_ports",
+        None,
+    )
+    for (block, inner), at in (exported or {}).items():
+        if at == index:
+            return _port_unit(block, which, inner)
+    return None
+
+
+def _propagate_units(system: Any) -> None:
+    """Stamp the units a diagram's blocks determine on its output ports, as
+    jaxonomy's own run does; a mismatch leaves only the declared units."""
+    import warnings
+
+    try:
+        from jaxonomy.framework import propagate_diagram_units
+        from jaxonomy.framework.units import UnitMismatchError
+    except ImportError:  # pragma: no cover - an older jaxonomy
+        return
+    try:
+        propagate_diagram_units(system)
+    except UnitMismatchError as exc:
+        warnings.warn(
+            f"the model's units do not agree ({exc}); the FMU carries only the "
+            "units its ports declare",
+            stacklevel=3,
+        )
 
 
 def _port_names(system: Any, which: str) -> list[str] | None:
@@ -461,8 +526,8 @@ def _variables(
     system = step.system
     n_in = len(ctl.inputs)
     in_shapes = step.in_shapes[1 : 1 + n_in]
-    in_ports = list(getattr(system, "input_ports", None) or [None] * n_in)
-    out_ports = list(getattr(system, "output_ports", None) or [None] * len(out_shapes))
+    if system is not None:
+        _propagate_units(system)
     found: list[FmuVariable] = []
 
     def add(names: list[str], causality: str, variability: str, start: Any, unit: Any):
@@ -478,16 +543,12 @@ def _variables(
                 )
             )
 
-    for (sig, size), shape, port in zip(ctl.inputs, in_shapes, in_ports):
-        add(
-            _shape_names(sig, shape),
-            "input",
-            "continuous",
-            [0.0] * size,
-            _unit_of(port),
-        )
-    for (sig, _), shape, port in zip(ctl.outputs, out_shapes, out_ports):
-        add(_shape_names(sig, shape), "output", "discrete", None, _unit_of(port))
+    for k, ((sig, size), shape) in enumerate(zip(ctl.inputs, in_shapes)):
+        unit = _port_unit(system, "input_ports", k)
+        add(_shape_names(sig, shape), "input", "continuous", [0.0] * size, unit)
+    for k, ((sig, _), shape) in enumerate(zip(ctl.outputs, out_shapes)):
+        unit = _port_unit(system, "output_ports", k)
+        add(_shape_names(sig, shape), "output", "discrete", None, unit)
     for (p, values), value in zip(ctl.params, step.param_values):
         add(_shape_names(p, value.shape), "parameter", "tunable", values, None)
     names = [v.name for v in found]

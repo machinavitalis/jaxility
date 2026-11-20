@@ -513,7 +513,10 @@ fixed-point or an OCP controller is not exported). The
 communication step is a whole number of the step's period (the inputs held
 over it); a master cannot save or restore its state (`canGetAndSetFMUstate`
 is false) or ask for directional derivatives, and a parameter's unit is not
-carried.
+carried. A port's unit is the model's: declared on the port or the block
+behind it, or derived by jaxonomy's unit rules; a derived unit with no SI
+name is written in base units (`kg.m.s-2`), and the description carries no
+`BaseUnit` exponents.
 
 A continuous plant is integrated at one fixed step with an explicit method
 (`rk4` or `euler`), the inputs held over each step: no implicit or variable

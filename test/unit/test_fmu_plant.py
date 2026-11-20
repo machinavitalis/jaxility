@@ -172,6 +172,15 @@ def test_the_plant_fmu_runs_in_fmpy_against_the_engines_run(plant) -> None:
         assert err <= TOLERANCE, (name, err)
 
 
+def test_the_fmu_carries_each_ports_unit_from_the_model(plant) -> None:
+    md = read_model_description(str(plant.fmu.path), validate=True)
+    units = {v.name: v.unit for v in md.modelVariables}
+    # declared on the block behind each exported port, or (the spring's
+    # force) carried by the model's own unit rules from its gain's N/m
+    assert units == {"force": "N", "x": "m", "v": "m/s", "spring_force": "N"}
+    assert sorted(u.name for u in md.unitDefinitions) == ["N", "m", "m/s"]
+
+
 def test_a_step_that_cannot_hold_the_plant_is_refused_naming_one_that_does(
     tmp_path: Path,
 ) -> None:

@@ -242,7 +242,9 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   (`export_fmu(plant, step_s=..., method=...)`,
   `jaxility.lowering.integrated_step`, `PlantParity`). A mass-spring-damper
   drawn in blocks, integrated with RK4 at a fixed 10 ms step, becomes an FMU
-  whose `modelDescription.xml` states the method and step; its parity against
+  whose `modelDescription.xml` states the method and step and carries each
+  port's unit from the model (declared on the block behind the port, or
+  derived by its own unit rules: the spring's force in N); its parity against
   the engine's own run (rtol `1e-10`) over 1,000 steps with the force held,
   about `1e-10` m, is the export's report, and FMPy's run of it is within
   `1e-6` of the engine. A step that cannot hold the plant within the
