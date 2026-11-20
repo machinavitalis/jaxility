@@ -470,8 +470,15 @@ and unknown fields are an error.
   per-quantity max errors against the tolerance rows used, the toolchain
   versions, and the source-model, attestation, manifest and artifact
   hashes; it lists cross-compilation and on-target execution as not
-  covered. Evidence: `test/unit/test_translation_validation.py`
-  (mass-spring-damper LQR; a wrong-stiffness source fails).
+  covered. The compiled stage is judged on a converged solve: the solve is
+  iterated until acados' residuals are within the solver's own tolerances,
+  and the report states the iterations and residuals (`report.solve`); a
+  solve that does not converge leaves that stage unjudged and the report
+  not passed. Evidence: `test/unit/test_translation_validation.py`
+  (mass-spring-damper LQR, one real-time iteration; a wrong-stiffness
+  source fails; a cart-pole drawn in blocks steered from 0.4 rad off
+  upright to hanging passes both stages on a converged solve; a solve cut
+  short is reported unjudged with its residuals).
 
 ## Hardware-in-the-loop on real silicon (T-033 / T-034 / T-035)
 

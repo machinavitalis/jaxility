@@ -23,6 +23,8 @@ from .tolerances import (
     quantities_for,
 )
 from .translation import (
+    SolveRecord,
+    SolveResiduals,
     TranslationValidationReport,
     index_quantities,
     validate_translation,
@@ -35,6 +37,8 @@ __all__ = [
     "MockArtifactBundle",
     "MockSource",
     "QuantityDivergence",
+    "SolveRecord",
+    "SolveResiduals",
     "Source",
     "Tolerance",
     "Trajectory",

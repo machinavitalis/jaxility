@@ -446,7 +446,14 @@ stays inside those rows, and only the ULP-bounded `jax_to_casadi` stage
 fails it. Tightening the host rows is the open equivalence follow-up. The
 compared inputs are one trajectory: the solved OCP's controls from the
 spec's initial state, not a sweep. `jaxility build` does not write the
-report yet; it is a library call.
+report yet; it is a library call. The compiled stage compares the solved
+trajectory, so it needs a solve that converges: the solve is iterated to
+acados' own tolerances (an `SQP_RTI` solver one iteration per call, warm
+from the last) within `nlp_solver_max_iter` (100 by default, or
+`max_iterations=`). A solve that does not converge leaves that stage
+unjudged (`stages_not_covered`, the residuals in `report.solve`) and the
+report not passed; a failed solve (NaN, a failed QP) raises
+`EquivalenceError`.
 
 ### What the command line reaches per target
 

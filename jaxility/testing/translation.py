@@ -17,6 +17,16 @@ can observe on the build host against the source:
   same initial state over the same controls. Tolerances: the build
   target's family × ``dtype``.
 
+The solve is iterated until it has converged: an ``SQP_RTI`` solver does
+one SQP iteration per call, and from a cold start (a zero guess) on a
+nonlinear plant that iterate's states are not yet its controls'
+trajectory, so comparing it would judge the solver, not the translation.
+The report's :class:`SolveRecord` states the iterations and the residuals
+against the solver's own tolerances. A solve that does not converge
+within its iteration budget leaves the host stage unjudged: the report
+lists it under ``stages_not_covered``, with the residuals, and does not
+pass.
+
 Cross-compilation for an Arm target and execution on that target are
 *not* covered here; the report lists them under ``stages_not_covered``
 (on-target parity is :mod:`jaxility.hil`). The report carries what it was
@@ -78,6 +88,40 @@ class ComparedInputs(BaseModel):
     control_source: Literal["acados_solution"] = "acados_solution"
 
 
+class SolveResiduals(BaseModel):
+    """acados' four KKT residuals (``get_residuals``), or their tolerances."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    stationarity: float = Field(ge=0)
+    equality: float = Field(ge=0)
+    """The dynamics' defects: how far the iterate's states are from the
+    trajectory its controls give."""
+    inequality: float = Field(ge=0)
+    complementarity: float = Field(ge=0)
+
+
+class SolveRecord(BaseModel):
+    """The acados solve the host stage is judged on, and how it was reached."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    nlp_solver_type: Literal["SQP", "SQP_RTI"]
+    start: Literal["cold", "caller"]
+    """``cold``: from a reset (zero) iterate; ``caller``: warm, from the
+    iterate the caller's own solve left."""
+    iterations: int = Field(ge=0)
+    """SQP iterations this validation ran: one per call for ``SQP_RTI``,
+    acados' own count for ``SQP``."""
+    max_iterations: int = Field(ge=1)
+    residuals: SolveResiduals
+    """At the judged iterate."""
+    tolerances: SolveResiduals
+    """The solver's own (``nlp_solver_tol_*``)."""
+    converged: bool
+    """Every residual within its tolerance."""
+
+
 class StageResult(BaseModel):
     """One lowering stage compared against the source."""
 
@@ -111,15 +155,22 @@ class TranslationValidationReport(BaseModel):
     stages_covered: list[str]
     stages_not_covered: list[str]
     inputs: ComparedInputs
+    solve: SolveRecord
     stages: list[StageResult]
     overall_passed: bool
+    """Every covered stage passed, on a converged solve."""
 
     def content_hash(self) -> bytes:
         """BLAKE3 over the canonical bytes of the report."""
         return blake3.blake3(canonical_dumps(self.model_dump(mode="python"))).digest()
 
     def assert_passed(self) -> None:
-        """Raise :class:`EquivalenceError` naming every failed stage."""
+        """Raise :class:`EquivalenceError` naming every failed stage, or the
+        solve that did not converge."""
+        if not self.solve.converged:
+            raise EquivalenceError(
+                f"stage {STAGE_ACADOS_C_HOST} not judged: {_not_converged(self.solve)}"
+            )
         for stage in self.stages:
             if not stage.passed:
                 try:
@@ -166,6 +217,98 @@ def _erk4(
     return states
 
 
+_RESIDUALS = ("stationarity", "equality", "inequality", "complementarity")
+_STATUS = {1: "NaN detected", 2: "iteration limit", 3: "minimum step", 4: "QP failure"}
+
+
+def _residuals(values: Any) -> SolveResiduals:
+    pairs = zip(_RESIDUALS, values, strict=True)
+    return SolveResiduals(**{k: float(v) for k, v in pairs})
+
+
+def _not_converged(solve: SolveRecord) -> str:
+    res, tol = solve.residuals, solve.tolerances
+    worst = max(_RESIDUALS, key=lambda k: getattr(res, k) / (getattr(tol, k) or 1e-300))
+    return (
+        f"the acados solve ({solve.nlp_solver_type}) did not converge in "
+        f"{solve.iterations} iterations: {worst} residual "
+        f"{getattr(res, worst):.3g} > {getattr(tol, worst):.3g}"
+    )
+
+
+def _converge(solver: Any, *, cold: bool, max_iterations: int | None) -> SolveRecord:
+    """Iterate ``solver`` until its residuals are within its own tolerances.
+
+    ``SQP_RTI`` does one SQP iteration per call, each warm-started from the
+    last; ``SQP`` iterates inside one call. Raises :class:`EquivalenceError`
+    when acados fails (NaN, a failed QP), since nothing is left to compare.
+    """
+    opts = solver.ocp.solver_options
+    kind = opts.nlp_solver_type
+    tol = np.array(
+        [
+            opts.nlp_solver_tol_stat,
+            opts.nlp_solver_tol_eq,
+            opts.nlp_solver_tol_ineq,
+            opts.nlp_solver_tol_comp,
+        ],
+        dtype=np.float64,
+    )
+    budget = int(opts.nlp_solver_max_iter if max_iterations is None else max_iterations)
+    if budget < 1:
+        raise ValueError(f"max_iterations must be at least 1; got {budget}.")
+
+    def residuals() -> np.ndarray:
+        res = np.asarray(solver.get_residuals(recompute=True), dtype=np.float64)
+        if not np.all(np.isfinite(res)):
+            raise EquivalenceError(
+                f"acados solve left non-finite residuals {res.tolist()}; nothing "
+                "to compare."
+            )
+        return res
+
+    def call(done: int) -> int:
+        status = int(solver.solve())
+        if status not in (0, 2) or (status == 2 and kind != "SQP"):
+            raise EquivalenceError(
+                f"acados solve returned status {status} "
+                f"({_STATUS.get(status, 'failed')}) at iteration {done + 1}; "
+                "nothing to compare."
+            )
+        return int(solver.get_stats("sqp_iter")) if kind == "SQP" else 1
+
+    if cold:
+        # A cold start: the same build gives the same iterates, and so the
+        # same report, however often it is validated.
+        solver.reset()
+        res = None
+    else:
+        res = residuals()
+    iterations = 0
+    if kind == "SQP":
+        if res is None or not np.all(res <= tol):
+            solver.options_set("max_iter", budget)
+            try:
+                iterations = call(0)
+            finally:
+                solver.options_set("max_iter", int(opts.nlp_solver_max_iter))
+            res = residuals()
+    else:
+        while iterations < budget and (res is None or not np.all(res <= tol)):
+            iterations += call(iterations)
+            res = residuals()
+    assert res is not None
+    return SolveRecord(
+        nlp_solver_type=kind,
+        start="cold" if cold else "caller",
+        iterations=iterations,
+        max_iterations=budget,
+        residuals=_residuals(res),
+        tolerances=_residuals(tol),
+        converged=bool(np.all(res <= tol)),
+    )
+
+
 def _solver_trajectory(solver: Any, n: int) -> tuple[np.ndarray, np.ndarray]:
     states = np.array([solver.get(k, "x") for k in range(n + 1)], dtype=np.float64)
     controls = np.array([solver.get(k, "u") for k in range(n)], dtype=np.float64)
@@ -183,6 +326,7 @@ def validate_translation(
     quantities: QuantityMap,
     dtype: Literal["float32", "float64"] = "float64",
     solve: bool = True,
+    max_iterations: int | None = None,
 ) -> TranslationValidationReport:
     """Check a host build against its JAX source, stage by stage.
 
@@ -201,27 +345,25 @@ def validate_translation(
     quantities : QuantityMap
         Maps trajectories to tolerance-table quantities (:func:`index_quantities`).
     solve : bool
-        Solve the OCP first from a reset (cold) start (default); pass
-        ``False`` when the caller already solved it (e.g. after setting a
-        reference trajectory).
+        Solve the OCP from a reset (cold) start (default); pass ``False``
+        when the caller already solved it (e.g. after setting a reference
+        trajectory), and the solve goes on from the caller's iterate.
+        Either way it is iterated until its residuals are within the
+        solver's own tolerances (``report.solve``).
+    max_iterations : int | None
+        The SQP iterations allowed; default the solver's
+        ``nlp_solver_max_iter``.
 
     Raises
     ------
     EquivalenceError
-        When the solve does not return status 0. A divergence beyond
-        tolerance is not raised: it is ``overall_passed = False``.
+        When acados fails (NaN, a failed QP). A divergence beyond tolerance
+        is not raised: it is ``overall_passed = False``; nor is a solve
+        that does not converge, whose host stage is then not judged.
     """
     import jax.numpy as jnp
 
-    if solve:
-        # A cold start: the same build gives the same controls, and so the
-        # same report, however often it is validated.
-        bundle.solver.reset()
-        status = bundle.solver.solve()
-        if status != 0:
-            raise EquivalenceError(
-                f"acados solve returned status {status}; nothing to compare."
-            )
+    solved = _converge(bundle.solver, cold=solve, max_iterations=max_iterations)
     c_states, controls = _solver_trajectory(bundle.solver, n_steps)
     x0 = c_states[0]
 
@@ -263,6 +405,12 @@ def validate_translation(
     stages = [
         s.model_copy(update={"passed": s.equivalence.overall_passed}) for s in stages
     ]
+    not_covered = list(STAGES_NOT_COVERED)
+    if not solved.converged:
+        # An unconverged iterate is not the controls' trajectory: comparing
+        # it would report the solver as a translation error.
+        stages = [s for s in stages if s.stage != STAGE_ACADOS_C_HOST]
+        not_covered.insert(0, STAGE_ACADOS_C_HOST)
     manifest = bundle.manifest
     return TranslationValidationReport(
         source_model=source_model,
@@ -275,13 +423,14 @@ def validate_translation(
         dtype=dtype,
         toolchain_versions=dict(manifest.toolchain_versions),
         stages_covered=[s.stage for s in stages],
-        stages_not_covered=list(STAGES_NOT_COVERED),
+        stages_not_covered=not_covered,
         inputs=ComparedInputs(
             initial_state=[float(v) for v in x0],
             controls=[[float(v) for v in row] for row in controls],
             n_steps=n_steps,
             dt_s=float(dt_s),
         ),
+        solve=solved,
         stages=stages,
-        overall_passed=all(s.passed for s in stages),
+        overall_passed=solved.converged and all(s.passed for s in stages),
     )

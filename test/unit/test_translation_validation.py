@@ -7,6 +7,11 @@ A mass-spring-damper under an LQR controller is built for the host; the
 report compares the CasADi translation and the compiled acados C against
 the JAX source, ties itself to the build's manifest and artifact hashes,
 and fails when the source it is checked against is not the one built.
+
+A cart-pole drawn in blocks, steered from 0.4 rad off upright to hanging,
+is judged on a converged solve: one real-time iteration from a cold start
+is not yet its controls' trajectory. A solve that does not converge leaves
+the compiled stage unjudged, with its residuals.
 """
 
 from __future__ import annotations
@@ -21,7 +26,8 @@ import numpy as np
 import pytest
 
 from jaxility import build_for_target
-from jaxility.lowering import translate
+from jaxility.errors import EquivalenceError
+from jaxility.lowering import continuous_dynamics, translate
 from jaxility.targets import current_host_target
 from jaxility.templates import lqr
 from jaxility.testing import (
@@ -115,6 +121,16 @@ def test_msd_lqr_host_build_passes_translation_validation(build) -> None:
 
 @pytest.mark.unit
 @pytest.mark.skipif(not _TERA, reason="t_renderer required for host build")
+def test_a_linear_plant_converges_in_one_real_time_iteration(build) -> None:
+    solve = _report(build).solve
+    assert (solve.nlp_solver_type, solve.start) == ("SQP_RTI", "cold")
+    assert solve.converged
+    assert solve.iterations == 1
+    assert solve.residuals.equality <= solve.tolerances.equality
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not _TERA, reason="t_renderer required for host build")
 def test_report_is_tied_to_the_build(build) -> None:
     bundle, _ = build
     report = _report(build)
@@ -171,3 +187,98 @@ def test_jax_casadi_rows_are_ulp_bounded() -> None:
         row = lookup_tolerance("jax-casadi", "float64", quantity)
         assert row.grade == "ulp-bounded"
         assert row.abs_tol <= 1e-12
+
+
+# A cart-pole drawn in blocks (``cartpole_blocks``), steered from 0.4 rad off
+# upright to the default reference zero (hanging), with no input bounds.
+OFF_UPRIGHT_RAD = 0.4
+
+
+@pytest.fixture(scope="module")
+def cartpole_build(tmp_path_factory: pytest.TempPathFactory):
+    cb = pytest.importorskip("cartpole_blocks")
+    x0 = cb.UPRIGHT + np.array([0.0, OFF_UPRIGHT_RAD, 0.0, 0.0])
+    dyn = continuous_dynamics(cb.plant(x0), input_shapes=((),))
+    cf = translate(dyn.fn, in_shapes=dyn.in_shapes, name="cartpole_swing")
+    spec = lqr(
+        cf,
+        Q=(10.0, 10.0, 1.0, 1.0),
+        R=(0.1,),
+        initial_state=tuple(dyn.initial_state),
+        name="cartpole_swing",
+        horizon_steps=N_STEPS,
+        time_horizon_s=HORIZON_S,
+    )
+    bundle = build_for_target(
+        dynamics=cf,
+        spec=spec,
+        target=current_host_target(),
+        source_attestation_handle=bytes.fromhex("5d" * 32),
+        work_dir=tmp_path_factory.mktemp("tv_cartpole") / "build",
+        build_timestamp_utc=0,
+    )
+    return bundle, dyn.fn, cf
+
+
+def _cartpole_report(cartpole_build, **kwargs) -> TranslationValidationReport:
+    bundle, f, cf = cartpole_build
+    return validate_translation(
+        bundle,
+        f,
+        cf,
+        source_model=SOURCE_MODEL,
+        n_steps=N_STEPS,
+        dt_s=HORIZON_S / N_STEPS,
+        quantities=index_quantities(position=(0, 1), velocity=(2, 3)),
+        **kwargs,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not _TERA, reason="t_renderer required for host build")
+def test_the_drawn_nonlinear_cartpole_passes_every_host_stage_on_a_converged_solve(
+    cartpole_build,
+) -> None:
+    report = _cartpole_report(cartpole_build)
+    assert report.overall_passed, report.model_dump_json(indent=2)
+    assert report.stages_covered == ["jax_to_casadi", "casadi_to_acados_c_host"]
+    solve = report.solve
+    assert solve.converged and solve.start == "cold"
+    assert 1 < solve.iterations <= solve.max_iterations
+    for name in ("stationarity", "equality", "inequality", "complementarity"):
+        assert getattr(solve.residuals, name) <= getattr(solve.tolerances, name)
+    for stage in report.stages:
+        for qd in stage.equivalence.per_quantity:
+            assert qd.max_abs_error <= qd.tolerance.abs_tol, (stage.stage, qd)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not _TERA, reason="t_renderer required for host build")
+def test_a_solve_that_does_not_converge_is_reported_not_judged(cartpole_build) -> None:
+    report = _cartpole_report(cartpole_build, max_iterations=1)
+    solve = report.solve
+    assert not solve.converged
+    assert (solve.iterations, solve.max_iterations) == (1, 1)
+    assert solve.residuals.equality > solve.tolerances.equality
+    # The translation is still judged; the compiled stage is not.
+    assert report.stages_covered == ["jax_to_casadi"]
+    assert report.stages[0].passed
+    assert report.stages_not_covered[0] == "casadi_to_acados_c_host"
+    assert not report.overall_passed
+    with pytest.raises(EquivalenceError, match="not judged: the acados solve") as exc:
+        report.assert_passed()
+    assert "did not converge in 1 iterations" in str(exc.value)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not _TERA, reason="t_renderer required for host build")
+def test_a_callers_solve_goes_on_to_convergence(cartpole_build) -> None:
+    cold = _cartpole_report(cartpole_build)
+    solver = cartpole_build[0].solver
+    solver.reset()
+    assert solver.solve() == 0
+    warm = _cartpole_report(cartpole_build, solve=False)
+    assert warm.solve.start == "caller" and warm.solve.converged
+    assert warm.solve.iterations == cold.solve.iterations - 1
+    assert warm.inputs.controls == cold.inputs.controls
+    assert warm.overall_passed

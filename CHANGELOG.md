@@ -187,6 +187,14 @@ live in commits, not here.
   against the tolerance rows, toolchain versions, and the source-model,
   attestation, manifest and artifact hashes. New `jax-casadi` × `float64`
   tolerance rows.
+- **The compiled stage is judged on a converged solve**
+  (`validate_translation(..., max_iterations=)`, `report.solve`,
+  `SolveRecord`). The acados solve is iterated until its residuals are
+  within the solver's own tolerances, and the report states the iterations
+  and residuals, so a nonlinear plant's `lqr` build is no longer judged on
+  one real-time iteration from a zero guess. A solve that does not converge
+  leaves that stage unjudged, with its residuals, and the report not
+  passed.
 
 ### Attestation & provenance
 

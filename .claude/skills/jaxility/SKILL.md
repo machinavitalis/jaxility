@@ -173,10 +173,12 @@ source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`
 returns a `TranslationValidationReport`: the CasADi translation and the
 compiled acados C each compared with the JAX source `f` over the solved
 OCP's controls, per-quantity max errors against the tolerance rows, and
-the manifest and artifact hashes it belongs to. It covers host stages
-only (`stages_not_covered` names the rest); read `overall_passed` and
-the per-stage numbers, not just the verdict (the host rows are
-engineering-grade, see `KNOWN_GAPS.md`).
+the manifest and artifact hashes it belongs to. The compiled stage is
+judged on a converged solve: `report.solve` gives the iterations and
+residuals; one that does not converge leaves that stage unjudged and the
+report not passed. It covers host stages only (`stages_not_covered` names
+the rest); read `overall_passed` and the per-stage numbers, not just the
+verdict (the host rows are engineering-grade, see `KNOWN_GAPS.md`).
 
 ### Benchmarking
 
