@@ -38,15 +38,19 @@ Justifications
 finding is justified by the first of these keys present, most specific
 first:
 
-1. ``"<checker>:<rule>:<file>:<line>"`` — one finding
+1. ``"<checker>:<rule>:<file>:<line>"`` — one checker's report of a finding
    (:attr:`StaticFinding.key`, e.g.
    ``"gcc-warnings:-Wunused-parameter:pi_step.c:53"``);
-2. ``"<checker>:<rule>"`` — every finding of that rule from that checker;
-3. ``"<rule>"`` — every finding of that rule from any checker (e.g.
+2. ``"<rule>:<file>:<line>"`` — the finding at that line, whichever checker
+   reports it (:attr:`StaticFinding.location`, e.g.
+   ``"-Wmissing-prototypes:pi_step.c:141"``, which both compilers report);
+3. ``"<checker>:<rule>"`` — every finding of that rule from that checker;
+4. ``"<rule>"`` — every finding of that rule from any checker (e.g.
    ``"-Wmissing-prototypes"``).
 
-``file`` is the basename. Keys that match no finding are listed in
-:attr:`StaticCheckReport.unused_justifications` so stale ones show up.
+So each finding can have a sentence of its own, and one sentence can still
+cover a rule. ``file`` is the basename. Keys that match no finding are listed
+in :attr:`StaticCheckReport.unused_justifications` so stale ones show up.
 """
 
 from __future__ import annotations
@@ -173,8 +177,15 @@ class StaticFinding(BaseModel):
 
     @property
     def key(self) -> str:
-        """``"<checker>:<rule>:<file>:<line>"`` — the key that justifies this one."""
+        """``"<checker>:<rule>:<file>:<line>"`` — the key that justifies this
+        checker's report of the finding."""
         return f"{self.checker}:{self.rule}:{self.file}:{self.line}"
+
+    @property
+    def location(self) -> str:
+        """``"<rule>:<file>:<line>"`` — the key that justifies the finding at
+        this line, whichever checker reports it."""
+        return f"{self.rule}:{self.file}:{self.line}"
 
     @property
     def justified(self) -> bool:
@@ -227,13 +238,13 @@ class StaticCheckReport(BaseModel):
         if bad:
             lines = "\n".join(
                 f"  {f.checker} {f.file}:{f.line}:{f.column}: [{f.rule}] {f.message}"
-                f"  (key {f.key!r})"
+                f"  (key {f.location!r}, or {f.key!r} for this checker alone)"
                 for f in bad
             )
             raise ToolchainError(
                 f"{len(bad)} unjustified static-check finding(s) in the generated "
                 f"C:\n{lines}\nFix the code, or pass a justification keyed by the "
-                "finding key, '<checker>:<rule>', or the bare rule."
+                "finding's key, '<checker>:<rule>', or the bare rule."
             )
 
     def manifest_entries(self) -> dict[str, str]:
@@ -369,7 +380,7 @@ def check_generated_c(
     used: set[str] = set()
     justified: list[StaticFinding] = []
     for f in ordered:
-        for key in (f.key, f"{f.checker}:{f.rule}", f.rule):
+        for key in (f.key, f.location, f"{f.checker}:{f.rule}", f.rule):
             if key in justify:
                 used.add(key)
                 f = f.model_copy(update={"justification": justify[key]})

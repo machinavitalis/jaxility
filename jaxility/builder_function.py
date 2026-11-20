@@ -384,7 +384,11 @@ def build_function(
         finding go into the manifest, and an unjustified finding fails the
         build.
     justifications
-        Finding key (or rule) -> justification, for ``static_check``.
+        Key -> justification, for ``static_check``: one finding
+        (``"<rule>:<file>:<line>"``, whichever checker reports it, or
+        ``"<checker>:<rule>:<file>:<line>"``), or a rule (``"<rule>"``,
+        ``"<checker>:<rule>"``), as :func:`~jaxility.lowering.check_generated_c`
+        takes them.
     timeout_s
         Compiler timeout.
 

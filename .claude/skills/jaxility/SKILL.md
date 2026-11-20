@@ -278,7 +278,9 @@ hash.
 - **Checks on the C:** `jaxility.lowering.check_generated_c(path)` runs the
   checkers the host has and names each finding's checker and rule. In a build,
   `build_function(..., static_check=True, justifications={...})` fails on an
-  unjustified finding and records the results in the manifest.
+  unjustified finding and records the results in the manifest. A justification is keyed by rule
+  (`"-Wunused-parameter"`) or names one finding
+  (`"-Wmissing-prototypes:pi_step.c:141"`, whichever compiler reports it).
 - **Cores:** `jaxility.schedule.place(diagram, cores=2, step_times={"controller":
   bench_record})` places the model's periodic blocks with rate-monotonic
   response-time analysis and names any deadline missed. A step time measured

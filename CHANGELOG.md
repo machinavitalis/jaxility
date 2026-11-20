@@ -223,6 +223,11 @@ live in commits, not here.
 
 ### Changed
 
+- **A justification names a finding** (`check_generated_c`,
+  `build_function(..., justifications=...)`, `StaticFinding.location`). A key
+  `"<rule>:<file>:<line>"` justifies the finding at that line whichever
+  compiler reports it, so each finding can carry its own sentence; the
+  checker's own key and the rule-wide forms are unchanged.
 - **A refused tolerance names the run that holds**
   (`propose_word_lengths`, `jaxility.errors.FixedPointBoundError`). When no
   word lengths meet a tolerance over `n_steps`, the refusal gives each

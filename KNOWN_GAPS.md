@@ -585,9 +585,10 @@ offered.
 
 `check_generated_c` runs the compilers' analyzers and strict warnings, and
 `cppcheck` / `clang-tidy` only when installed (they are not shipped or
-fetched). No coding-standard rule set is checked. CasADi's
-generated C draws `-Wunused-parameter` and `-Wmissing-prototypes` findings
-(its entry points and their header), which a build must justify.
+fetched). No coding-standard rule set is checked. CasADi's generated C
+draws `-Wunused-parameter` and `-Wmissing-prototypes` findings (its entry
+points and their header), which a build must justify, by rule or finding by
+finding.
 
 ### Placement: cores, buses and chains, by bounds
 

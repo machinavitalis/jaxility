@@ -283,10 +283,11 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   (`clang --analyze`, GCC `-fanalyzer`, strict warnings from both compilers;
   `cppcheck` and `clang-tidy` when installed, else reported skipped); planted
   null dereferences, uninitialized reads, shadowing and narrowing are named
-  with their checker and rule; an unjustified finding fails the build; each
-  checker's name and version and every finding are in the manifest.
-  Evidence: `test/unit/test_static_check.py`,
-  `test/unit/test_build_checks.py`.
+  with their checker and rule; an unjustified finding fails the build, and a
+  justification covers a rule or names one finding, whichever compiler
+  reports it; each checker's name and version and every finding are in the
+  manifest. Evidence: `test/unit/test_static_check.py`,
+  `test/unit/test_build_checks.py`, `test/unit/test_static_check_by_finding.py`.
 - **Structural cross-compile wrapper** (T-031,
   `jaxility.builder_cross`): composes a deterministic `compiler_argv`
   for the deployment target's toolchain. Verifies the binary against
