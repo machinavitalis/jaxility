@@ -2,13 +2,13 @@
 # Copyright (c) 2026 The Jaxility Authors
 """An index known at trace time lowers; a comparison of a traced value does not.
 
-jaxonomy's ``Demultiplexer`` takes each element with an index held as a JAX
-array, which JAX traces as a comparison (``lt``, the negative-index check), a
-``select_n`` on it and a ``dynamic_slice``. Every operand is a constant, so the
-lowering folds the comparison and the select and slices at the index: a
-cartpole LQR whose one-element force goes through a ``Demultiplexer`` lowers,
-builds and matches the model it came from. A comparison of a traced value,
-and a ``jnp.where`` on it, are still named.
+An index held as a JAX array is traced as a comparison (``lt``, the
+negative-index check), a ``select_n`` on it and a ``dynamic_slice``. Every
+operand is a constant, so the lowering folds the comparison and the select and
+slices at the index. jaxonomy's ``Demultiplexer`` indexes by a Python int, a
+static slice: a cartpole LQR whose one-element force goes through one lowers,
+builds and matches the model it came from. A comparison of a traced value, and
+a ``jnp.where`` on it, are still named.
 """
 
 from __future__ import annotations
@@ -86,7 +86,6 @@ def test_demultiplexer_controller_lowers_builds_and_matches_its_model(
         )
         assert listed == ()
     built = build_function(step, target="host", out_dir=tmp_path, name="cartpole_ctl")
-    assert {"lt", "select_n", "dynamic_slice"} <= built.function.primitives_used
     host = built.load()
 
     builder = jaxonomy.DiagramBuilder()
@@ -133,6 +132,8 @@ def test_an_index_held_as_an_array_lowers_negative_or_not() -> None:
 
     assert find_unsupported(take, in_shapes=((3,),)) == ()
     cf = translate(take, in_shapes=((3,),))
+    # traced as a comparison, a select on it and a slice, each folded
+    assert {"lt", "select_n", "dynamic_slice"} <= cf.primitives_used
     v = np.array([1.0, 2.0, 3.0])
     assert float(cf(v)[0]) == float(take(jnp.asarray(v))) == 32.0
 

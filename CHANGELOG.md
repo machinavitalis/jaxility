@@ -154,12 +154,11 @@ live in commits, not here.
   (`jnp.take`, `x[index_array]`, a `Product` with a divisor) and `copy` (the
   `Slice` block), so jaxonomy's quadcopter model lowers. A gather at a
   traced index is refused under `dynamic_slice[traced]`.
-- **Constant comparisons fold, so `Demultiplexer` lowers.** A comparison
-  (`lt`, `le`, `gt`, `ge`, `eq`, `ne`) whose operands are known at trace time
-  folds to its result, with the `select_n` it feeds; an index held as an
-  array, as jaxonomy's `Demultiplexer` (the model file's `Demux`) takes each
-  element, lowers to a static slice. A comparison of a traced value is still
-  named, as is the `jnp.where` on it.
+- **Constant comparisons fold.** A comparison (`lt`, `le`, `gt`, `ge`,
+  `eq`, `ne`) whose operands are known at trace time folds to its result,
+  with the `select_n` it feeds, so an index held as an array lowers to a
+  static slice. A comparison of a traced value is still named, as is the
+  `jnp.where` on it.
 - **Saturation lowers.** `max` / `min` (`jnp.maximum`, `jnp.minimum`,
   `jnp.clip`) and `jnp.abs` translate to CasADi `fmax` / `fmin` / `fabs`,
   so a controller's limits are in the generated C. NaN, signed zeros and

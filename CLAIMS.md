@@ -92,9 +92,9 @@ float32 / cortex-m rows):**
   `QubeServoModel` and `Battery` name what they still refuse by block
   (`test/unit/test_public_plant_coverage.py`).
 - Indexing: `slice[static]`, `dynamic_slice[static]`, `split`; an index
-  held as an array (jaxonomy's `Demultiplexer`) folds its negative-index
-  check (`compare[static]`) and slices statically, so a cartpole LQR whose
-  force goes through a `Demultiplexer` lowers, builds and matches the
+  held as an array folds its negative-index check (`compare[static]`) and
+  slices statically; a cartpole LQR whose force goes through jaxonomy's
+  `Demultiplexer` (a static slice) lowers, builds and matches the
   closed-loop simulation to `1e-9` N; a comparison of a traced value, and
   the `jnp.where` on it, are still named
   (`test/unit/test_lowering_constant_index.py`).
