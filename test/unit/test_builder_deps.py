@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,10 @@ def test_include_dirs_cover_root_and_subdirs(tmp_path: Path) -> None:
     inc_root = (tmp_path / "p" / "include").resolve()
     assert inc_root in include_dirs
     for sub in ("acados", "acados_c", "blasfeo", "hpipm"):
+        assert (inc_root / sub).resolve() in include_dirs
+    # blasfeo and hpipm install their headers one level down; hpipm's
+    # headers include <blasfeo_target.h> bare
+    for sub in ("blasfeo/include", "hpipm/include"):
         assert (inc_root / sub).resolve() in include_dirs
 
 
@@ -322,19 +327,46 @@ def test_make_archive_deterministic_missing_objcopy_raises(
 _HAVE_AARCH64 = shutil.which("aarch64-none-linux-gnu-gcc") is not None
 _HAVE_CMAKE = shutil.which("cmake") is not None
 _ACADOS_SRC = _acados_source_dir()
+_IMAGE = "jaxility-cross-aarch64"
+
+
+def _have_image(image: str) -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        done = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
+
+
+# Without the compiler on PATH (Apple silicon), the local toolchain image
+# runs the dep build and the link (jaxility.toolchain_image); never pulled.
+_VIA_IMAGE = not _HAVE_AARCH64 and _have_image(_IMAGE)
+_TIER_B = ((_HAVE_AARCH64 and _HAVE_CMAKE) or _VIA_IMAGE) and _ACADOS_SRC is not None
 _TIER_B_REASON = (
-    "Tier B needs aarch64-none-linux-gnu-gcc + cmake + an acados source "
-    "tree (set $JAXILITY_ACADOS_DIR); skips on Apple Silicon dev hosts "
-    "and on CI runners without an acados checkout."
+    "Tier B needs aarch64-none-linux-gnu-gcc + cmake, or the local "
+    f"{_IMAGE!r} image with Docker, and an acados source tree (set "
+    "$JAXILITY_ACADOS_DIR); skips on CI runners without an acados checkout."
 )
+
+
+@pytest.fixture
+def cross_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pinned cross compiler: on PATH, or from the local image."""
+    if _VIA_IMAGE:
+        monkeypatch.setenv("JAXILITY_TOOLCHAIN_IMAGE", _IMAGE)
 
 
 @pytest.mark.unit
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (_HAVE_AARCH64 and _HAVE_CMAKE and _ACADOS_SRC is not None),
-    reason=_TIER_B_REASON,
-)
+@pytest.mark.skipif(not _TIER_B, reason=_TIER_B_REASON)
+@pytest.mark.usefixtures("cross_toolchain")
 def test_build_cross_deps_pi5_produces_archives(tmp_path: Path) -> None:
     """Tier B — cross-build the acados deps for Pi 5 and check the archives."""
     assert _ACADOS_SRC is not None
@@ -352,10 +384,8 @@ def test_build_cross_deps_pi5_produces_archives(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (_HAVE_AARCH64 and _HAVE_CMAKE and _ACADOS_SRC is not None),
-    reason=_TIER_B_REASON,
-)
+@pytest.mark.skipif(not _TIER_B, reason=_TIER_B_REASON)
+@pytest.mark.usefixtures("cross_toolchain")
 def test_build_cross_deps_is_byte_deterministic(tmp_path: Path) -> None:
     """Tier B (T-113) — two independent cross-builds produce byte-identical
     archives, so the manifest's dependency provenance is *reproducible*, not
@@ -379,10 +409,8 @@ def test_build_cross_deps_is_byte_deterministic(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (_HAVE_AARCH64 and _HAVE_CMAKE and _ACADOS_SRC is not None),
-    reason=_TIER_B_REASON,
-)
+@pytest.mark.skipif(not _TIER_B, reason=_TIER_B_REASON)
+@pytest.mark.usefixtures("cross_toolchain")
 def test_cross_build_for_target_links_with_deps(tmp_path: Path) -> None:
     """Tier B — the controller links cleanly once the deps are supplied.
 

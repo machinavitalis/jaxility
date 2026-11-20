@@ -91,6 +91,12 @@ live in commits, not here.
   (`toolchain-image:<compiler>`), and `bench_step` times such a Cortex-A
   build in that image (`runner_label` `container:<image>`), which is not the
   target.
+- **The Pi 5's OCP controller built in one call from a local image**
+  (`jaxility build --target pi5`, `jaxility.build`, `build_cross_deps`).
+  With `JAXILITY_TOOLCHAIN_IMAGE` set and the compiler not on `PATH`,
+  acados, blasfeo and hpipm are cross-built in the image from a copy of the
+  acados source, which is only read, and the controller links there; the
+  manifest records the image beside the dependency archives.
 - **A cross-built step stepped in its toolchain image**
   (`FunctionBuild.run_steps`, `jaxility.stepping.run_steps_in_image`). A Pi 5
   build whose compiler runs from `JAXILITY_TOOLCHAIN_IMAGE` steps its own
@@ -241,6 +247,12 @@ live in commits, not here.
   `"<rule>:<file>:<line>"` justifies the finding at that line whichever
   compiler reports it, so each finding can carry its own sentence; the
   checker's own key and the rule-wide forms are unchanged.
+- **A Cortex-A OCP controller links, the same from any directory**
+  (`cross_build_for_target`, `link_args_for_prefix`). The include roots take
+  blasfeo's and hpipm's own `include/` (hpipm includes `<blasfeo_target.h>`
+  bare), acados' example `main_*.c` programs stay out of the shared object,
+  as for bare metal, and the generated sources' directory is mapped out of
+  the bytes (`-ffile-prefix-map`), so acados' asserts do not carry it.
 - **A refused tolerance names the run that holds**
   (`propose_word_lengths`, `jaxility.errors.FixedPointBoundError`). When no
   word lengths meet a tolerance over `n_steps`, the refusal gives each

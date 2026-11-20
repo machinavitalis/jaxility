@@ -93,8 +93,10 @@ jaxility build <robot> --target <soc> --template <controller>
 `<robot>` is a zoo entry (`jaxility.zoo.available()`: closed-form dynamics of
 a calibrated robot; MJX-backed dynamics do not lower, ADR-016). `<soc>` is any
 name `jaxility targets` lists: the host and Cortex-A profiles build the OCP
-controller (Cortex-A cross-builds acados with the pinned Arm toolchain);
-bare-metal profiles (`cortex-m4`) are refused for OCP controllers and take a
+controller (Cortex-A cross-builds acados with the pinned Arm toolchain; on a
+machine without it, such as macOS on Apple silicon, set
+`JAXILITY_TOOLCHAIN_IMAGE` to a local image that holds it and the build runs
+there, from a copy of the acados source); bare-metal profiles (`cortex-m4`) are refused for OCP controllers and take a
 fixed control law instead (below). The build writes `manifest.json` into
 `--work-dir`; `--project DIR` also writes a self-contained C project (sources,
 acados' headers and libraries, a relative-path Makefile, a lock and its own

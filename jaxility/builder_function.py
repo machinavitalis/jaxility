@@ -295,6 +295,7 @@ def _compile(
     )
     artifact_path = execute_cross_compile(plan, timeout_s=timeout_s)
     flags = " ".join(plan.compiler_argv[1:]).replace(str(out) + "/", "")
+    flags = flags.replace(str(out), ".")
     return artifact_path, flags
 
 
@@ -376,15 +377,11 @@ def _toolchain(resolved: Target) -> str:
 def _toolchain_image(resolved: Target) -> dict[str, str]:
     """``{"toolchain-image:<compiler>": "<image>@<id>"}`` when the target's
     compiler runs from a local image (:mod:`jaxility.toolchain_image`)."""
-    from .toolchain_image import image_for, image_id
+    from .toolchain_image import manifest_entries
 
     if is_host(resolved):
         return {}
-    binary = resolved.toolchain.detect_command[0]
-    image = image_for(binary)
-    if image is None:
-        return {}
-    return {f"toolchain-image:{binary}": f"{image}@{image_id(image)}"}
+    return manifest_entries(resolved.toolchain.detect_command[0])
 
 
 def build_function(

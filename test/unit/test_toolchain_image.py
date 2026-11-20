@@ -199,3 +199,44 @@ def test_a_bare_metal_build_is_not_stepped_here(tmp_path: Path) -> None:
         build.run_steps(0.0, [1.0, 2.0])
     assert "cortex-m4" in str(info.value)
     assert "JAXILITY_TOOLCHAIN_IMAGE" in str(info.value)
+
+
+@pytest.mark.unit
+@pytest.mark.slow
+@needs_image
+def test_a_pi5_ocp_controller_builds_in_one_call_in_the_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("acados_template")
+    from jaxility import build
+    from jaxility.acados_env import ensure_acados
+    from jaxility.cli import main
+
+    root = ensure_acados()
+    # what acados' configure writes into its source tree, which a host
+    # install reads: the image's build works on a copy
+    watched = [
+        root / "lib" / "link_libs.json",
+        root / "external" / "blasfeo" / "include" / "blasfeo_target.h",
+    ]
+    before = {p: p.read_bytes() for p in watched if p.exists()}
+    monkeypatch.setenv("JAXILITY_TOOLCHAIN_IMAGE", IMAGE)
+    kw = dict(target="pi5", template="lqr", build_timestamp_utc=1)
+    bundle = build("cartpole", work_dir=tmp_path / "b", **kw)
+    again = build("cartpole", work_dir=tmp_path / "elsewhere", **kw)
+    so = bundle.shared_library_path
+    head = so.read_bytes()[:20]
+    assert head[:4] == b"\x7fELF"
+    assert int.from_bytes(head[18:20], "little") == 183  # EM_AARCH64
+    versions = bundle.manifest.toolchain_versions
+    assert versions[COMPILER] == "15.2.1"
+    assert versions[f"toolchain-image:{COMPILER}"].startswith(f"{IMAGE}@sha256:")
+    archives = {k for k in versions if k.startswith("dep-archive:")}
+    assert archives == {f"dep-archive:lib{n}.a" for n in ("acados", "hpipm", "blasfeo")}
+    assert {p: p.read_bytes() for p in watched if p.exists()} == before
+    # the same inputs in another directory give the same bytes and manifest
+    assert so.read_bytes() == again.shared_library_path.read_bytes()
+    assert bundle.manifest.content_hash() == again.manifest.content_hash()
+    assert bundle.manifest_path is not None
+    artifact = str(bundle.shared_library_path)
+    assert main(["verify", str(bundle.manifest_path), "--artifact", artifact]) == 0

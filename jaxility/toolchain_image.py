@@ -24,12 +24,12 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from .errors import ToolchainError
 
-__all__ = ["ENV", "image_for", "image_id", "in_image"]
+__all__ = ["ENV", "image_for", "image_id", "in_image", "manifest_entries"]
 
 ENV = "JAXILITY_TOOLCHAIN_IMAGE"
 """The environment variable naming the local toolchain image."""
@@ -80,21 +80,43 @@ def image_id(image: str, *, timeout_s: float = 30.0) -> str:
     return done.stdout.strip()
 
 
-def _mounts(argv: Sequence[str], extra: Iterable[Path]) -> list[str]:
+def _outermost(paths: set[Path]) -> list[Path]:
+    return sorted(d for d in paths if not any(o in d.parents for o in paths))
+
+
+def _mounts(
+    argv: Sequence[str],
+    extra: Iterable[Path],
+    read_only: Iterable[Path] = (),
+    inside: Iterable[Path] = (),
+) -> list[str]:
     """``-v`` flags for every absolute directory ``argv`` names (and
     ``extra``), outermost only, each mounted at the path as named (on macOS
-    ``/var`` is a link to ``/private/var``; the container sees the name)."""
-    named: set[Path] = {Path(os.path.abspath(p)) for p in extra}
+    ``/var`` is a link to ``/private/var``; the container sees the name).
+    ``read_only`` directories are mounted read-only, and a directory ``argv``
+    names inside one is read through it; one under an ``inside`` path (a
+    bind's path in the image) is not the host's."""
+
+    def under(path: Path, roots: Iterable[Path]) -> bool:
+        return any(path == o or o in path.parents for o in roots)
+
+    asked: set[Path] = {Path(os.path.abspath(p)) for p in extra}
+    named = set(asked)
+    binds = [Path(p) for p in inside]
     for arg in argv:
         for prefix in ("-I", "-L", "-Wl,-rpath,", ""):
             rest = arg[len(prefix) :]
             if arg.startswith(prefix) and rest.startswith("/"):
                 path = Path(os.path.abspath(rest))
-                named.add(path if path.is_dir() else path.parent)
+                if not under(path, binds):
+                    named.add(path if path.is_dir() else path.parent)
                 break
-    outer = sorted(d for d in named if not any(o in d.parents for o in named))
+    sealed = _outermost({Path(os.path.abspath(p)) for p in read_only})
+    named = {d for d in named if d in asked or not under(d, sealed)}
     flags: list[str] = []
-    for d in outer:
+    for d in sealed:
+        flags += ["-v", f"{d.resolve()}:{d}:ro"]
+    for d in _outermost(named):
         flags += ["-v", f"{d.resolve()}:{d}"]
     return flags
 
@@ -105,10 +127,13 @@ def in_image(
     *,
     cwd: Path | str | None = None,
     mounts: Iterable[Path | str] = (),
+    read_only: Iterable[Path | str] = (),
+    binds: Mapping[Path | str, str] | None = None,
 ) -> list[str]:
     """``argv`` as a ``docker run`` in ``image``: no pull, no network, the
     directories it names (``mounts`` and ``cwd`` too) mounted at their own
-    paths, run as this user."""
+    paths, ``read_only`` ones read-only, each of ``binds`` (a host directory
+    to a path in the image) where it says, run as this user."""
     extra = [Path(m) for m in mounts]
     work = Path(os.path.abspath(cwd)) if cwd is not None else None
     if work is not None:
@@ -116,7 +141,21 @@ def in_image(
     head = ["docker", "run", "--rm", "--pull=never", "--network=none"]
     if hasattr(os, "getuid"):
         head += ["--user", f"{os.getuid()}:{os.getgid()}"]
-    head += _mounts(argv, extra)
+    binds = binds or {}
+    head += _mounts(
+        argv, extra, [Path(m) for m in read_only], [Path(v) for v in binds.values()]
+    )
+    for host, path in binds.items():
+        head += ["-v", f"{Path(host).resolve()}:{path}"]
     if work is not None:
         head += ["-w", str(work)]
     return [*head, image, *argv]
+
+
+def manifest_entries(binary: str) -> dict[str, str]:
+    """``{"toolchain-image:<binary>": "<image>@<id>"}`` when ``binary`` runs
+    from a local image (:func:`image_for`), else nothing."""
+    image = image_for(binary)
+    if image is None:
+        return {}
+    return {f"toolchain-image:{binary}": f"{image}@{image_id(image)}"}

@@ -333,17 +333,17 @@ Workarounds for local iteration: (a) cross-compile inside an aarch64
 Linux Docker container, or (b) push to a feature branch and let CI
 exercise the test. Option (b) is the recommended path; the Tier-B tests
 light up automatically wherever the toolchain + acados source are
-present. A lowered function (`build_function`, `build_fixed_point`) does
-build there from a local image of the pinned compiler
-(`JAXILITY_TOOLCHAIN_IMAGE`), `bench_step` times it in that image and
-`FunctionBuild.run_steps` steps it there for parity; an
-OCP controller (`jaxility build --target pi5`, `cross_build_for_target`)
-does not take that route, since it links acados, blasfeo and hpipm
-cross-built for aarch64 (`scripts/cross_build_attested_pi5.sh` builds
-them in the container), and a pinned toolchain SHA-256 is checked only on
-`PATH`. A time measured in the container is the build host's Apple
-silicon running arm64 Linux, not a Cortex-A76: the Pi 5's timing and
-parity are measured on the board.
+present. With a local image of the pinned compiler named
+(`JAXILITY_TOOLCHAIN_IMAGE`), a lowered function (`build_function`,
+`build_fixed_point`) builds there, `bench_step` times it in that image and
+`FunctionBuild.run_steps` steps it there for parity; an OCP controller
+(`jaxility build --target pi5`) builds there in one call, acados, blasfeo
+and hpipm cross-built in the image from a copy of the acados source, the
+same bytes from any build directory. A
+pinned toolchain SHA-256 is checked only on `PATH`. A time measured in the
+container is the build host's Apple silicon running arm64 Linux, not a
+Cortex-A76: the Pi 5's timing and parity are measured on the board, and
+the OCP controller cross-built so has not been run there.
 
 **Tracked in:** `jaxility.builder_deps`; ADR-018; the
 `extra_link_args` / `deps=` seam in `plan_cross_compile` /

@@ -185,11 +185,20 @@ def toolchain_file_for_target(target: Target) -> Path:
 # launch controllers use HPIPM, so it is OFF by default).
 _CORE_ARCHIVES: tuple[str, ...] = ("acados", "hpipm", "blasfeo")
 
-# acados installs headers under include/{acados,acados_c,blasfeo,hpipm}.
-# The generated controller C includes e.g. ``acados_c/ocp_nlp_interface.h``
-# and ``blasfeo/blasfeo_target.h``; the include root plus the per-lib
-# subdirs cover both spellings.
-_INCLUDE_SUBDIRS: tuple[str, ...] = ("", "acados", "acados_c", "blasfeo", "hpipm")
+# acados installs headers under include/{acados,acados_c}, and blasfeo's and
+# hpipm's under include/{blasfeo,hpipm}/include. The generated controller C
+# includes e.g. ``acados_c/ocp_nlp_interface.h``, and hpipm's headers include
+# ``<blasfeo_target.h>`` bare; the include root plus the per-lib subdirs
+# cover every spelling.
+_INCLUDE_SUBDIRS: tuple[str, ...] = (
+    "",
+    "acados",
+    "acados_c",
+    "blasfeo",
+    "hpipm",
+    "blasfeo/include",
+    "hpipm/include",
+)
 
 
 def link_args_for_prefix(
@@ -460,7 +469,9 @@ def _run_or_raise(argv: tuple[str, ...], *, stage: str, timeout_s: float) -> Non
         )
 
 
-def _make_archive_deterministic(archive: Path, cc: str) -> None:
+def _make_archive_deterministic(
+    archive: Path, cc: str, image: str | None = None
+) -> None:
     """Rewrite a static archive with zeroed member metadata (T-113).
 
     Upstream acados / blasfeo / hpipm invoke ``ar`` without the ``D``
@@ -470,20 +481,54 @@ def _make_archive_deterministic(archive: Path, cc: str) -> None:
     beside the cross ``gcc``) rewrites the archive with those fields zeroed, so
     a rebuild yields byte-identical archives (invariant 5). Loud-fails if the
     tool is missing rather than silently shipping a non-reproducible archive.
+    With ``image``, the toolchain image's ``objcopy`` runs.
     """
+    from .toolchain_image import in_image
+
     objcopy = f"{cc[:-3]}objcopy" if cc.endswith("gcc") else f"{cc}-objcopy"
-    if shutil.which(objcopy) is None:
+    if image is None and shutil.which(objcopy) is None:
         raise ToolchainError(
             f"{objcopy!r} not found on PATH; cannot make {archive.name} "
             "byte-deterministic (it ships with the Arm GNU toolchain)."
         )
     normalized = archive.with_name(archive.name + ".det")
+    argv = (objcopy, "--enable-deterministic-archives", str(archive), str(normalized))
     _run_or_raise(
-        (objcopy, "--enable-deterministic-archives", str(archive), str(normalized)),
+        argv if image is None else tuple(in_image(image, argv)),
         stage="normalize-archive",
         timeout_s=120.0,
     )
     normalized.replace(archive)
+
+
+_IMAGE_ACADOS_DIR = "/jaxility/acados"
+"""Where a toolchain image's dep build sees its copy of the acados source."""
+
+# Left out of that copy: version control, the host build's own outputs, and
+# what the static libraries' configure never reads (options OFF).
+_STAGE_SKIP_TOP = frozenset({"build", "bin", "lib", "docs", "examples", "test"})
+_STAGE_SKIP_INTERFACES = frozenset({"acados_template", "acados_matlab_octave"})
+
+
+def _stage_acados_source(source: Path, build_dir: Path) -> Path:
+    """Copy what the static archives' build reads of ``source`` into
+    ``build_dir`` (file times kept, so a rebuild is incremental)."""
+    staged = build_dir / "acados-source"
+
+    def skip(directory: str, names: list[str]) -> set[str]:
+        here = Path(directory)
+        out = {n for n in names if n == ".git"}
+        if here == source:
+            out |= _STAGE_SKIP_TOP & set(names)
+        elif here == source / "interfaces":
+            out |= _STAGE_SKIP_INTERFACES & set(names)
+        return out
+
+    shutil.copytree(
+        source, staged, ignore=skip, dirs_exist_ok=True, ignore_dangling_symlinks=True
+    )
+    (staged / "lib").mkdir(exist_ok=True)
+    return staged
 
 
 def execute_dep_build(
@@ -491,36 +536,74 @@ def execute_dep_build(
 ) -> CrossBuiltDeps:
     """Run ``plan``: cmake configure + build + install the cross archives.
 
-    The cross toolchain and ``cmake`` must be on PATH. The build dir is
-    created if needed; an existing one is reused (CMake handles
+    The cross toolchain and ``cmake`` must be on PATH, or the cross
+    toolchain's local image named (``JAXILITY_TOOLCHAIN_IMAGE``,
+    :mod:`jaxility.toolchain_image`): with the compiler not on PATH, the
+    configure, the build and the archives' normalization run in that image
+    (its own ``cmake``), never pulled, from a copy of the acados source
+    under the build dir (the configure writes into its source tree), the
+    source itself and the toolchain file mounted read-only. The build dir
+    is created if needed; an existing one is reused (CMake handles
     incremental reconfigure).
 
     Raises
     ------
     ToolchainError
-        ``cmake`` or the cross toolchain missing; configure / build /
-        install returned non-zero; or an expected archive is absent
-        after a reported-successful install.
+        ``cmake`` or the cross toolchain missing (and no image named), or the
+        image not on this machine; configure / build / install returned
+        non-zero; or an expected archive is absent after a
+        reported-successful install.
     """
+    from .toolchain_image import ENV, image_for, image_id, in_image
+
     cc = plan.target.toolchain.name
-    if shutil.which("cmake") is None:
-        raise ToolchainError(
-            "acados dep build requires 'cmake' on PATH (not found). "
-            "Install CMake >= 3.x."
-        )
-    if shutil.which(cc) is None:
+    image = image_for(cc)
+    if image is not None:
+        image_id(image)
+    elif shutil.which(cc) is None:
         raise ToolchainError(
             f"acados dep build for target {plan.target.name!r} requires "
             f"{cc!r} on PATH (not found). Install Arm GNU Toolchain "
             f"{plan.target.toolchain.version} from "
-            f"{plan.target.toolchain.download_url}."
+            f"{plan.target.toolchain.download_url}, or set {ENV} to a local "
+            "container image that holds it."
+        )
+    elif shutil.which("cmake") is None:
+        raise ToolchainError(
+            "acados dep build requires 'cmake' on PATH (not found). "
+            "Install CMake >= 3.x."
         )
 
     plan.build_dir.mkdir(parents=True, exist_ok=True)
     plan.install_prefix.mkdir(parents=True, exist_ok=True)
 
-    _run_or_raise(plan.configure_argv, stage="configure", timeout_s=timeout_s)
-    _run_or_raise(plan.build_argv, stage="build+install", timeout_s=timeout_s)
+    configure = plan.configure_argv
+    binds: dict[Path | str, str] = {}
+    if image is not None:
+        # acados' configure writes into its source tree (blasfeo's
+        # blasfeo_target.h, lib/link_libs.json), which a host install uses:
+        # it builds from a copy, at one path in the image whatever the
+        # build directory, so the archives do not depend on it.
+        staged = _stage_acados_source(plan.acados_source_dir, plan.build_dir)
+        binds[staged] = _IMAGE_ACADOS_DIR
+        source = str(plan.acados_source_dir)
+        configure = tuple(_IMAGE_ACADOS_DIR if a == source else a for a in configure)
+
+    def where(argv: tuple[str, ...]) -> tuple[str, ...]:
+        if image is None:
+            return argv
+        return tuple(
+            in_image(
+                image,
+                argv,
+                mounts=(plan.build_dir, plan.install_prefix),
+                read_only=(plan.acados_source_dir, plan.toolchain_file.parent),
+                binds=binds,
+            )
+        )
+
+    _run_or_raise(where(configure), stage="configure", timeout_s=timeout_s)
+    _run_or_raise(where(plan.build_argv), stage="build+install", timeout_s=timeout_s)
 
     missing = [p for p in plan.archive_paths if not p.exists()]
     if missing:
@@ -536,7 +619,7 @@ def execute_dep_build(
     # rebuild from identical inputs produces identical dep-archive hashes — the
     # manifest's dependency provenance is reproducible, not merely recorded.
     for archive in plan.archive_paths:
-        _make_archive_deterministic(archive, cc)
+        _make_archive_deterministic(archive, cc, image)
 
     hashes = tuple(
         (p.name, blake3.blake3(p.read_bytes()).digest()) for p in plan.archive_paths

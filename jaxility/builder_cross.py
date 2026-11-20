@@ -197,7 +197,7 @@ _ACADOS_GLUE_PREFIXES = ("acados_solver_", "acados_sim_solver_")
 
 _HOSTED_MAIN_PREFIX = "main_"
 """acados-generated example ``main_<model>.c`` / ``main_sim_<model>.c``:
-hosted programs (stdio, ``main``) with no place in a bare-metal object."""
+example programs (each its own ``main``) with no place in a library."""
 
 
 def cflags_for_family(family: str) -> tuple[str, ...]:
@@ -377,17 +377,25 @@ def plan_cross_compile(
     -----
     For a bare-metal target (no MMU) the plan compiles each
     source to its own object (:attr:`CrossCompilePlan.compile_steps`) and
-    partial-links them into the one relocatable ``output_path``. An
-    acados-generated hosted ``main_*.c`` is left out.
+    partial-links them into the one relocatable ``output_path``. The
+    acados-generated example programs (``main_*.c``, each with its own
+    ``main``) are left out for every target: the artifact is a library.
     """
     flags = cflags_for_family(target.family)
-    sources = _discover_c_sources(c_source_dir, model_name)
+    sources = tuple(
+        s
+        for s in _discover_c_sources(c_source_dir, model_name)
+        if not s.name.startswith(_HOSTED_MAIN_PREFIX)
+    )
     include_dirs = (c_source_dir, *extra_include_dirs)
     includes = [f"-I{p}" for p in include_dirs]
     cc = target.toolchain.name
 
     if not _is_bare_metal(target):
-        argv: list[str] = [cc, *flags, *includes, "-o", str(output_path)]
+        # The sources are named by absolute path, so __FILE__ (acados' asserts)
+        # would carry the build directory into the shared object's bytes.
+        prefix_map = f"-ffile-prefix-map={c_source_dir}=."
+        argv: list[str] = [cc, *flags, prefix_map, *includes, "-o", str(output_path)]
         argv.extend(str(s) for s in sources)
         argv.extend(extra_link_args)
         return CrossCompilePlan(
@@ -400,7 +408,6 @@ def plan_cross_compile(
             extra_link_args=extra_link_args,
         )
 
-    sources = tuple(s for s in sources if not s.name.startswith(_HOSTED_MAIN_PREFIX))
     glue = [s.name for s in sources if s.name.startswith(_ACADOS_GLUE_PREFIXES)]
     if glue:
         raise _bare_metal_ocp_refusal(target, f"The sources include {', '.join(glue)}.")
@@ -902,6 +909,8 @@ def cross_build_for_target(
     if build_timestamp_utc is None:
         build_timestamp_utc = int(time.time() * 1_000_000)
 
+    from .toolchain_image import manifest_entries
+
     toolchain_versions = detect_toolchain_versions(target)
     # The cross path overwrites the deployment-target toolchain key with
     # the *detected* version captured at verify_toolchain_installed
@@ -914,6 +923,8 @@ def cross_build_for_target(
     toolchain_versions[f"toolchain-integrity:{target.toolchain.name}"] = (
         integrity_status
     )
+    # The compiler ran from a local image (jaxility.toolchain_image): its id.
+    toolchain_versions.update(manifest_entries(target.toolchain.detect_command[0]))
     if deps is not None:
         # Record dependency-binary provenance: each cross-built archive's
         # BLAKE3 hash travels in the manifest so a verifier knows exactly

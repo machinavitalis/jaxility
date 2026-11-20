@@ -565,8 +565,14 @@ and unknown fields are an error.
   that image, and the loop ends on the host build's state within 1e-12;
   `FunctionBuild.run_steps` steps it there over 1,800 samples that reach its
   output limit, and every state and output is the host build's within
-  1e-12. A container on the build host, not the Pi 5. Evidence:
-  `test/unit/test_toolchain_image.py` (skips without Docker and the image).
+  1e-12. `jaxility.build("cartpole", target="pi5", template="lqr")`
+  builds the OCP controller there in one call: acados, blasfeo and hpipm
+  cross-built in the image from a copy of the acados source, which is left
+  byte-for-byte as it was, the AArch64 shared object linked there, the same
+  bytes and manifest from two build directories, and a manifest with the
+  image's id and the three archives' hashes that `jaxility verify` accepts. A container on the build host, not the Pi 5.
+  Evidence: `test/unit/test_toolchain_image.py`,
+  `test/unit/test_builder_deps.py` (skip without Docker and the image).
 - **Benchmark harness** (`jaxility.bench`, `jaxility bench cartpole
   --target pi5`). Times the bare acados solve on the target and emits a
   `BenchRecord` (min/mean/p50/p99/σ, jitter, peak RSS, `meets_1khz`)

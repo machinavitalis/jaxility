@@ -65,7 +65,7 @@ Pins are **data**, not code. They serialise into the manifest.
 |----------------------------------------|-------------------------------------------|--------------|
 | `mock-cortex-a`, `mock-cortex-m`       | n/a — Python stub                       | shipped T-011 |
 | **acados runtime**                     | acados (source build) + tera_renderer    | **shipped T-021** — see notes below |
-| `pi5` (Cortex-A76)                     | `aarch64-none-linux-gnu-gcc` 15.2.1       | **live in CI** — Linux x86_64 runners install Arm GNU 15.2.Rel1; darwin-arm64 host build not shipped by Arm |
+| `pi5` (Cortex-A76)                     | `aarch64-none-linux-gnu-gcc` 15.2.1       | **live in CI** — Linux x86_64 runners install Arm GNU 15.2.Rel1; darwin-arm64 host build not shipped by Arm, so a Mac runs it from a local image (`JAXILITY_TOOLCHAIN_IMAGE`, `jaxility.toolchain_image`) |
 | `cortex-m4` / `ethos-u55` / `ethos-u65` | `arm-none-eabi-gcc` 15.2.1                | **live locally + CI** — Tier B real-compile test exercises this |
 | `stm32h7` (Cortex-M7)                  | `arm-none-eabi-gcc` 15.2.1                | pending T-050 / T-051 |
 | Arm FVP                                | Arm Fast Models FVP                       | pending T-053 |
