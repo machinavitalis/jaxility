@@ -163,6 +163,12 @@ jobs:
         # because aarch64-none-linux-gnu-gcc is on PATH.
         run: pytest test/ -q
 
+      - name: Pytest timing tier
+        # Time bounds judged on the runner's own clock and load (the C
+        # cycle's wake-up jitter), kept out of the default run above; a
+        # failure states the load it ran at.
+        run: pytest test/ -m timing -q
+
   # ---------------------------------------------------------------------
   # cross-deps — verify the acados/blasfeo/hpipm aarch64 cross-build
   # (T-031 follow-up, ADR-018). Heavy: it clones the pinned acados

@@ -338,6 +338,13 @@ manually; the error message earns its keep.
 
 A test that needs hardware is `pytestmark = pytest.mark.hil`.
 
+A test that bounds a time on the machine running it (a wake-up jitter
+under a period) is `pytest.mark.timing`: the default run deselects it
+(`addopts` in `pyproject.toml`), since a loaded host fails it while the
+code is right, and `pytest test/ -m timing` runs it, on a quiet machine
+or CI's own step. Its failure states the load it ran at and the bound it
+used; the bound is never loosened to pass under load.
+
 ### 7.2 Equivalence tests are property tests
 
 Numerical equivalence is verified across a sampled parameter space

@@ -6,9 +6,14 @@
  *
  * Closes audit finding M-8: the POSIX cycle scheduler had ZERO
  * functional tests before this file. The 1-tick / N-tick / stop /
- * overrun / slack-vs-jitter cases exercised here run on every POSIX
- * host (Linux + macOS), reusing the same arena.c contract for the
- * scheduler's backing memory.
+ * overrun / slack cases exercised here run on every POSIX host (Linux +
+ * macOS), reusing the same arena.c contract for the scheduler's backing
+ * memory.
+ *
+ * ``--timing`` runs the jitter measurement instead and prints what it
+ * measured: whether the wake-up jitter stays under the period depends on
+ * the host's load, so the Python driver judges it in a timing tier of its
+ * own, with the load it ran at.
  *
  * Compiled by the Python test driver with the host ``cc``, not the
  * cross toolchain — the POSIX implementation is what runs on Pi 5
@@ -22,6 +27,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -151,9 +157,11 @@ static void test_slack_is_nonzero_for_fast_ticks(void) {
     assert(stats.slack_max_ns > 0U);
 }
 
-static void test_jitter_is_bounded_under_fast_ticks(void) {
+static int report_jitter_under_fast_ticks(void) {
     /* For ~no-op ticks at 5 ms period, scheduling jitter (measured
-     * after the sleep returns, M-9) should be far below the period. */
+     * after the sleep returns, M-9) should be far below the period on
+     * a host that is not saturated. Printed, not asserted: the driver
+     * judges it against the period with the load it ran at. */
     jx_cycle_t *c = new_scheduler();
     tick_ctx_t ctx = {0, 4, c, 0};
     uint64_t period = 5U * 1000U * 1000U; /* 5 ms */
@@ -161,10 +169,12 @@ static void test_jitter_is_bounded_under_fast_ticks(void) {
     assert(jx_cycle_run(c) == 0);
     jx_cycle_stats_t stats;
     jx_cycle_stats(c, &stats);
-    /* Allow generous bound (CI hosts can be slow); the structural
-     * point is that real jitter is far less than the period under
-     * normal load. */
-    assert(stats.jitter_max_ns < period);
+    assert(stats.ticks == 4U);
+    printf("jitter_max_ns %llu period_ns %llu ticks %llu\n",
+           (unsigned long long)stats.jitter_max_ns,
+           (unsigned long long)period,
+           (unsigned long long)stats.ticks);
+    return 0;
 }
 
 static void test_struct_size_is_nonzero(void) {
@@ -179,7 +189,10 @@ static void test_null_stats_call_is_safe(void) {
     jx_cycle_stats(NULL, NULL);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--timing") == 0) {
+        return report_jitter_under_fast_ticks();
+    }
     printf("cycle_posix tests:\n");
     RUN(test_struct_size_is_nonzero);
     RUN(test_init_rejects_null_cycle);
@@ -191,8 +204,7 @@ int main(void) {
     RUN(test_stop_from_tick_exits_after_current_cycle);
     RUN(test_overrun_is_counted_and_doesnt_compound);
     RUN(test_slack_is_nonzero_for_fast_ticks);
-    RUN(test_jitter_is_bounded_under_fast_ticks);
     RUN(test_null_stats_call_is_safe);
-    printf("all 12 tests passed.\n");
+    printf("all 11 tests passed.\n");
     return 0;
 }

@@ -140,10 +140,13 @@ ignore_errors = true
 
 [tool.pytest.ini_options]
 testpaths = ["test"]
+# The timing tier is judged on a quiet host, not inside the default gate.
+addopts = "-m 'not timing'"
 markers = [
   "unit: pure-Python tests with no toolchains or hardware (PATTERNS §7.1).",
   "host: host-only builds; requires CasADi and acados (PATTERNS §7.1).",
   "hil: hardware-in-the-loop; runs on FVP or tethered hardware (PATTERNS §7.1).",
   "nightly: long-form tests run only on the nightly CI schedule.",
   "slow: slower tests that may be deselected from the PR-time subset.",
+  "timing: a time bound on this host's clock and load; run with -m timing (PATTERNS §7.1).",
 ]

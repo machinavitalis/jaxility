@@ -21,6 +21,7 @@ Three tiers, increasing in dependency surface:
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -246,10 +247,7 @@ def test_arena_host_unit_tests_pass(tmp_path: Path) -> None:
     assert "all 13 tests passed" in run.stdout
 
 
-@pytest.mark.unit
-@pytest.mark.skipif(shutil.which("cc") is None, reason="no host cc")
-def test_cycle_posix_host_unit_tests_pass(tmp_path: Path) -> None:
-    """Audit M-8: build and run cycle_posix.c tests with the host cc."""
+def _cycle_posix_tests(tmp_path: Path) -> Path:
     root = runtime_root()
     bin_path = tmp_path / "test_cycle_posix"
     compile_argv = [
@@ -268,9 +266,38 @@ def test_cycle_posix_host_unit_tests_pass(tmp_path: Path) -> None:
     ]
     compiled = subprocess.run(compile_argv, capture_output=True, text=True, timeout=30)
     assert compiled.returncode == 0, compiled.stderr
+    return bin_path
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("cc") is None, reason="no host cc")
+def test_cycle_posix_host_unit_tests_pass(tmp_path: Path) -> None:
+    """Audit M-8: build and run cycle_posix.c tests with the host cc."""
+    bin_path = _cycle_posix_tests(tmp_path)
     run = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=30)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert "all 12 tests passed" in run.stdout
+    assert "all 11 tests passed" in run.stdout
+
+
+@pytest.mark.timing
+@pytest.mark.skipif(shutil.which("cc") is None, reason="no host cc")
+def test_cycle_jitter_stays_under_its_period(tmp_path: Path) -> None:
+    """The cycle's wake-up jitter over four no-op ticks stays under the 5 ms
+    period. A timing bound on this host's clock and load: in the ``timing``
+    tier (``pytest -m timing``), not the default gate, and its result names
+    the load it ran at."""
+    bin_path = _cycle_posix_tests(tmp_path)
+    run = subprocess.run(
+        [str(bin_path), "--timing"], capture_output=True, text=True, timeout=30
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    words = run.stdout.split()
+    jitter_ns, period_ns = int(words[1]), int(words[3])
+    load = os.getloadavg()[0] if hasattr(os, "getloadavg") else float("nan")
+    assert jitter_ns < period_ns, (
+        f"jitter {jitter_ns} ns is over its bound, the {period_ns} ns period, "
+        f"at a load of {load:.1f} on {os.cpu_count()} cores"
+    )
 
 
 @pytest.mark.unit
