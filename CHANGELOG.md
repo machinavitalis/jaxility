@@ -91,6 +91,11 @@ live in commits, not here.
   (`toolchain-image:<compiler>`), and `bench_step` times such a Cortex-A
   build in that image (`runner_label` `container:<image>`), which is not the
   target.
+- **A cross-built step stepped in its toolchain image**
+  (`FunctionBuild.run_steps`, `jaxility.stepping.run_steps_in_image`). A Pi 5
+  build whose compiler runs from `JAXILITY_TOOLCHAIN_IMAGE` steps its own
+  bytes there over an input sequence, the state fed back, and returns the
+  states and outputs as `HostFunction.run_steps` does, for parity off the board.
 
 - **`jaxility hil cartpole --target host|pi5`** runs step-locked HIL parity
   and prints the `HILReport`; the host reference is a library call,

@@ -562,8 +562,10 @@ and unknown fields are an error.
   AArch64 shared object whose bytes and manifest are the same from two build
   directories; the manifest records the compiler's version and the image's
   id. `bench_step` runs a speed PI built so in an arm64 Linux container of
-  that image, and the loop ends on the host build's state within 1e-12. A
-  container on the build host, not the Pi 5. Evidence:
+  that image, and the loop ends on the host build's state within 1e-12;
+  `FunctionBuild.run_steps` steps it there over 1,800 samples that reach its
+  output limit, and every state and output is the host build's within
+  1e-12. A container on the build host, not the Pi 5. Evidence:
   `test/unit/test_toolchain_image.py` (skips without Docker and the image).
 - **Benchmark harness** (`jaxility.bench`, `jaxility bench cartpole
   --target pi5`). Times the bare acados solve on the target and emits a

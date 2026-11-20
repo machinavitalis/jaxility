@@ -291,7 +291,9 @@ hash.
   silicon) compiles in a local image when `JAXILITY_TOOLCHAIN_IMAGE` names
   one (`docker build -f docker/cross-aarch64.Dockerfile -t
   jaxility-cross-aarch64 .`), and `bench_step` times it in that image
-  (`runner_label` `container:<image>`, not the board). With
+  (`runner_label` `container:<image>`, not the board);
+  `build.run_steps(x0, inputs)` steps its own bytes there and returns the
+  states and outputs, as a host build's does, for step-locked parity. With
   `pinned={"estimator": 0, "controller": 1}`, `buses=[Bus(cores=(0, 1),
   latency_s=20e-6, bandwidth_bytes_per_s=1e6)]` and
   `chains=[Chain(name="loop", tasks=("estimator", "controller"),

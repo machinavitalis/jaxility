@@ -9,7 +9,9 @@ is reachable. ``JAXILITY_TOOLCHAIN_IMAGE`` names a local image that holds it
 not on ``PATH`` is then detected, version-checked and compiled inside that
 image, never pulled, and the manifest records the image beside the compiler's
 version. The same image runs :func:`jaxility.bench.bench_step` on such a
-build: an arm64 Linux container on the build host, which is not the target.
+build, and :meth:`jaxility.FunctionBuild.run_steps` steps it sample by sample
+for parity against the host build: an arm64 Linux container on the build
+host, which is not the target.
 
 The tests that need Docker and the image skip without them; nothing is
 downloaded.
@@ -28,7 +30,7 @@ import pytest
 from jaxility import build_function
 from jaxility.bench import bench_step
 from jaxility.builder_cross import verify_toolchain_installed
-from jaxility.errors import ToolchainError
+from jaxility.errors import TargetError, ToolchainError
 from jaxility.targets import PI5
 
 IMAGE = "jaxility-cross-aarch64"
@@ -144,3 +146,56 @@ def test_a_pi5_build_is_timed_in_the_image_and_says_where(
         for d in ("bench_a", "bench_h")
     ]
     np.testing.assert_allclose(ends[0], ends[1], rtol=1e-12, atol=1e-12)
+
+
+def _speed_pi() -> object:
+    from jaxility import lowering
+
+    jaxonomy = pytest.importorskip("jaxonomy")
+    pid = jaxonomy.library.PIDController2DOF(
+        kp=0.05, ki=0.5, kd=0.0, dt=1e-3, output_min=-12.0, output_max=12.0,
+        anti_windup_method="back_calc", anti_windup_gain=0.1, name="speed_pi",
+    )  # fmt: skip
+    return lowering.discrete_step(pid, input_shapes=((), ()))
+
+
+@pytest.mark.unit
+@needs_image
+def test_a_pi5_build_is_stepped_in_the_image_as_the_host_build_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    step = _speed_pi()
+    # a rise to 44 rad/s against 40, then a drop that saturates the output
+    speed = [44.3 * (1.0 - np.exp(-k / 500.0)) for k in range(1500)]
+    speed += [-400.0] * 300
+    inputs = [(40.0, y) for y in speed]
+    monkeypatch.setenv("JAXILITY_TOOLCHAIN_IMAGE", IMAGE)
+    arm = build_function(step, name="speed_pi", target="pi5", out_dir=tmp_path / "a")
+    host = build_function(step, name="speed_pi", target="host", out_dir=tmp_path / "h")
+    states, (volts,) = arm.run_steps(
+        step.initial_state, inputs, work_dir=tmp_path / "run"
+    )
+    host_states, (host_volts,) = host.run_steps(step.initial_state, inputs)
+
+    assert states.shape == host_states.shape == (len(inputs) + 1, 3)
+    assert volts.shape == host_volts.shape == (len(inputs),)
+    np.testing.assert_array_equal(states[0], step.initial_state)
+    # the cross-built bytes give the host build's numbers, step by step
+    np.testing.assert_allclose(states, host_states, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(volts, host_volts, rtol=1e-12, atol=1e-12)
+    assert volts.max() == 12.0  # the output limit was reached
+    # the program ran from the build's own shared object
+    assert (tmp_path / "run" / "speed_pi_steps.c").is_file()
+    assert arm.artifact_path.suffix == ".so"
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("arm-none-eabi-gcc") is None, reason="no Arm GCC")
+def test_a_bare_metal_build_is_not_stepped_here(tmp_path: Path) -> None:
+    build = build_function(
+        _pi, in_shapes=((), ()), name="pi_step", target="cortex-m4", out_dir=tmp_path
+    )
+    with pytest.raises(TargetError) as info:
+        build.run_steps(0.0, [1.0, 2.0])
+    assert "cortex-m4" in str(info.value)
+    assert "JAXILITY_TOOLCHAIN_IMAGE" in str(info.value)

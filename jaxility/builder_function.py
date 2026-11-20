@@ -207,6 +207,38 @@ class FunctionBuild:
             fn=casadi.external(self.function.name, str(self.artifact_path)),
         )
 
+    def run_steps(
+        self,
+        initial_state: Any,
+        inputs: Sequence[Any] | np.ndarray,
+        *,
+        work_dir: Path | str | None = None,
+        timeout_s: float = 120.0,
+    ) -> tuple[np.ndarray, list[np.ndarray]]:
+        """Step the built C over ``inputs``, the state fed back.
+
+        A host build steps through :meth:`load` (:meth:`HostFunction.run_steps`).
+        A Cortex-A build whose compiler runs from a local toolchain image
+        (``JAXILITY_TOOLCHAIN_IMAGE``) steps in that image
+        (:func:`jaxility.stepping.run_steps_in_image`): the same bytes on an
+        arm64 Linux container on this machine, not the target. Either way
+        the result is the states visited and each output stacked over the
+        samples; ``work_dir`` keeps the image run's program and files.
+
+        Raises
+        ------
+        TargetError
+            A build for a target that only runs there (a bare-metal object,
+            or a Cortex-A build with its compiler on ``PATH``).
+        """
+        if is_host(self.target):
+            return self.load().run_steps(initial_state, inputs)
+        from .stepping import run_steps_in_image
+
+        return run_steps_in_image(
+            self, initial_state, inputs, work_dir=work_dir, timeout_s=timeout_s
+        )
+
 
 def _host_library_name(name: str) -> str:
     """The host library's file name: ``lib<name>.dylib`` or ``lib<name>.so``."""

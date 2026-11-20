@@ -335,7 +335,8 @@ exercise the test. Option (b) is the recommended path; the Tier-B tests
 light up automatically wherever the toolchain + acados source are
 present. A lowered function (`build_function`, `build_fixed_point`) does
 build there from a local image of the pinned compiler
-(`JAXILITY_TOOLCHAIN_IMAGE`), and `bench_step` times it in that image; an
+(`JAXILITY_TOOLCHAIN_IMAGE`), `bench_step` times it in that image and
+`FunctionBuild.run_steps` steps it there for parity; an
 OCP controller (`jaxility build --target pi5`, `cross_build_for_target`)
 does not take that route, since it links acados, blasfeo and hpipm
 cross-built for aarch64 (`scripts/cross_build_attested_pi5.sh` builds
