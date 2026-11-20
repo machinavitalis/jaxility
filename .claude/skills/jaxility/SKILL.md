@@ -166,7 +166,13 @@ its outputs (the build's), then `doStep` to the next. The recipient needs no
 Python. By
 default it holds only `modelDescription.xml` and the binary; `sources=True`
 adds the C. A stateless law has no period: pass `period_s`. A continuous
-jaxonomy model is refused: discretise it first.
+jaxonomy plant is integrated at the step you state:
+`export_fmu(plant, "fmu", input_shapes=((),), step_s=1e-3, method="rk4")`
+(the step is the FMU's period; `"euler"` is the other method). Its parity
+against the engine's own run over `parity_steps` steps with
+`parity_inputs` held is `fmu.parity` and `fmu/parity.json`; a step that
+does not hold the plant within `tolerance` (`1e-6` absolute by default) is
+refused naming one that does.
 
 For a host build, `jaxility.testing.validate_translation(bundle, f, cf,
 source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`

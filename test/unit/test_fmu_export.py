@@ -11,8 +11,8 @@ in closed loop against the motor, and the cartpole's LQR under FMPy's stock
 host ``float64`` parity row the firmware host package uses (both match
 exactly). The default FMU's members are listed: no source, no model document,
 no Python. With ``sources=True`` the C is there, and a binary rebuilt from it
-runs the same steps. A continuous model is refused with the reason to
-discretise it first.
+runs the same steps. A continuous plant, integrated at a fixed step, is
+``test_fmu_plant.py``'s.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import numpy as np
 import pytest
 
 from jaxility import build_function
-from jaxility.errors import CoverageError, TargetError
+from jaxility.errors import TargetError
 from jaxility.fmu import export_fmu
 from jaxility.lowering import discrete_step
 from jaxility.manifest.verify import verify_cli
@@ -382,17 +382,6 @@ def test_same_build_inputs_give_the_same_fmu_bytes(speed, tmp_path: Path) -> Non
     assert fmu.path.read_bytes() == speed.fmu.path.read_bytes()
     assert fmu.manifest.content_hash() == speed.fmu.manifest.content_hash()
     assert str(tmp_path).encode() not in fmu.path.read_bytes()
-
-
-def test_continuous_model_is_refused_with_the_reason_to_discretise_first(
-    tmp_path: Path,
-) -> None:
-    plant = cartpole_lqr.plant(cartpole_lqr.UPRIGHT)
-    with pytest.raises(CoverageError) as caught:
-        export_fmu(plant, tmp_path / "plant", input_shapes=((1,),))
-    message = str(caught.value)
-    assert "continuous state" in message and "discretise" in message
-    assert not list((tmp_path / "plant").glob("**/*.fmu"))
 
 
 def test_a_discrete_jaxonomy_system_exports_in_one_call(tmp_path: Path) -> None:

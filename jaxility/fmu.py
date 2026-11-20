@@ -33,6 +33,16 @@ inputs gets those of the inputs set before. A step that is not a whole number
 of periods, or a ``doStep`` out of sequence, is refused with the reason
 logged.
 
+A continuous-time plant (a jaxonomy system with continuous state) is
+integrated at a fixed step, stated: the method (``"rk4"`` or ``"euler"``)
+and the step, which is the FMU's period
+(:func:`~jaxility.lowering.integrated_step`). Before the FMU is written, the
+build's own C is run against the engine's run of the plant (its own solver,
+``rtol`` ``1e-10``, ``atol`` ``1e-12``) over a stated number of steps with
+the inputs held; the figures are the export's :class:`PlantParity`
+(``parity.json`` beside the manifest). A step that does not hold the plant
+within the tolerance is refused, naming a step that does.
+
 ``out_dir`` gets ``<name>.fmu`` and the FMU's ``manifest.json``: its artifact
 is the ``.fmu`` (its BLAKE3), its source handle the step build's manifest
 hash, so ``jaxility verify manifest.json --artifact <name>.fmu`` checks the
@@ -43,6 +53,7 @@ do is in ``KNOWN_GAPS.md`` ("FMU export").
 from __future__ import annotations
 
 import io
+import json
 import math
 import re
 import subprocess
@@ -51,14 +62,15 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import quoteattr
 
 import blake3
+import numpy as np
 
-from .errors import TargetError, ToolchainError
+from .errors import EquivalenceError, TargetError, ToolchainError
 
 FMI_VERSION = "2.0"
 WRAPPER_C = "fmi2_wrapper.c"
@@ -79,6 +91,50 @@ class FmuVariable:
     output, held between steps) or ``"tunable"`` (a parameter)."""
     start: float | None
     unit: str | None
+
+
+ENGINE_RTOL, ENGINE_ATOL = 1e-10, 1e-12
+"""The engine's solver tolerances for the run a plant's FMU is checked against."""
+_FINER = (2, 4, 5, 8, 10, 16, 20, 25, 40, 50, 100, 200, 250, 500, 1000)
+"""Divisors of a refused step tried, coarsest first, for the step to name."""
+
+
+@dataclass(frozen=True)
+class OutputParity:
+    """One output of a plant's FMU against the engine's run."""
+
+    name: str
+    max_abs_error: float
+    tolerance: float
+    passed: bool
+
+
+@dataclass(frozen=True)
+class PlantParity:
+    """A continuous plant's integrated step against the engine's own run.
+
+    The candidate is the FMU's binary's C (the step build's host library),
+    stepped ``steps`` times from the plant's initial state with ``inputs``
+    held; the reference is ``jaxonomy.simulate`` of the plant over the same
+    span, read at each step (the engine's own solver at ``engine_rtol`` /
+    ``engine_atol``, its dense output on a fixed grid).
+    """
+
+    method: str
+    step_s: float
+    steps: int
+    inputs: tuple[tuple[float, ...], ...]
+    """Each input port's held value, flattened."""
+    engine_rtol: float
+    engine_atol: float
+    outputs: tuple[OutputParity, ...]
+    passed: bool
+
+    def to_json(self) -> dict[str, Any]:
+        """The report as JSON-ready data (``parity.json``)."""
+        doc = asdict(self)
+        doc["kind"] = "jaxility.fmu_parity"
+        return doc
 
 
 @dataclass(frozen=True)
@@ -103,6 +159,8 @@ class FmuExport:
     manifest_path: Path
     build: Any
     """The :class:`~jaxility.FunctionBuild` whose C the binary is."""
+    parity: PlantParity | None = None
+    """For a continuous plant: its integration against the engine's run."""
 
 
 def _platform() -> tuple[str, str]:
@@ -117,7 +175,57 @@ def _platform() -> tuple[str, str]:
     )
 
 
-def _step_build(source: Any, out: Path, input_shapes: Any, name: str | None) -> Any:
+def _continuous(system: Any, input_shapes: Sequence[Sequence[int]]) -> bool:
+    """Whether a jaxonomy system holds continuous state."""
+    from contextlib import ExitStack
+
+    import jax.numpy as jnp
+    from jax.flatten_util import ravel_pytree
+
+    if len(input_shapes) != len(system.input_ports):
+        return False  # discrete_step names the mismatch
+    with ExitStack() as stack:
+        for port, shape in zip(system.input_ports, input_shapes):
+            stack.enter_context(port.fixed(jnp.zeros(tuple(shape))))
+        ctx = system.create_context()
+    return bool(ravel_pytree(ctx.continuous_state)[0].size)
+
+
+def _plant_step(
+    system: Any,
+    input_shapes: Sequence[Sequence[int]],
+    step_s: float | None,
+    period_s: float | None,
+    method: str,
+) -> Any:
+    """A continuous plant integrated at the step the caller states."""
+    from .lowering import integrated_step
+
+    if step_s is not None and period_s is not None and step_s != period_s:
+        raise TargetError(
+            f"a plant's FMU steps at its integration step: step_s={step_s!r} and "
+            f"period_s={period_s!r} differ (a master may still communicate every "
+            "whole number of steps)"
+        )
+    step = step_s if step_s is not None else period_s
+    if step is None:
+        name = getattr(system, "name", type(system).__name__)
+        raise TargetError(
+            f"{name!r} is a continuous plant with no sample time of its own: its "
+            "FMU integrates it at a fixed step, so state the step (step_s=..., in "
+            "seconds) and the method (method='rk4' or 'euler')"
+        )
+    shapes = tuple(tuple(int(n) for n in s) for s in input_shapes)
+    return integrated_step(system, input_shapes=shapes, step_s=step, method=method)
+
+
+def _step_build(
+    source: Any,
+    out: Path,
+    input_shapes: Any,
+    name: str | None,
+    plant: tuple[float | None, float | None, str],
+) -> Any:
     """A host build of a step, from a build, a step or a jaxonomy system."""
     from .builder_function import FunctionBuild, build_function
     from .lowering import DiscreteStep, discrete_step
@@ -139,10 +247,182 @@ def _step_build(source: Any, out: Path, input_shapes: Any, name: str | None) -> 
             )
         if input_shapes is None:
             raise TargetError("export_fmu needs input_shapes for a jaxonomy system")
-        # A continuous model is refused here with discrete_step's reason.
-        source = discrete_step(source, input_shapes=tuple(input_shapes))
+        if _continuous(source, input_shapes):
+            source = _plant_step(source, input_shapes, *plant)
+        else:
+            source = discrete_step(source, input_shapes=tuple(input_shapes))
     return build_function(
         source, target="host", out_dir=out / "build", name=name or "step"
+    )
+
+
+def _engine_outputs(step: Any, inputs: Sequence[Any], steps: int) -> list[np.ndarray]:
+    """The engine's run of the plant: each output port at ``k * period``."""
+    import logging
+    from contextlib import ExitStack
+
+    import jaxonomy
+    from jaxonomy.simulation import ResultsMode, ResultsOptions
+
+    system, h = step.system, float(step.period)
+    ports = list(system.output_ports)
+    engine_log = logging.getLogger("jaxonomy")
+    level = engine_log.level
+    engine_log.setLevel(max(level, logging.WARNING))
+    try:
+        with ExitStack() as stack:
+            for port, value in zip(system.input_ports, inputs):
+                stack.enter_context(port.fixed(value))
+            result = jaxonomy.simulate(
+                system,
+                step.context,
+                (float(step.context.time), float(step.context.time) + steps * h),
+                options=jaxonomy.SimulatorOptions(rtol=ENGINE_RTOL, atol=ENGINE_ATOL),
+                results_options=ResultsOptions(
+                    mode=ResultsMode.fixed_interval, fixed_results_interval=h
+                ),
+                recorded_signals={f"y{k}": port for k, port in enumerate(ports)},
+            )
+    except (ValueError, TypeError) as exc:
+        raise TargetError(
+            f"the engine cannot run the plant on a grid of {h!r} s for its parity "
+            f"check ({exc}); state a step that is a whole number of nanoseconds"
+        ) from exc
+    finally:
+        engine_log.setLevel(level)
+    return [
+        np.asarray(result.outputs[f"y{k}"], dtype=np.float64)[:steps].reshape(steps, -1)
+        for k in range(len(ports))
+    ]
+
+
+def _errors(
+    engine: Sequence[np.ndarray], candidate: Sequence[np.ndarray]
+) -> list[float]:
+    return [
+        float(np.max(np.abs(np.asarray(c).reshape(e.shape) - e))) if e.size else 0.0
+        for e, c in zip(engine, candidate)
+    ]
+
+
+def _finer_step(
+    step: Any,
+    method: str,
+    inputs: Sequence[Any],
+    steps: int,
+    engine: Sequence[np.ndarray],
+    tolerance: float,
+    start: int = 2,
+) -> tuple[float, float] | None:
+    """The coarsest step ``period / k`` (``k >= start``) whose integration with
+    ``method`` holds the plant: ``(step_s, worst error)``, run in JAX and read
+    at the original step's instants."""
+    import jax
+    import jax.numpy as jnp
+
+    from .lowering import integrated_step
+
+    system, h = step.system, float(step.period)
+    shapes = tuple(tuple(s) for s in step.in_shapes[1:])
+    held = tuple(jnp.asarray(v) for v in inputs)
+    for k in (1, *_FINER):
+        if k < start:
+            continue
+        finer = h / k
+        if abs(finer * 1e9 - round(finer * 1e9)) > 1e-6 or steps * k > 2_000_000:
+            continue
+        trial = integrated_step(
+            system,
+            input_shapes=shapes,
+            step_s=finer,
+            method=method,
+            context=step.context,
+        )
+
+        def body(x: Any, _: Any, trial: Any = trial) -> tuple[Any, Any]:
+            out = trial.fn(x, *held)
+            return out[0], tuple(jnp.ravel(y) for y in out[1:])
+
+        _, ys = jax.lax.scan(
+            jax.jit(body), jnp.asarray(trial.initial_state), None, length=steps * k
+        )
+        worst = max(_errors(engine, [np.asarray(y)[::k] for y in ys]), default=0.0)
+        if worst <= tolerance:
+            return finer, worst
+    return None
+
+
+def _plant_parity(
+    step: Any,
+    build: Any,
+    names: Sequence[str],
+    *,
+    steps: int,
+    inputs: Sequence[Any] | None,
+    tolerance: float,
+) -> PlantParity:
+    """The build's C against the engine's run; refused when it does not hold."""
+    import jax.numpy as jnp
+
+    shapes = [tuple(s) for s in step.in_shapes[1:]]
+    if steps < 1:
+        raise TargetError(f"parity_steps must be at least 1; got {steps}")
+    given = list(inputs) if inputs is not None else [np.zeros(s) for s in shapes]
+    if len(given) != len(shapes):
+        raise TargetError(
+            f"parity_inputs gives {len(given)} values for {len(shapes)} input ports"
+        )
+    held = [
+        jnp.asarray(np.asarray(v, dtype=np.float64).reshape(s))
+        for v, s in zip(given, shapes)
+    ]
+    engine = _engine_outputs(step, held, steps)
+    sample = tuple(np.asarray(v) for v in held)
+    _, outs = build.load().run_steps(step.initial_state, [sample] * steps)
+    errors = _errors(engine, outs)
+    results = tuple(
+        OutputParity(
+            name=n, max_abs_error=e, tolerance=tolerance, passed=e <= tolerance
+        )
+        for n, e in zip(names, errors)
+    )
+    parity = PlantParity(
+        method=step.method,
+        step_s=float(step.period),
+        steps=steps,
+        inputs=tuple(tuple(float(x) for x in np.ravel(v)) for v in sample),
+        engine_rtol=ENGINE_RTOL,
+        engine_atol=ENGINE_ATOL,
+        outputs=results,
+        passed=all(r.passed for r in results),
+    )
+    if parity.passed:
+        return parity
+    worst = max(results, key=lambda r: r.max_abs_error)
+    h = parity.step_s
+    finer = _finer_step(step, step.method, held, steps, engine, tolerance)
+    if finer is not None:
+        hint = (
+            f"a step of {finer[0]!r} s holds it ({finer[1]:.3g}): export with "
+            f"step_s={finer[0]!r}"
+        )
+    else:
+        hint = f"no step down to {h / _FINER[-1]!r} s holds it with {step.method}"
+        other = (
+            _finer_step(step, "rk4", held, steps, engine, tolerance, start=1)
+            if step.method != "rk4"
+            else None
+        )
+        if other is not None:
+            hint += (
+                f"; with rk4 a step of {other[0]!r} s does ({other[1]:.3g}): "
+                f"export with method='rk4', step_s={other[0]!r}"
+            )
+    raise EquivalenceError(
+        f"{getattr(step.system, 'name', 'the plant')!r} integrated with "
+        f"{step.method} at a fixed step of {h!r} s is {worst.max_abs_error:.3g} off "
+        f"the engine's run on output {worst.name!r} (tolerance {tolerance:g}, "
+        f"{steps} steps); {hint}"
     )
 
 
@@ -220,7 +500,20 @@ def _variables(
     return tuple(found)
 
 
-def _guid(ctl: Any, variables: Sequence[FmuVariable]) -> str:
+def _integration(step: Any) -> str | None:
+    """How a plant's FMU integrates it, in words; ``None`` for a discrete step."""
+    method = getattr(step, "method", None)
+    if method is None:
+        return None
+    label = {"rk4": "classic fourth-order Runge-Kutta", "euler": "explicit Euler"}
+    return (
+        f"A continuous-time plant integrated with {method} "
+        f"({label.get(method, method)}) at a fixed step of {step.period!r} s, "
+        "the inputs held over each step."
+    )
+
+
+def _guid(ctl: Any, variables: Sequence[FmuVariable], step: Any = None) -> str:
     """A GUID from what the binary computes and its interface: the same build
     gives the same GUID, a changed one (or another jaxility) a new GUID."""
     from . import __version__
@@ -228,6 +521,8 @@ def _guid(ctl: Any, variables: Sequence[FmuVariable]) -> str:
     digest = blake3.blake3(__version__.encode())
     digest.update(ctl.c_source)
     digest.update(repr((ctl.period_s, ctl.initial_state)).encode())
+    if _integration(step) is not None:
+        digest.update(str(_integration(step)).encode())
     for v in variables:
         digest.update(repr((v.name, v.causality, v.start, v.unit)).encode())
     h = digest.hexdigest()[:32]
@@ -239,6 +534,7 @@ def _model_description(
     variables: Sequence[FmuVariable],
     guid: str,
     source_files: Sequence[str],
+    description: str | None = None,
 ) -> str:
     from . import __version__
 
@@ -247,6 +543,7 @@ def _model_description(
         "<fmiModelDescription",
         f'  fmiVersion="{FMI_VERSION}"',
         f"  modelName={quoteattr(ctl.name)}",
+        *([f"  description={quoteattr(description)}"] if description else []),
         f'  guid="{guid}"',
         f'  generationTool="Jaxility {__version__}"',
         '  variableNamingConvention="structured"',
@@ -814,6 +1111,11 @@ def export_fmu(
     input_shapes: Sequence[Sequence[int]] | None = None,
     build_timestamp_utc: int | None = None,
     timeout_s: float = 120.0,
+    step_s: float | None = None,
+    method: str = "rk4",
+    tolerance: float = 1e-6,
+    parity_steps: int = 1000,
+    parity_inputs: Sequence[Any] | None = None,
 ) -> FmuExport:
     """Write an FMI 2.0 co-simulation FMU of a built step, and its manifest.
 
@@ -821,9 +1123,11 @@ def export_fmu(
     ----
     source
         A :func:`jaxility.build_function` host build of a
-        :func:`~jaxility.lowering.discrete_step`; or the
-        :class:`~jaxility.lowering.DiscreteStep`, or a jaxonomy system (then
-        ``input_shapes``), built here for the host into ``out_dir/build``.
+        :func:`~jaxility.lowering.discrete_step` or an
+        :func:`~jaxility.lowering.integrated_step`; or the step itself, or a
+        jaxonomy system (then ``input_shapes``), built here for the host into
+        ``out_dir/build``. A system with continuous state is a plant, and is
+        integrated at ``step_s`` with ``method``.
     out_dir
         An empty (or new) directory: it gets ``<name>.fmu`` and
         ``manifest.json``.
@@ -844,6 +1148,16 @@ def export_fmu(
         The manifest's timestamp (outside its content hash).
     timeout_s
         Compiler timeout.
+    step_s, method
+        For a continuous plant: the fixed integration step in seconds (a
+        whole number of nanoseconds; ``period_s`` may give it instead) and
+        the method, ``"rk4"`` (default) or ``"euler"``. The step is the FMU's
+        period. A plant has no sample time of its own, so one of them is
+        required.
+    tolerance, parity_steps, parity_inputs
+        For a continuous plant: the absolute bound on each output's error
+        against the engine's run, the steps compared (default 1000), and each
+        input port's held value (default zero).
 
     Returns
     -------
@@ -855,8 +1169,11 @@ def export_fmu(
         ``source`` is not a step or a host build of one; ``out_dir`` is not
         empty; names repeat or are not C identifiers; there is no period.
     CoverageError
-        A jaxonomy system that does not become a step function: one with
-        continuous state is refused with the reason (discretise it first).
+        A jaxonomy system that does not become a step function, each block
+        named: a plant with discrete state, a reset or a mode, or a clock.
+    EquivalenceError
+        A plant that its step does not hold within ``tolerance``, naming a
+        step that does.
     ToolchainError
         The host compiler is missing or the compile fails.
     """
@@ -867,8 +1184,10 @@ def export_fmu(
     out = Path(out_dir)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise TargetError(f"{out} is not an empty directory")
+    from .lowering import IntegratedStep
+
     folder, suffix = _platform()
-    build = _step_build(source, out, input_shapes, name)
+    build = _step_build(source, out, input_shapes, name, (step_s, period_s, method))
     step = build.source
     if step is None:
         raise TargetError(
@@ -891,7 +1210,22 @@ def export_fmu(
         period_s=period_s,
     )
     variables = _variables(ctl, step, build.function.output_shapes[1:])
-    guid = _guid(ctl, variables)
+    parity = None
+    if isinstance(step, IntegratedStep):
+        if ctl.period_s != step.period:
+            raise TargetError(
+                f"a plant's FMU steps at its integration step ({step.period!r} s), "
+                f"not period_s={period_s!r}"
+            )
+        parity = _plant_parity(
+            step,
+            build,
+            [sig for sig, _ in ctl.outputs],
+            steps=parity_steps,
+            inputs=parity_inputs,
+            tolerance=tolerance,
+        )
+    guid = _guid(ctl, variables, step)
     compiled = {
         f"{ctl.kernel}.c": ctl.c_source,
         f"{ctl.name}_api.c": _api_source(ctl).encode(),
@@ -906,7 +1240,7 @@ def export_fmu(
     listed = sorted(rel for rel in compiled if rel.endswith(".c")) if sources else []
     members = {
         "modelDescription.xml": _model_description(
-            ctl, variables, guid, listed
+            ctl, variables, guid, listed, _integration(step)
         ).encode(),
         f"binaries/{folder}/{ctl.name}{suffix}": binary,
     }
@@ -930,6 +1264,10 @@ def export_fmu(
     )
     manifest_path = out / "manifest.json"
     manifest_path.write_text(manifest.model_dump_json(indent=2) + "\n")
+    if parity is not None:
+        (out / "parity.json").write_text(
+            json.dumps(parity.to_json(), indent=2, sort_keys=True) + "\n"
+        )
     return FmuExport(
         path=path,
         name=ctl.name,
@@ -941,7 +1279,8 @@ def export_fmu(
         manifest=manifest,
         manifest_path=manifest_path,
         build=build,
+        parity=parity,
     )
 
 
-__all__ = ["FmuExport", "FmuVariable", "export_fmu"]
+__all__ = ["FmuExport", "FmuVariable", "OutputParity", "PlantParity", "export_fmu"]

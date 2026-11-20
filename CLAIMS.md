@@ -237,8 +237,18 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   Python or internal block name; with `sources=True` the C is there and a
   binary rebuilt from it runs the same steps. The same build gives the same
   FMU bytes; its manifest's artifact is the `.fmu`, which `jaxility verify
-  --artifact` checks. A continuous model is refused (see `KNOWN_GAPS.md`,
-  "FMU export"). Evidence: `test/unit/test_fmu_export.py`.
+  --artifact` checks. Evidence: `test/unit/test_fmu_export.py`.
+- **A continuous plant as an FMU, its integration stated**
+  (`export_fmu(plant, step_s=..., method=...)`,
+  `jaxility.lowering.integrated_step`, `PlantParity`). A mass-spring-damper
+  drawn in blocks, integrated with RK4 at a fixed 10 ms step, becomes an FMU
+  whose `modelDescription.xml` states the method and step; its parity against
+  the engine's own run (rtol `1e-10`) over 1,000 steps with the force held,
+  about `1e-10` m, is the export's report, and FMPy's run of it is within
+  `1e-6` of the engine. A step that cannot hold the plant within the
+  tolerance is refused naming one that does (`0.0625 s` for a refused
+  `0.25 s`); a plant given no step, or with a sampled block, is refused by
+  name. Evidence: `test/unit/test_fmu_plant.py`.
 - **Fixed point** (`jaxility.lowering.to_fixed_point`,
   `jaxility.build_fixed_point`). A PI with stated ranges and jaxonomy's
   saturated `PIDController2DOF` with recorded ranges run in closed loop at 16

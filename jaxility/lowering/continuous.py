@@ -23,14 +23,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.flatten_util import ravel_pytree
 
-from .discrete import _live_invars, _locator, _refuse, _StepFunction
+from .discrete import DiscreteStep, _live_invars, _locator, _refuse, _StepFunction
 
 _SECTION = "jaxonomy plants as OCP dynamics"
 
@@ -262,4 +262,145 @@ def continuous_dynamics(
         state_names=tuple(names),
         input_shapes=shapes,
         system=system,
+    )
+
+
+INTEGRATION_METHODS = ("euler", "rk4")
+"""The fixed-step methods :func:`integrated_step` integrates with."""
+
+
+@dataclass(frozen=True)
+class IntegratedStep(DiscreteStep):
+    """A continuous-time plant integrated at a fixed step, as a step function.
+
+    A :class:`~jaxility.lowering.DiscreteStep` whose ``state`` is the plant's
+    continuous state (:attr:`unravel` maps it to jaxonomy's continuous-state
+    pytree) and whose :attr:`period` is the integration step. Each call
+    takes one step of :attr:`method` with the inputs held over it, and its
+    outputs are the plant's at the state it starts from.
+    """
+
+    method: str = "rk4"
+    """``"rk4"`` (classic four-stage Runge-Kutta) or ``"euler"`` (explicit)."""
+
+    state_names: tuple[str, ...] = ()
+    """Each element of the state, as :attr:`ContinuousDynamics.state_names`."""
+
+    context: Any = field(default=None, repr=False, compare=False)
+    """The context the plant's parameters and initial state come from."""
+
+
+def integrated_step(
+    system: Any,
+    *,
+    input_shapes: tuple[tuple[int, ...], ...],
+    step_s: float,
+    method: str = "rk4",
+    context: Any = None,
+) -> IntegratedStep:
+    """Turn a jaxonomy plant into a step function at a fixed integration step.
+
+    ``fn(state, *inputs)`` returns ``(next_state, *outputs)``::
+
+        y[n]   = g(x[n], u[n])              # the plant's output ports
+        x[n+1] = x[n] + step_s * Phi(x[n], u[n])   # one step of ``method``
+
+    with ``f(x, u)`` from :func:`continuous_dynamics` and the inputs held over
+    the step, so it is refused, naming the blocks, wherever that is: discrete
+    state, a reset or a mode, a clock. The integration is fixed and stated
+    (:attr:`IntegratedStep.method`, :attr:`IntegratedStep.period`); how far
+    it is from the engine's own run is the caller's to measure
+    (:func:`jaxility.fmu.export_fmu` does, and refuses a step that does not
+    hold).
+
+    Args
+    ----
+    system
+        A jaxonomy plant, as for :func:`continuous_dynamics`. Its output
+        ports are the step's outputs.
+    input_shapes
+        The shape of each input port, in port order.
+    step_s
+        The integration step in seconds, positive.
+    method
+        One of :data:`INTEGRATION_METHODS`.
+    context
+        As for :func:`continuous_dynamics`.
+
+    Raises
+    ------
+    CoverageError
+        As :func:`continuous_dynamics`, and when an output reads the time.
+    ValueError
+        ``step_s`` is not positive or ``method`` is not one of
+        :data:`INTEGRATION_METHODS`.
+    """
+    if method not in INTEGRATION_METHODS:
+        raise ValueError(
+            f"method must be one of {INTEGRATION_METHODS}; got {method!r}."
+        )
+    h = float(step_s)
+    if not (np.isfinite(h) and h > 0.0):
+        raise ValueError(
+            f"step_s must be a positive number of seconds; got {step_s!r}."
+        )
+    shapes = tuple(tuple(int(n) for n in s) for s in input_shapes)
+    if context is None and len(shapes) == len(getattr(system, "input_ports", ())):
+        with ExitStack() as stack:
+            for port, shape in zip(system.input_ports, shapes):
+                stack.enter_context(port.fixed(jnp.zeros(shape)))
+            context = system.create_context()
+    dyn = continuous_dynamics(system, input_shapes=shapes, context=context)
+    ctx = context
+    f = dyn.fn
+    name = getattr(system, "name", type(system).__name__)
+
+    def flat(inputs: tuple[Any, ...]) -> Any:
+        parts = [jnp.ravel(jnp.asarray(v, dtype=jnp.float64)) for v in inputs]
+        return jnp.concatenate(parts) if parts else jnp.zeros(0)
+
+    def outputs_at(time: Any, x: Any, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+        c = ctx.with_time(time).with_continuous_state(dyn.unravel(x))
+        with ExitStack() as stack:
+            for port, value in zip(system.input_ports, inputs):
+                stack.enter_context(port.fixed(value))
+            values = tuple(port.eval(c) for port in system.output_ports)
+        return values
+
+    x0 = dyn.initial_state
+    zeros = tuple(jnp.zeros(s) for s in shapes)
+    closed = jax.make_jaxpr(outputs_at)(jnp.asarray(0.0), jnp.zeros(x0.shape), zeros)
+    if _live_invars(closed.jaxpr, [True] * len(closed.jaxpr.outvars))[0]:
+        raise _refuse(
+            f"{name!r} reads the time in its outputs",
+            "jaxonomy[time-varying]",
+            "a step function has no clock; feed the time in as an input port.",
+            _SECTION,
+        )
+    time0 = ctx.time
+
+    def advance(x: Any, u: Any) -> Any:
+        if method == "euler":
+            return x + h * f(x, u)
+        k1 = f(x, u)
+        k2 = f(x + (0.5 * h) * k1, u)
+        k3 = f(x + (0.5 * h) * k2, u)
+        k4 = f(x + h * k3, u)
+        return x + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+    def fn(state: Any, *inputs: Any) -> tuple[Any, ...]:
+        return (advance(state, flat(inputs)), *outputs_at(time0, state, inputs))
+
+    return IntegratedStep(
+        fn=_StepFunction(fn, cast(_StepFunction, f).locate_unsupported),
+        in_shapes=(tuple(x0.shape), *shapes),
+        initial_state=x0,
+        unravel=dyn.unravel,
+        period=h,
+        param_names=(),
+        param_values=(),
+        system=system,
+        method=method,
+        state_names=dyn.state_names,
+        context=ctx,
     )

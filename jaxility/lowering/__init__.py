@@ -14,7 +14,13 @@ from .casadi_to_acados import (
     OcpTemplateSpec,
     build_ocp,
 )
-from .continuous import ContinuousDynamics, continuous_dynamics
+from .continuous import (
+    INTEGRATION_METHODS,
+    ContinuousDynamics,
+    IntegratedStep,
+    continuous_dynamics,
+    integrated_step,
+)
 from .coverage import (
     COVERAGE_TABLE,
     CoverageEntry,
@@ -56,6 +62,8 @@ __all__ = [
     "DiscreteStep",
     "FixedPointController",
     "FixedPointReport",
+    "INTEGRATION_METHODS",
+    "IntegratedStep",
     "JAX_TO_CASADI_SCHEMA_V0",
     "OcpTemplateSpec",
     "QFormat",
@@ -71,6 +79,7 @@ __all__ = [
     "discrete_step",
     "find_unsupported",
     "generate_dynamics",
+    "integrated_step",
     "lookup",
     "propose_word_lengths",
     "to_fixed_point",

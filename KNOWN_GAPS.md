@@ -508,12 +508,23 @@ is built for the build host (`darwin64` or `linux64`) with its compiler; only
 the macOS one has been built and run (the Linux path is not exercised). An
 FMU for another platform or an Arm target is not built, and a build for a
 target other than the host is refused. It takes `build_function` builds of a
-`discrete_step` (Real scalars and vectors; a fixed-point or an OCP controller
-is not exported) and a continuous model only once discretised. The
+`discrete_step` or an `integrated_step` (Real scalars and vectors; a
+fixed-point or an OCP controller is not exported). The
 communication step is a whole number of the step's period (the inputs held
 over it); a master cannot save or restore its state (`canGetAndSetFMUstate`
 is false) or ask for directional derivatives, and a parameter's unit is not
-carried. Run-only means no source and no model document: the machine code
+carried.
+
+A continuous plant is integrated at one fixed step with an explicit method
+(`rk4` or `euler`), the inputs held over each step: no implicit or variable
+step, so a stiff plant needs a small step, and nothing is located between
+steps (a reset, a mode or a sampled block is refused by name, as
+`continuous_dynamics` refuses them). The step is the caller's to state, a
+whole number of nanoseconds: a plant has no sample time of its own. Its
+parity is measured against the engine's run over one input held constant
+(zero by default) from the model's initial state, not over the master's
+inputs; a step found to hold it is searched among divisors of the refused
+step, down to a thousandth, by the step's JAX run rather than its C. Run-only means no source and no model document: the machine code
 still holds the controller's constants, and a disassembler reads it; the FMU
 is not encrypted or obfuscated.
 

@@ -48,8 +48,14 @@ live in commits, not here.
   is the build's own C, compiled for this host, with its fixed communication
   step and its variables' causality, variability, units and start values; it
   holds no source, model document or Python unless `sources=True`. Its
-  `manifest.json` attests the `.fmu` and chains to the build's manifest. A
-  continuous model is refused with the reason to discretise it first.
+  `manifest.json` attests the `.fmu` and chains to the build's manifest.
+- **A continuous plant as an FMU** (`export_fmu(plant, step_s=,
+  method=)`, `jaxility.lowering.integrated_step`, `IntegratedStep`,
+  `jaxility.fmu.PlantParity`). A jaxonomy plant is integrated at a fixed
+  step with RK4 or explicit Euler, stated in `modelDescription.xml`; its
+  parity against the engine's own run is the export's report
+  (`fmu.parity`, `parity.json`), and a step that does not hold the plant
+  within `tolerance` is refused naming one that does.
 
 ### HIL and live tuning
 
