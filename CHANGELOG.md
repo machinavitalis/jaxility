@@ -223,6 +223,10 @@ live in commits, not here.
 
 ### Changed
 
+- **A plant's refused blocks are rows** (`continuous_dynamics`). A refusal
+  for discrete state, a reset or a mode carries one `UnsupportedOp` per
+  block in `CoverageError.unsupported`, its `block` the name path, as
+  `translate`'s refusals do; it carried none before.
 - **A sampled block in a plant is refused** (`continuous_dynamics`). A
   block with a periodic update and no state of its own (jaxonomy's
   `ZeroOrderHold`) is named under `jaxonomy[discrete-state]`; `f(x, u)`

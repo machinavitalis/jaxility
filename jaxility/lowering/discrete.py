@@ -145,13 +145,26 @@ def _refuse(
     op: str,
     suggestion: str,
     section: str = "jaxonomy systems as step functions",
+    blocks: tuple[str, ...] = (),
 ) -> CoverageError:
+    """A refusal; ``blocks`` (name paths) become its ``unsupported`` rows, one
+    per block, so a caller can mark each block without reading the message."""
+    from .jax_to_casadi import UnsupportedOp
+
+    hint = suggestion + f" See KNOWN_GAPS.md, '{section}'."
+    rows = tuple(
+        UnsupportedOp(
+            primitive=op, op=op, source=None, message=message, suggestion=hint, block=b
+        )
+        for b in blocks
+    )
     return CoverageError(
         message,
         op=op,
         dtype="float64",
         target_family="host",
-        suggestion=suggestion + f" See KNOWN_GAPS.md, '{section}'.",
+        suggestion=hint,
+        unsupported=rows,
     )
 
 

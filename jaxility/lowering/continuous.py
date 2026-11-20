@@ -159,6 +159,7 @@ def continuous_dynamics(
             "are what the template replaces), or model them in continuous "
             "time.",
             _SECTION,
+            tuple(discrete),
         )
     switching = [
         leaf.name_path_str
@@ -177,6 +178,7 @@ def continuous_dynamics(
             "remove the reset, the limits or the mode from the plant, or "
             "smooth them with a named sharpness factor.",
             _SECTION,
+            tuple(switching),
         )
 
     sizes = [int(np.prod(s, dtype=np.int64)) for s in shapes]

@@ -212,6 +212,10 @@ def test_what_is_not_a_continuous_plant_is_refused_by_name(make, shapes, op, nam
     assert "jaxonomy plants as OCP dynamics" in excinfo.value.suggestion
     if named is not None:
         assert named in str(excinfo.value)
+    if op in ("jaxonomy[discrete-state]", "jaxonomy[zero-crossing]"):
+        # each refused block is a row of its own, as translate's are
+        rows = excinfo.value.unsupported
+        assert [(r.op, r.block) for r in rows] == [(op, named)]
 
 
 class _Switching(jaxonomy.framework.LeafSystem):
