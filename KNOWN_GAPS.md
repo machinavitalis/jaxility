@@ -526,7 +526,9 @@ steps (a reset, a mode or a sampled block is refused by name, as
 whole number of nanoseconds: a plant has no sample time of its own. Its
 parity is measured against the engine's run over one input held constant
 (zero by default) from the model's initial state, not over the master's
-inputs; a step found to hold it is searched among divisors of the refused
+inputs, each output bound by an absolute tolerance plus one relative to its
+peak over the run (so an unstable plant held for long enough passes on its
+digits, not on its distance from the engine); a step found to hold it is searched among divisors of the refused
 step, down to a thousandth, by the step's JAX run rather than its C. Run-only means no source and no model document: the machine code
 still holds the controller's constants, and a disassembler reads it; the FMU
 is not encrypted or obfuscated.

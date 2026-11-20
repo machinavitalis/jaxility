@@ -171,8 +171,8 @@ jaxonomy plant is integrated at the step you state:
 (the step is the FMU's period; `"euler"` is the other method). Its parity
 against the engine's own run over `parity_steps` steps with
 `parity_inputs` held is `fmu.parity` and `fmu/parity.json`; a step that
-does not hold the plant within `tolerance` (`1e-6` absolute by default) is
-refused naming one that does. Each port's unit comes from the model.
+does not hold the plant within `tolerance` plus `rel_tolerance` of each
+output's peak (`1e-6` each by default) is refused naming one that does. Each port's unit comes from the model.
 
 For a host build, `jaxility.testing.validate_translation(bundle, f, cf,
 source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`

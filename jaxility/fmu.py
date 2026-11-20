@@ -106,6 +106,13 @@ class OutputParity:
     name: str
     max_abs_error: float
     tolerance: float
+    """The absolute part of the bound."""
+    rel_tolerance: float
+    """The part of the bound relative to the engine's peak."""
+    peak: float
+    """The largest magnitude of the output over the engine's run."""
+    bound: float
+    """``tolerance + rel_tolerance * peak``."""
     passed: bool
 
 
@@ -305,13 +312,20 @@ def _errors(
     ]
 
 
+def _bounds(engine: Sequence[np.ndarray], tolerance: float, rel: float) -> list[float]:
+    """Each output's bound: absolute, plus relative to its peak over the run (a
+    plant that grows, or one in large units, is held to the same digits)."""
+    peaks = [float(np.max(np.abs(e))) if e.size else 0.0 for e in engine]
+    return [tolerance + rel * peak for peak in peaks]
+
+
 def _finer_step(
     step: Any,
     method: str,
     inputs: Sequence[Any],
     steps: int,
     engine: Sequence[np.ndarray],
-    tolerance: float,
+    bounds: Sequence[float],
     start: int = 2,
 ) -> tuple[float, float] | None:
     """The coarsest step ``period / k`` (``k >= start``) whose integration with
@@ -346,9 +360,9 @@ def _finer_step(
         _, ys = jax.lax.scan(
             jax.jit(body), jnp.asarray(trial.initial_state), None, length=steps * k
         )
-        worst = max(_errors(engine, [np.asarray(y)[::k] for y in ys]), default=0.0)
-        if worst <= tolerance:
-            return finer, worst
+        errors = _errors(engine, [np.asarray(y)[::k] for y in ys])
+        if all(e <= b for e, b in zip(errors, bounds)):
+            return finer, max(errors, default=0.0)
     return None
 
 
@@ -360,6 +374,7 @@ def _plant_parity(
     steps: int,
     inputs: Sequence[Any] | None,
     tolerance: float,
+    rel_tolerance: float,
 ) -> PlantParity:
     """The build's C against the engine's run; refused when it does not hold."""
     import jax.numpy as jnp
@@ -380,11 +395,18 @@ def _plant_parity(
     sample = tuple(np.asarray(v) for v in held)
     _, outs = build.load().run_steps(step.initial_state, [sample] * steps)
     errors = _errors(engine, outs)
+    bounds = _bounds(engine, tolerance, rel_tolerance)
     results = tuple(
         OutputParity(
-            name=n, max_abs_error=e, tolerance=tolerance, passed=e <= tolerance
+            name=n,
+            max_abs_error=e,
+            tolerance=tolerance,
+            rel_tolerance=rel_tolerance,
+            peak=float(np.max(np.abs(y))) if y.size else 0.0,
+            bound=b,
+            passed=e <= b,
         )
-        for n, e in zip(names, errors)
+        for n, e, b, y in zip(names, errors, bounds, engine)
     )
     parity = PlantParity(
         method=step.method,
@@ -398,9 +420,9 @@ def _plant_parity(
     )
     if parity.passed:
         return parity
-    worst = max(results, key=lambda r: r.max_abs_error)
+    worst = max(results, key=lambda r: r.max_abs_error / r.bound)
     h = parity.step_s
-    finer = _finer_step(step, step.method, held, steps, engine, tolerance)
+    finer = _finer_step(step, step.method, held, steps, engine, bounds)
     if finer is not None:
         hint = (
             f"a step of {finer[0]!r} s holds it ({finer[1]:.3g}): export with "
@@ -409,7 +431,7 @@ def _plant_parity(
     else:
         hint = f"no step down to {h / _FINER[-1]!r} s holds it with {step.method}"
         other = (
-            _finer_step(step, "rk4", held, steps, engine, tolerance, start=1)
+            _finer_step(step, "rk4", held, steps, engine, bounds, start=1)
             if step.method != "rk4"
             else None
         )
@@ -421,8 +443,9 @@ def _plant_parity(
     raise EquivalenceError(
         f"{getattr(step.system, 'name', 'the plant')!r} integrated with "
         f"{step.method} at a fixed step of {h!r} s is {worst.max_abs_error:.3g} off "
-        f"the engine's run on output {worst.name!r} (tolerance {tolerance:g}, "
-        f"{steps} steps); {hint}"
+        f"the engine's run on output {worst.name!r} (bound {worst.bound:.3g}: "
+        f"{tolerance:g} + {rel_tolerance:g} of its peak {worst.peak:.3g}, {steps} "
+        f"steps); {hint}"
     )
 
 
@@ -1175,6 +1198,7 @@ def export_fmu(
     step_s: float | None = None,
     method: str = "rk4",
     tolerance: float = 1e-6,
+    rel_tolerance: float = 1e-6,
     parity_steps: int = 1000,
     parity_inputs: Sequence[Any] | None = None,
 ) -> FmuExport:
@@ -1215,10 +1239,11 @@ def export_fmu(
         the method, ``"rk4"`` (default) or ``"euler"``. The step is the FMU's
         period. A plant has no sample time of its own, so one of them is
         required.
-    tolerance, parity_steps, parity_inputs
-        For a continuous plant: the absolute bound on each output's error
-        against the engine's run, the steps compared (default 1000), and each
-        input port's held value (default zero).
+    tolerance, rel_tolerance, parity_steps, parity_inputs
+        For a continuous plant: each output's error against the engine's run
+        is bound by ``tolerance + rel_tolerance * peak``, its peak the largest
+        magnitude over the run (both ``1e-6`` by default); the steps compared
+        (default 1000), and each input port's held value (default zero).
 
     Returns
     -------
@@ -1233,8 +1258,8 @@ def export_fmu(
         A jaxonomy system that does not become a step function, each block
         named: a plant with discrete state, a reset or a mode, or a clock.
     EquivalenceError
-        A plant that its step does not hold within ``tolerance``, naming a
-        step that does.
+        A plant that its step does not hold within the bound, naming a step
+        that does.
     ToolchainError
         The host compiler is missing or the compile fails.
     """
@@ -1285,6 +1310,7 @@ def export_fmu(
             steps=parity_steps,
             inputs=parity_inputs,
             tolerance=tolerance,
+            rel_tolerance=rel_tolerance,
         )
     guid = _guid(ctl, variables, step)
     compiled = {

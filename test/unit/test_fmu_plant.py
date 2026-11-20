@@ -51,7 +51,7 @@ X0 = 0.1  # m: the position the mass starts from
 FORCE = 1.0  # N: the force held through the parity run
 STEP_S = 1e-2  # s: the integration step (and the FMU's period)
 STEPS = 1000
-TOLERANCE = 1e-6  # m, m/s, N: export_fmu's default bound against the engine
+TOLERANCE = 1e-6  # export_fmu's default bounds: absolute, and of the peak
 
 
 def msd(extra: Any = None) -> Any:
@@ -144,7 +144,9 @@ def test_the_plants_parity_against_the_engine_is_the_exports_report(plant) -> No
     assert parity.inputs == ((FORCE,),)
     assert [o.name for o in parity.outputs] == ["x", "v", "spring_force"]
     for out in parity.outputs:
-        assert out.passed and out.max_abs_error <= out.tolerance == TOLERANCE
+        assert out.passed and out.max_abs_error <= out.bound
+        assert (out.tolerance, out.rel_tolerance) == (TOLERANCE, TOLERANCE)
+        assert out.bound == out.tolerance + out.rel_tolerance * out.peak
     written = json.loads((plant.work / "fmu" / "parity.json").read_text())
     assert written["kind"] == "jaxility.fmu_parity"
     assert written["passed"] is True
@@ -195,7 +197,7 @@ def test_a_step_that_cannot_hold_the_plant_is_refused_naming_one_that_does(
         )
     message = str(caught.value)
     assert "rk4 at a fixed step of 0.25 s" in message
-    assert "off the engine's run" in message and "tolerance 1e-06" in message
+    assert "off the engine's run" in message and "1e-06 + 1e-06 of its peak" in message
     assert "a step of 0.0625 s holds it" in message
     assert not list((tmp_path / "coarse").glob("**/*.fmu"))
     held = export_fmu(
