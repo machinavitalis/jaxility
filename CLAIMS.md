@@ -555,6 +555,16 @@ and unknown fields are an error.
   hash and the build's target; the loop ends on the state stepping the library
   from Python reaches, and `place` takes both records. A host measurement, not
   a WCET. Evidence: `test/unit/test_step_bench.py`.
+- **A Pi 5 build of a lowered function from a local toolchain image**
+  (`JAXILITY_TOOLCHAIN_IMAGE`). With the pinned `aarch64-none-linux-gnu-gcc
+  15.2.1` only in a local image (`docker/cross-aarch64.Dockerfile`), a
+  `build_function(..., target="pi5")` compiles in it, never pulling, into an
+  AArch64 shared object whose bytes and manifest are the same from two build
+  directories; the manifest records the compiler's version and the image's
+  id. `bench_step` runs a speed PI built so in an arm64 Linux container of
+  that image, and the loop ends on the host build's state within 1e-12. A
+  container on the build host, not the Pi 5. Evidence:
+  `test/unit/test_toolchain_image.py` (skips without Docker and the image).
 - **Benchmark harness** (`jaxility.bench`, `jaxility bench cartpole
   --target pi5`). Times the bare acados solve on the target and emits a
   `BenchRecord` (min/mean/p50/p99/σ, jitter, peak RSS, `meets_1khz`)

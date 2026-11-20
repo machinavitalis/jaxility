@@ -341,6 +341,20 @@ def _toolchain(resolved: Target) -> str:
     return verify_toolchain_installed(resolved)
 
 
+def _toolchain_image(resolved: Target) -> dict[str, str]:
+    """``{"toolchain-image:<compiler>": "<image>@<id>"}`` when the target's
+    compiler runs from a local image (:mod:`jaxility.toolchain_image`)."""
+    from .toolchain_image import image_for, image_id
+
+    if is_host(resolved):
+        return {}
+    binary = resolved.toolchain.detect_command[0]
+    image = image_for(binary)
+    if image is None:
+        return {}
+    return {f"toolchain-image:{binary}": f"{image}@{image_id(image)}"}
+
+
 def build_function(
     fn: CasadiFunction | DiscreteStep | Callable[..., Any],
     *,
@@ -428,6 +442,7 @@ def build_function(
         out=out,
         versions={
             "casadi": detect_casadi_version(),
+            **_toolchain_image(resolved),
             **(report.manifest_entries() if report is not None else {}),
             **(extra_toolchain_versions or {}),
         },
@@ -506,6 +521,7 @@ def build_fixed_point(
         out=out,
         versions={
             **entries,
+            **_toolchain_image(resolved),
             **(report.manifest_entries() if report is not None else {}),
         },
         source_attestation_handle=source_attestation_handle,

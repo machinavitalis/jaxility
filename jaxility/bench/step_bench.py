@@ -253,11 +253,17 @@ def bench_step(
     holds each pass's time per step, ``solve.count`` is ``passes`` and
     ``n_cycles`` the steps timed (``passes * n_steps``).
 
+    A Cortex-A build (``target="pi5"``) whose compiler runs from a local
+    image (``JAXILITY_TOOLCHAIN_IMAGE``, :mod:`jaxility.toolchain_image`) is
+    compiled and timed in that image: an arm64 Linux container on the build
+    host, which is not the target; ``runner_label`` says so.
+
     Args
     ----
     build
         A :class:`~jaxility.FunctionBuild` for the host
-        (``build_function(..., target="host")``); no tunable build is needed.
+        (``build_function(..., target="host")``), or for a Cortex-A target
+        built from a toolchain image; no tunable build is needed.
     n_steps, passes, n_warmup
         Steps per timed loop, timed loops, untimed steps before them.
     inputs
@@ -274,13 +280,14 @@ def bench_step(
     Returns
     -------
     BenchRecord
-        ``runner_label`` ``"local"``, the build's target, its manifest hash,
-        every pass kept.
+        ``runner_label`` ``"local"`` (``"container:<image>"`` in an image),
+        the build's target, its manifest hash, every pass kept.
 
     Raises
     ------
     TargetError
-        ``build`` is not a host build of a lowered function.
+        ``build`` is not a host build of a lowered function, nor a Cortex-A
+        one with a toolchain image named.
     BenchmarkError
         A count is not positive, an input has the wrong shape or is not
         finite, or the step fails.
@@ -295,11 +302,17 @@ def bench_step(
         raise TargetError(
             f"bench_step takes a build_function result, not {type(build).__name__}"
         )
+    image = None
     if not is_host(build.target):
-        raise TargetError(
-            f"bench_step runs on the build host; a {build.target.name!r} build runs "
-            "on its target (build it with target='host' to time it here)."
-        )
+        from ..toolchain_image import ENV, image_for
+
+        image = image_for(build.target.toolchain.detect_command[0])
+        if image is None or build.artifact_path.suffix != ".so":
+            raise TargetError(
+                f"bench_step runs on the build host; a {build.target.name!r} build "
+                "runs on its target (build it with target='host' to time it here, "
+                f"or set {ENV} to time a Cortex-A build in that image)."
+            )
     counts = (("n_steps", n_steps, 1), ("passes", passes, 1), ("n_warmup", n_warmup, 0))
     for what, count, least in counts:
         if isinstance(count, bool) or not isinstance(count, int) or count < least:
@@ -363,13 +376,13 @@ def bench_step(
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(work_dir) if work_dir is not None else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
-        raw = _compile_and_run(build, source, work, timeout_s)
+        raw = _compile_and_run(build, source, work, timeout_s, image)
     record = BenchRecord.from_solve_times(
         [float(v) / n_steps for v in raw["pass_ns"]],
         robot=cf.name,
         target_family=build.target.family,
         target_name=build.target.name,
-        runner_label="local",
+        runner_label="local" if image is None else f"container:{image}",
         n_warmup=n_warmup,
         max_rss_kib=int(raw["max_rss_kib"]),
         source_manifest_hash=build.manifest.content_hash().hex(),
@@ -379,11 +392,13 @@ def bench_step(
 
 
 def _compile_and_run(
-    build: Any, source: str, work: Path, timeout_s: float
+    build: Any, source: str, work: Path, timeout_s: float, image: str | None = None
 ) -> dict[str, Any]:
+    from ..toolchain_image import in_image
+
     name = build.function.name
     cc = build.target.toolchain.detect_command[0]
-    if shutil.which(cc) is None:
+    if image is None and shutil.which(cc) is None:
         raise ToolchainError(f"host compiler {cc!r} not found on PATH")
     lib_dir = build.artifact_path.parent.resolve()
     c_path = work / f"{name}_bench.c"
@@ -397,10 +412,15 @@ def _compile_and_run(
         str(c_path),
         f"-L{lib_dir}",
         f"-l{name}",
+        "-lm",  # a Cortex-A library takes libm from the program that loads it
         f"-Wl,-rpath,{lib_dir}",
         "-o",
         str(exe),
     ]
+    run = [str(exe)]
+    if image is not None:
+        argv = in_image(image, argv, cwd=work)
+        run = in_image(image, run, cwd=work, mounts=(lib_dir,))
     done = subprocess.run(
         argv, capture_output=True, text=True, timeout=timeout_s, check=False
     )
@@ -411,7 +431,7 @@ def _compile_and_run(
         )
     try:
         ran = subprocess.run(
-            [str(exe)], capture_output=True, text=True, timeout=timeout_s, check=False
+            run, capture_output=True, text=True, timeout=timeout_s, check=False
         )
     except subprocess.TimeoutExpired:
         raise BenchmarkError(

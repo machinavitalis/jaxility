@@ -83,6 +83,14 @@ live in commits, not here.
   worst pass's time per step (`solve.min_ns`, `p50_ns`, `max_ns`) and
   `schedule.place` takes it. A measurement on the build host, not a WCET; no
   tunable build is needed.
+- **A Pi 5 build from a local toolchain image** (`JAXILITY_TOOLCHAIN_IMAGE`,
+  `jaxility.toolchain_image`). When a target's pinned compiler is not on
+  `PATH` (Arm ships no macOS build of `aarch64-none-linux-gnu-gcc`), its
+  version check and compiles run in the named local image, never pulled;
+  `build_function` and `build_fixed_point` record the image's id
+  (`toolchain-image:<compiler>`), and `bench_step` times such a Cortex-A
+  build in that image (`runner_label` `container:<image>`), which is not the
+  target.
 
 - **`jaxility hil cartpole --target host|pi5`** runs step-locked HIL parity
   and prints the `HILReport`; the host reference is a library call,

@@ -451,26 +451,37 @@ def verify_toolchain_installed(target: Target) -> str:
 
     Runs ``target.toolchain.detect_command`` and matches the combined
     stdout/stderr against ``target.toolchain.version_regex``. Returns
-    the captured version string on success.
+    the captured version string on success. A compiler not on ``PATH`` is
+    run from the local image ``JAXILITY_TOOLCHAIN_IMAGE`` names, when it is
+    set (:mod:`jaxility.toolchain_image`).
 
     Raises
     ------
     ToolchainError
-        Binary not on PATH; binary ran but did not match the pin's
-        version regex; binary ran but reported a version different
-        from the pin's ``version`` field.
+        Binary not on PATH and no image named, or the image is not on this
+        machine; binary ran but did not match the pin's version regex;
+        binary ran but reported a version different from the pin's
+        ``version`` field.
     """
+    from .toolchain_image import ENV, image_for, image_id, in_image
+
     binary = target.toolchain.detect_command[0]
-    if shutil.which(binary) is None:
+    image = image_for(binary)
+    detect = list(target.toolchain.detect_command)
+    if image is not None:
+        image_id(image)
+        detect = in_image(image, detect)
+    elif shutil.which(binary) is None:
         raise ToolchainError(
             f"cross-toolchain {binary!r} not found on PATH. "
             f"Install Arm GNU Toolchain {target.toolchain.version} from "
-            f"{target.toolchain.download_url} and re-run."
+            f"{target.toolchain.download_url} and re-run, or set {ENV} to a "
+            "local container image that holds it."
         )
 
     try:
         completed = subprocess.run(
-            list(target.toolchain.detect_command),
+            detect,
             capture_output=True,
             text=True,
             check=False,
@@ -631,9 +642,17 @@ def execute_cross_compile(plan: CrossCompilePlan, *, timeout_s: float = 120.0) -
 def _run_compiler_step(
     plan: CrossCompilePlan, argv: tuple[str, ...], timeout_s: float
 ) -> subprocess.CompletedProcess[str]:
+    from .toolchain_image import image_for, in_image
+
+    image = image_for(argv[0])
+    command = (
+        list(argv)
+        if image is None
+        else in_image(image, argv, mounts=(plan.c_source_dir, plan.output_path.parent))
+    )
     try:
         completed = subprocess.run(
-            list(argv),
+            command,
             capture_output=True,
             text=True,
             check=False,

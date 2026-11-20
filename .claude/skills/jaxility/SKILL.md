@@ -286,7 +286,12 @@ hash.
   response-time analysis and names any deadline missed. A step time measured
   in C on the host: `jaxility.bench.bench_step(build_function(step,
   target="host", ...), n_steps=10_000)` (a warm loop; best, median and worst
-  pass per step; not a WCET) returns the `BenchRecord`. With
+  pass per step; not a WCET) returns the `BenchRecord`. A `target="pi5"`
+  build on a machine without the pinned cross compiler (macOS on Apple
+  silicon) compiles in a local image when `JAXILITY_TOOLCHAIN_IMAGE` names
+  one (`docker build -f docker/cross-aarch64.Dockerfile -t
+  jaxility-cross-aarch64 .`), and `bench_step` times it in that image
+  (`runner_label` `container:<image>`, not the board). With
   `pinned={"estimator": 0, "controller": 1}`, `buses=[Bus(cores=(0, 1),
   latency_s=20e-6, bandwidth_bytes_per_s=1e6)]` and
   `chains=[Chain(name="loop", tasks=("estimator", "controller"),

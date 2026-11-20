@@ -333,7 +333,16 @@ Workarounds for local iteration: (a) cross-compile inside an aarch64
 Linux Docker container, or (b) push to a feature branch and let CI
 exercise the test. Option (b) is the recommended path; the Tier-B tests
 light up automatically wherever the toolchain + acados source are
-present.
+present. A lowered function (`build_function`, `build_fixed_point`) does
+build there from a local image of the pinned compiler
+(`JAXILITY_TOOLCHAIN_IMAGE`), and `bench_step` times it in that image; an
+OCP controller (`jaxility build --target pi5`, `cross_build_for_target`)
+does not take that route, since it links acados, blasfeo and hpipm
+cross-built for aarch64 (`scripts/cross_build_attested_pi5.sh` builds
+them in the container), and a pinned toolchain SHA-256 is checked only on
+`PATH`. A time measured in the container is the build host's Apple
+silicon running arm64 Linux, not a Cortex-A76: the Pi 5's timing and
+parity are measured on the board.
 
 **Tracked in:** `jaxility.builder_deps`; ADR-018; the
 `extra_link_args` / `deps=` seam in `plan_cross_compile` /
