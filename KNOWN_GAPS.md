@@ -516,7 +516,9 @@ is false) or ask for directional derivatives, and a parameter's unit is not
 carried. A port's unit is the model's: declared on the port or the block
 behind it, or derived by jaxonomy's unit rules; a derived unit with no SI
 name is written in base units (`kg.m.s-2`), and the description carries no
-`BaseUnit` exponents.
+`BaseUnit` exponents. Run-only means no source and no model document: the
+machine code still holds the model's constants, and a disassembler reads
+it; the FMU is not encrypted or obfuscated.
 
 A continuous plant is integrated at one fixed step with an explicit method
 (`rk4` or `euler`), the inputs held over each step: no implicit or variable
@@ -527,11 +529,10 @@ whole number of nanoseconds: a plant has no sample time of its own. Its
 parity is measured against the engine's run over one input held constant
 (zero by default) from the model's initial state, not over the master's
 inputs, each output bound by an absolute tolerance plus one relative to its
-peak over the run (so an unstable plant held for long enough passes on its
-digits, not on its distance from the engine); a step found to hold it is searched among divisors of the refused
-step, down to a thousandth, by the step's JAX run rather than its C. Run-only means no source and no model document: the machine code
-still holds the controller's constants, and a disassembler reads it; the FMU
-is not encrypted or obfuscated.
+peak over the run (so an unstable plant is held to its digits, not to an
+absolute distance it cannot keep). A step that holds it is searched among
+divisors of the refused step, down to a thousandth, by the step's JAX run
+rather than its C.
 
 ### Live tuning: a harness channel, not XCP
 

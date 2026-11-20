@@ -245,12 +245,12 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   whose `modelDescription.xml` states the method and step and carries each
   port's unit from the model (declared on the block behind the port, or
   derived by its own unit rules: the spring's force in N); its parity against
-  the engine's own run (rtol `1e-10`) over 1,000 steps with the force held,
-  about `1e-10` m, is the export's report, and FMPy's run of it is within
-  `1e-6` of the engine. A step that cannot hold the plant within the
-  tolerance is refused naming one that does (`0.0625 s` for a refused
-  `0.25 s`); a plant given no step, or with a sampled block, is refused by
-  name. Evidence: `test/unit/test_fmu_plant.py`.
+  the engine's own run (rtol `1e-10`) over 1,000 steps with the force held is
+  the export's report, each output within `1e-6` plus `1e-6` of its peak, and
+  FMPy's run of it is within `1e-6` of the engine. A step that cannot hold the
+  plant within its bound is refused naming one that does (`0.0625 s` for a
+  refused `0.25 s`); a plant given no step, or with a sampled block, is
+  refused by name. Evidence: `test/unit/test_fmu_plant.py`.
 - **Fixed point** (`jaxility.lowering.to_fixed_point`,
   `jaxility.build_fixed_point`). A PI with stated ranges and jaxonomy's
   saturated `PIDController2DOF` with recorded ranges run in closed loop at 16
