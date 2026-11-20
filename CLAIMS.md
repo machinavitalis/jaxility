@@ -275,9 +275,13 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   a 0.05 N tolerance, with a certified bound of 0.012 N over 300 steps that
   the measured error of a closed-loop run stays within; its empty state
   needs no range and has no format in the manifest, and it builds for the
-  host (its C bit-exact with the model) and for a Cortex-M4. Evidence:
-  `test/unit/test_word_length_proposal.py`,
-  `test/unit/test_fixed_point_stateless.py`.
+  host (its C bit-exact with the model) and for a Cortex-M4. A 1 kHz PI with
+  back-calculation anti-windup is certified at the same tolerance over a
+  3,000-sample run (its state at 32 bits, its voltage at 16), its run bound
+  growing by a fixed amount a step, and its integer run stays within the
+  bound. Evidence: `test/unit/test_word_length_proposal.py`,
+  `test/unit/test_fixed_point_stateless.py`,
+  `test/unit/test_fixed_point_run_bound.py`.
 - **Checks on the generated C** (`jaxility.lowering.check_generated_c`,
   `build_function(..., static_check=...)`). The checkers the host has run
   (`clang --analyze`, GCC `-fanalyzer`, strict warnings from both compilers;

@@ -1749,6 +1749,18 @@ def _fits(ins: _Instr, err: float) -> bool:
     return ins.lo - err >= ins.fmt.min_value and ins.hi + err <= ins.fmt.max_value
 
 
+def _reach(ins: _Instr) -> float:
+    """The farthest a value in ``ins``'s format is from one in its range.
+
+    Every result lies in its format (an operation whose integer range could
+    leave it saturates or wraps), so no error exceeds this, however large
+    the errors reaching it: a value analysed at zero (the ``u - clip(u)`` of
+    an anti-windup that never saturates) has a format a few least
+    significant bits wide.
+    """
+    return _up(max(ins.fmt.max_value - ins.lo, ins.hi - ins.fmt.min_value))
+
+
 def _lacking_headroom(
     prog: _Program, t_err: list[float], o_err: list[list[float]]
 ) -> list[tuple[Any, ...]]:
@@ -1867,7 +1879,9 @@ def _affine(
             v[offsets[g]] += ins.delta
             bound = _up(_up(float(np.sum(np.abs(v))) + r) + gamma * mags[g])
             if not exact[g]:
-                # Saturation may scale this error by any factor in [0, 1].
+                # Saturation may scale this error by any factor in [0, 1],
+                # and leaves the value inside its format.
+                bound = min(bound, _reach(ins))
                 v, r = zero, bound
             forms.append((v, r))
             best[g] = max(best[g], bound)

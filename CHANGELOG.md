@@ -253,6 +253,11 @@ live in commits, not here.
   bare), acados' example `main_*.c` programs stay out of the shared object,
   as for bare metal, and the generated sources' directory is mapped out of
   the bytes (`-ffile-prefix-map`), so acados' asserts do not carry it.
+- **A value's error is capped by its format** (`error_bound_over`,
+  `propose_word_lengths`). A fixed-point value stays inside its format, so
+  its error is at most the format's reach from its range: a back-calculation
+  PI whose anti-windup term is recorded at zero is bounded by a fixed amount
+  a step, not a fixed factor, and its bounds and proposals are tighter.
 - **A refused tolerance names the run that holds**
   (`propose_word_lengths`, `jaxility.errors.FixedPointBoundError`). When no
   word lengths meet a tolerance over `n_steps`, the refusal gives each

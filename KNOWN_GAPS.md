@@ -582,14 +582,15 @@ elements (a state vector's format is set by its widest element).
 only between 16 and 32 bits for inputs and outputs, by a greedy narrowing from
 every signal at 32: the result is one no single signal can be narrowed from,
 not the fewest bits overall, and its certificate is the run bound above, with
-the same premise (the float signals stay inside their analyzed ranges). The
-run bound carries each error element by element, so through a fed-back state
-it can grow by a fixed factor every step even when the loop is stable: a
-1 kHz PI with back-calculation anti-windup holds a 10-bit PWM step at 12 V
-over its first 930 samples and is bounded at about 2e14 V over 3,000.
-A refused tolerance then states the whole run's bound and the longest run
-that holds (`FixedPointBoundError`); a tighter bound for such loops is not
-offered.
+the same premise (the float signals stay inside their analyzed ranges).
+Within a step, correlated errors cancel and a value's error is capped by its
+format, so a 1 kHz PI with back-calculation anti-windup whose recorded run
+never saturates is bounded by a fixed amount a step (about 34 µV at 32 bits
+over 3,000 samples). Between steps a fed-back state's error is carried
+element by element, each element's bound taken on its own, so a state whose
+elements feed each other (a damped rotation, an observer) can be bounded by a
+factor a step though the loop contracts. A refused tolerance states the
+whole run's bound and the longest run that holds (`FixedPointBoundError`).
 
 ### Static checks: the host's checkers only
 
