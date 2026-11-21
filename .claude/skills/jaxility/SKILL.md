@@ -223,7 +223,10 @@ beside the manifest); `jaxility.hil.run_with_plant(runner, PlantProcess(f),
 ...)` steps it against a plant in its own process (a `JaxonomyPlant`), with
 named signals, `Fault`s at stated times, per-step timing in the
 `BenchRecord`, and `runner.set_parameter("kp", 3.0, at_step=k)` applied and
-recorded at run time.
+recorded at run time. `RealTimePlant(f, period_s=dt)` in place of `PlantProcess(f)` compiles the
+plant's step once and keeps the wall clock: `record.realtime` lists each
+tick's lateness, the overruns and the missed deadlines (on this machine; a
+board's I/O is not wired).
 
 ### MCP tools (when running under MCP)
 

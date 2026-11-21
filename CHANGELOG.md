@@ -121,6 +121,12 @@ live in commits, not here.
   `PlantProcess`, `JaxonomyPlant`, `Fault`). A controller's step server runs
   against a plant process over a pipe, with named signals, faults at stated
   times, and a `BenchRecord` whose `step_ns` holds each step's time.
+- **A plant that keeps real time** (`jaxility.hil.RealTimePlant`,
+  `RealTimeRecord`, `CosimRecord.realtime`). The plant's fixed-step
+  integration is compiled once (jitted) in its own process and paced by the
+  wall clock; `run_with_plant` against it records each tick's lateness, its
+  step's time, the command it applied and every overrun and missed deadline,
+  and the plant's outputs are its compiled step's under those commands.
 
 ### Lowering
 

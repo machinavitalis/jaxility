@@ -44,6 +44,7 @@ from ..errors import HILError
 
 if TYPE_CHECKING:
     from ..bench.record import BenchRecord
+    from .realtime import RealTimePlant, RealTimeRecord
 
 FaultKind = Literal["set", "offset", "scale", "stuck"]
 
@@ -194,6 +195,9 @@ class CosimRecord:
     bench: BenchRecord
     artifact_hash_hex: str | None
     """BLAKE3 of the controller binary, the same before and after the run."""
+    realtime: RealTimeRecord | None = None
+    """Against a :class:`~jaxility.hil.RealTimePlant`: each tick's lateness, its
+    step's time, the command it applied, the overruns and missed deadlines."""
 
 
 def _resolve(factory: Any) -> Callable[..., Any]:
@@ -421,7 +425,7 @@ def _digest(path: Path | None) -> str | None:
 
 def run_with_plant(
     runner: Any,
-    plant: PlantProcess,
+    plant: PlantProcess | RealTimePlant,
     *,
     n_steps: int,
     dt: float,
@@ -442,7 +446,10 @@ def run_with_plant(
         (hardware in the loop) over a step server; its scheduled
         :meth:`~LocalRunner.set_parameter` changes are applied at their steps.
     plant
-        The :class:`PlantProcess`.
+        The :class:`PlantProcess`, stepped in lock-step; or a
+        :class:`~jaxility.hil.RealTimePlant`, which keeps the wall clock at
+        ``dt`` (its period) while the controller answers each tick, the
+        record's ``realtime`` saying how each tick went.
     inputs, outputs
         The controller's input and output signal names, in the step server's
         order (``TunableBuild.input_names`` / ``output_names``).
@@ -484,16 +491,40 @@ def run_with_plant(
             f"parameter changes scheduled at or after step {n_steps} would never "
             f"apply in a {n_steps}-step run: {late}"
         )
+    from .realtime import RealTimePlant
+
+    paced = plant if isinstance(plant, RealTimePlant) else None
+    # Any other plant (a PlantProcess, or an object with the same step) is
+    # stepped in lock-step.
+    stepped: Any = None if paced is not None else plant
+    if paced is not None and abs(paced.period_s - dt) > 1e-12 * max(dt, 1.0):
+        raise HILError(
+            f"the real-time plant's period is {paced.period_s} s; "
+            f"the run's dt is {dt} s"
+        )
     before = _digest(artifact)
 
+    round_trip: list[int] = []
     recorded: dict[str, list[np.ndarray]] = {}
     hits: dict[int, list[int]] = {i: [] for i in range(len(faults))}
     stuck: dict[int, np.ndarray] = {}
     applied: list[ParameterChange] = []
     step_ns: list[float] = []
     plant_out = dict(plant.initial_outputs)
-    with runner.open() as conn:
+    from contextlib import AbstractContextManager, nullcontext
+
+    from .realtime import priority_raised
+
+    raised: AbstractContextManager[Any] = nullcontext()
+    if paced is not None:
+        raised = priority_raised()
+    with raised, runner.open() as conn:
+        if paced is not None:
+            paced.start(n_steps)
         for k in range(n_steps):
+            if paced is not None:
+                _, plant_out = paced.receive()
+                received = time.perf_counter_ns()
             t = k * dt
             for change in [c for c in pending if c[0] == k]:
                 previous = conn.get_parameter(change[1])
@@ -517,7 +548,12 @@ def run_with_plant(
                 recorded.setdefault(name, []).append(
                     np.asarray(value, dtype=np.float64)
                 )
-            plant_out = plant.step(sent, dt)
+            if paced is not None:
+                paced.send(k, sent)
+                round_trip.append(time.perf_counter_ns() - received)
+            else:
+                plant_out = stepped.step(sent, dt)
+    realtime = paced.finish(round_trip) if paced is not None else None
     # The server reports its peak memory when it quits.
     conn_rss = conn.peak_rss_kib
     after = _digest(artifact)
@@ -549,6 +585,7 @@ def run_with_plant(
         parameter_changes=tuple(applied),
         bench=bench,
         artifact_hash_hex=after,
+        realtime=realtime,
     )
 
 

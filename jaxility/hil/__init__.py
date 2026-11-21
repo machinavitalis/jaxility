@@ -23,7 +23,8 @@ Public surface (T-033):
   controller's HIL comparison (acados control, RK4 plant).
 * :func:`run_with_plant` / :class:`PlantProcess` / :class:`Fault` — a
   controller step server against a plant in its own process, with named
-  signals, faults at stated times and per-step timing.
+  signals, faults at stated times and per-step timing; a
+  :class:`RealTimePlant` keeps the wall clock (:class:`RealTimeRecord`).
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ from .cosim import (
     run_with_plant,
 )
 from .harness import HIL_REPORT_SCHEMA_V0, HILReport, run_hil
+from .realtime import RealTimePlant, RealTimeRecord
 from .reference import ocp_closed_loop_reference, rk4_step
 from .remote import build_controller_on_target
 from .runner import (
@@ -69,6 +71,8 @@ __all__ = [
     "JaxonomyPlant",
     "ParameterChange",
     "PlantProcess",
+    "RealTimePlant",
+    "RealTimeRecord",
     "StepConnection",
     "run_with_plant",
     "CARTPOLE_LQR_SCHEMA",

@@ -50,6 +50,23 @@ def dc_motor_plant():
     )
 
 
+def cartpole_plant():
+    """jaxonomy's cartpole 0.1 rad off upright as a plant: force in, state out."""
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+    from jaxonomy.models import CartPole
+
+    from jaxility.hil import JaxonomyPlant
+
+    x0 = jnp.array([0.0, np.pi + 0.1, 0.0, 0.0])
+    cart = CartPole(x0=x0, m_c=1.0, m_p=0.1, L=0.5, full_state_output=True)
+    return JaxonomyPlant(
+        cart, input_names=("force",), output_names=("x",), input_shapes=((1,),)
+    )
+
+
 class _PidReporter:
     """A trivial plant that reports the process it runs in."""
 

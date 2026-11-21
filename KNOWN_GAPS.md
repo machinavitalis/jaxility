@@ -572,8 +572,24 @@ runtime.
 local process, the plant as a Python process over a pipe. The same server
 over `SshRunner.open()` is the hardware-in-the-loop path; it has not been run
 against a board. A `JaxonomyPlant` advances with one `jaxonomy.simulate` call
-per period (tens of milliseconds each on a laptop), so the loop is lock-step,
-not real time; the recorded step times are the controller's alone.
+per period (52 ms for a DC motor and 107 ms for a cart-pole, median, on this
+Apple-silicon host), so the loop against it is lock-step, not real time.
+
+A `RealTimePlant` keeps the wall clock: the plant's RK4 step is compiled once
+in its own process (jitted: 3.5 to 3.9 us a period, median; the same step
+lowered to C and called from Python 15 to 19 us), and each tick's lateness,
+step time, applied command, overruns and missed deadlines are recorded. What
+it keeps is the host's load's. On this 12-core host at a load average of 24
+to 42, other work running, no rate tried was kept: the DC motor's PI at 1 kHz
+missed 913 of 2,000 deadlines and overran 389 ticks (lateness 73 ms at the
+99th percentile), at 200 Hz 125 of 400 and 50; the cart-pole's LQR at 100 Hz
+missed 40 to 46 of 500 and overran 8 to 17. The tick's own work is 18 us at
+the median; the tails are the scheduler's, the plant process descheduled for
+tens of milliseconds though it runs at macOS's user-interactive QoS (a
+real-time class needs privilege). The timing tier (`pytest -m timing`)
+judges both rates on a quiet host. A board's I/O (a bus, a serial line, GPIO)
+is not wired: the plant and the step server meet in shared memory and pipes
+on this machine.
 
 ### Fixed point: what converts
 
