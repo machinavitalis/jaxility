@@ -256,6 +256,41 @@ TOLERANCE_TABLE: dict[tuple[str, str, str], Tolerance] = {
             "is a mapping bug."
         ),
     ),
+    # acados-c-host, float64 — the compiled stage of a translation-validation
+    # report. The candidate is the acados C compiled for the build host: each
+    # step of its solved trajectory against one step of the source from the
+    # same state under the same control, integrated as acados integrates. The
+    # report adds the solve's own equality residual to ``abs_tol``. Measured
+    # over the controllers the tests build (a mass-spring-damper LQR, every
+    # shipped template, a drawn cart-pole), over a sweep of initial states:
+    # beyond the residual at most 8.9e-16 on velocity (about 4 ULPs at 1) and
+    # 0 on position and the controls.
+    ("acados-c-host", "float64", "joint_position"): Tolerance(
+        abs_tol=1e-14,
+        rel_tol=1e-12,
+        grade="ulp-bounded",
+        rationale=(
+            "Compiled acados C vs the source, one step from the same state; "
+            "measured beyond the solve's residual at most 0."
+        ),
+    ),
+    ("acados-c-host", "float64", "joint_velocity"): Tolerance(
+        abs_tol=1e-14,
+        rel_tol=1e-12,
+        grade="ulp-bounded",
+        rationale=(
+            "Same regime as acados-c-host joint_position; measured beyond "
+            "the solve's residual at most 8.9e-16 (about 11x margin)."
+        ),
+    ),
+    ("acados-c-host", "float64", "actuator_torque"): Tolerance(
+        abs_tol=1e-14,
+        rel_tol=1e-12,
+        grade="ulp-bounded",
+        rationale=(
+            "Both sides are given the solved controls; any difference is a mapping bug."
+        ),
+    ),
     ("cortex-a76", "float32", "joint_position"): Tolerance(
         abs_tol=5e-4,
         rel_tol=2e-2,

@@ -124,6 +124,40 @@ the bound is the `mock-cortex-a` × `float64` ULP envelope.
 | `joint_velocity`    | `1e-12`   | `1e-10`   | `ulp-bounded` | Same regime as `joint_position`.                                              |
 | `actuator_torque`   | `1e-12`   | `1e-10`   | `ulp-bounded` | Both sides get the same control sequence; a difference is a mapping bug.      |
 
+### `acados-c-host` × `float64` (compiled stage)
+
+The `casadi_to_acados_c_host` stage of a translation-validation report: the
+acados C compiled for the build host, solved to convergence from each initial
+state of a sweep (the spec's, then one either side of it along each state, by
+`0.1 * max(1, |x0_i|)`). Each step of its solved trajectory is compared with one
+step of the JAX source from the same state under the same control, integrated
+as acados integrates (a 4-stage ERK and its sub-steps; any other integrator
+leaves the stage not covered, with why). The solved states sit within the
+solve's equality residual of the trajectory their controls give, so the report
+adds that residual to each row's `abs_tol`; the rows bound what the compiled C
+adds beyond it.
+
+Measured over the controllers the tests build, every start of each sweep
+judged (the other starts warm from the spec's solve): the mass-spring-damper
+LQR (5 starts, the largest residual 2.0e-12), the LQR and the tracking MPC on a
+cart-pole (9 each; 5.3e-12, 1.3e-13), the WBC on a 2-DOF manipulator (9;
+1.4e-15), the centroidal MPC (13; 1.1e-12), the multi-contact centroidal MPC
+(19; 6.8e-12), the drawn cart-pole swing (9; 4.6e-14) and the cart-pole drawn
+with products under an SQP solver (9; 2.5e-13). Beyond the residual the
+largest difference is 8.9e-16 on velocity (the drawn cart-pole swing, about 4
+ULPs at 1), at most 0 on position and the controls: `abs_tol` is about 11
+times that, `rel_tol` about 4,500 ULPs for larger states. A source with a 25 %
+stiffness error is 3e-5 off on position in one step of the
+mass-spring-damper: it fails this stage as well as `jax_to_casadi`. (These
+rows replace the host families' engineering-grade rows, `1e-2` absolute,
+which that error passed.)
+
+| Quantity            | abs_tol   | rel_tol   | Grade         | Rationale                                                                                     |
+|---------------------|-----------|-----------|---------------|-----------------------------------------------------------------------------------------------|
+| `joint_position`    | `1e-14`   | `1e-12`   | `ulp-bounded` | Compiled acados C vs the source, one step from the same state; beyond the residual at most 0.  |
+| `joint_velocity`    | `1e-14`   | `1e-12`   | `ulp-bounded` | Beyond the solve's residual at most 8.9e-16 (about 4 ULPs at 1): about 11x margin.             |
+| `actuator_torque`   | `1e-14`   | `1e-12`   | `ulp-bounded` | Both sides are given the solved controls; a difference is a mapping bug.                       |
+
 ## HIL entries (real silicon)
 
 The HIL gate (T-033) runs the deployed artifact on the real target —

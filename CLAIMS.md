@@ -495,8 +495,13 @@ and unknown fields are an error.
   `TranslationValidationReport`). For a host build, compares two stages
   against the JAX source over the solved OCP's controls: the CasADi
   translation (`jax_to_casadi`, ERK4, `jax-casadi` × `float64` ULP rows)
-  and the compiled acados C (`casadi_to_acados_c_host`, the host family's
-  rows). The report records the initial state, controls and step,
+  and the compiled acados C (`casadi_to_acados_c_host`: each step of its
+  solved trajectory against one step of the source from the same state,
+  integrated as acados integrates, by the `acados-c-host` × `float64` rows,
+  `1e-14` absolute plus the solve's equality residual, set from what the
+  compiled C achieves over the tests' controllers). Both run over a sweep of
+  initial states (the spec's, then one either side of it along each state),
+  each solved to convergence. The report records the initial states, controls and step,
   per-quantity max errors against the tolerance rows used, the toolchain
   versions, and the source-model, attestation, manifest and artifact
   hashes; it lists cross-compilation and on-target execution as not
@@ -505,10 +510,12 @@ and unknown fields are an error.
   and the report states the iterations and residuals (`report.solve`); a
   solve that does not converge leaves that stage unjudged and the report
   not passed. Evidence: `test/unit/test_translation_validation.py`
-  (mass-spring-damper LQR, one real-time iteration; a wrong-stiffness
-  source fails; a cart-pole drawn in blocks steered from 0.4 rad off
+  (mass-spring-damper LQR, one real-time iteration; a source with a 25 %
+  stiffness error fails every stage; a cart-pole drawn in blocks steered from 0.4 rad off
   upright to hanging passes both stages on a converged solve; a solve cut
-  short is reported unjudged with its residuals).
+  short is reported unjudged with its residuals) and
+  `test/unit/test_translation_validation_templates.py` (every shipped
+  template's host build passes over its sweep).
 
 ## Hardware-in-the-loop on real silicon (T-033 / T-034 / T-035)
 

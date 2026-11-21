@@ -157,18 +157,50 @@ def test_report_round_trips_and_hash_is_stable(build) -> None:
 
 @pytest.mark.unit
 @pytest.mark.skipif(not _TERA, reason="t_renderer required for host build")
-def test_wrong_source_fails_the_translation_stage(build) -> None:
-    """A 25% stiffness error fails the ULP-bounded stage.
-
-    The host stage's bound is engineering-grade (``test/EQUIVALENCE.md``),
-    so the same error stays inside it there; see ``KNOWN_GAPS.md``.
-    """
+def test_a_25_percent_stiffness_error_fails_every_stage(build) -> None:
+    """The compiled C matches its source to round-off, so the host stage
+    judges by rows set from what it achieves: a source with a 25 % stiffness
+    error fails there as well as in the translation stage."""
     report = _report(build, source=_msd_wrong_stiffness)
     assert not report.overall_passed
-    assert report.stages[0].stage == "jax_to_casadi"
-    assert not report.stages[0].passed
-    with pytest.raises(Exception, match="stage jax_to_casadi"):
+    assert report.stages_covered == ["jax_to_casadi", "casadi_to_acados_c_host"]
+    assert [s.passed for s in report.stages] == [False, False]
+    host = report.stages[1].equivalence
+    assert host.target_family == "acados-c-host"
+    position = next(q for q in host.per_quantity if q.quantity == "joint_position")
+    assert position.max_abs_error > 1e3 * position.tolerance.abs_tol
+    with pytest.raises(EquivalenceError, match="stage jax_to_casadi"):
         report.assert_passed()
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not _TERA, reason="t_renderer required for host build")
+def test_the_host_stage_is_judged_over_a_sweep_of_initial_states(build) -> None:
+    """Each start of the sweep (the spec's, then one either side of it along
+    each state) is solved to convergence, and each step of its solved
+    trajectory is compared with one step of the source from the same state."""
+    report = _report(build)
+    starts = [s.initial_state for s in report.sweep]
+    assert len(starts) == 5 and starts[0] == pytest.approx([0.1, 0.0])
+    assert len({tuple(s) for s in starts}) == 5
+    assert all(s.judged and s.solve.converged for s in report.sweep)
+    assert report.inputs.initial_state == pytest.approx(starts[0])
+    host = report.stages[1].equivalence
+    assert host.target_family == "acados-c-host"
+    for qd in host.per_quantity:
+        assert qd.tolerance.grade == "ulp-bounded", qd
+        assert qd.max_abs_error <= qd.tolerance.abs_tol, qd
+    # The solver is left at the spec's start.
+    bundle, _ = build
+    assert bundle.solver.get(0, "x") == pytest.approx([0.1, 0.0])
+
+
+@pytest.mark.unit
+def test_acados_c_host_rows_are_ulp_bounded() -> None:
+    for quantity in ("joint_position", "joint_velocity", "actuator_torque"):
+        row = lookup_tolerance("acados-c-host", "float64", quantity)
+        assert row.grade == "ulp-bounded"
+        assert row.abs_tol <= 1e-11
 
 
 @pytest.mark.unit

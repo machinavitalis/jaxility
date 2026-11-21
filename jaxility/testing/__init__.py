@@ -25,7 +25,9 @@ from .tolerances import (
 from .translation import (
     SolveRecord,
     SolveResiduals,
+    SweptStart,
     TranslationValidationReport,
+    default_sweep,
     index_quantities,
     validate_translation,
 )
@@ -40,10 +42,12 @@ __all__ = [
     "SolveRecord",
     "SolveResiduals",
     "Source",
+    "SweptStart",
     "Tolerance",
     "Trajectory",
     "TranslationValidationReport",
     "compare",
+    "default_sweep",
     "index_quantities",
     "lookup_tolerance",
     "mock_lower",

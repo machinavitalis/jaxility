@@ -225,6 +225,14 @@ live in commits, not here.
 
 ### Equivalence
 
+- **A wrong model fails the compiled stage** (`validate_translation`,
+  `report.sweep`, `initial_states=`, new `acados-c-host` × `float64` rows).
+  The compiled acados C is compared step by step with one step of the source
+  from the same state, integrated as acados integrates, by rows set from what
+  the compiled C achieves plus the solve's equality residual, over a sweep of
+  initial states each solved to convergence. A source with a 25 % stiffness
+  error now fails every stage; every shipped template still passes. Report
+  schema v1 (`sweep`, `not_covered_why`).
 - **Tolerances per signal** (`compare(..., tolerances=...)`, `run_hil`). A
   caller states the bound for a signal the table does not name (`"speed"`,
   `"voltage"`); every target profile's family has rows, the unmeasured ones

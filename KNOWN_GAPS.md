@@ -464,21 +464,23 @@ dynamically with no static-libc workaround needed.
 compiled for the build host. It does not cover the C cross-compiled for an
 Arm target or its execution there (the report says so under
 `stages_not_covered`; on-target parity is the HIL harness, Cartpole only).
-The host stage uses the host families' engineering-grade rows (`1e-2`
-absolute on position): on the mass-spring-damper LQR test the compiled C
-matches the source to ~1e-16, but a source with a 25% stiffness error also
-stays inside those rows, and only the ULP-bounded `jax_to_casadi` stage
-fails it. Tightening the host rows is the open equivalence follow-up. The
-compared inputs are one trajectory: the solved OCP's controls from the
-spec's initial state, not a sweep. `jaxility build` does not write the
-report yet; it is a library call. The compiled stage compares the solved
-trajectory, so it needs a solve that converges: the solve is iterated to
-acados' own tolerances (an `SQP_RTI` solver one iteration per call, warm
-from the last) within `nlp_solver_max_iter` (100 by default, or
-`max_iterations=`). A solve that does not converge leaves that stage
-unjudged (`stages_not_covered`, the residuals in `report.solve`) and the
-report not passed; a failed solve (NaN, a failed QP) raises
-`EquivalenceError`.
+The compiled stage judges by the `acados-c-host` rows (`1e-14` absolute
+plus the solve's equality residual), set from what the compiled C achieves
+over the tests' controllers, so a source with a 25 % stiffness error fails
+it as well as `jax_to_casadi`. It mirrors a 4-stage ERK and its sub-steps
+only; another integrator (IRK, GNSF) leaves the stage not covered, with why.
+Its bound carries the solve's own equality residual: a translation error
+smaller than the residual the solve converged to is not seen (the tests'
+solves reach 1e-15 to 7e-12; acados' default tolerance is `1e-6`). The sweep
+of initial states is the spec's and one either side of it along each state,
+the others warm from the spec's solve, not a covering of the state space.
+`jaxility build` does not write the report yet; it is a library call. The
+compiled stage needs solves that converge: each is iterated to acados' own
+tolerances (an `SQP_RTI` solver one iteration per call, warm from the last)
+within `nlp_solver_max_iter` (100 by default, or `max_iterations=`). A start
+that does not converge is not judged and the report not passed; a failed
+solve (NaN, a failed QP) raises `EquivalenceError` at the spec's own start
+and marks another start not judged.
 
 ### What the command line reaches per target
 

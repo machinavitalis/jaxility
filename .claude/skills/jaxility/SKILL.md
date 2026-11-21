@@ -179,14 +179,17 @@ output's peak (`1e-6` each by default) is refused naming one that does. Each por
 For a host build, `jaxility.testing.validate_translation(bundle, f, cf,
 source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`
 returns a `TranslationValidationReport`: the CasADi translation and the
-compiled acados C each compared with the JAX source `f` over the solved
-OCP's controls, per-quantity max errors against the tolerance rows, and
-the manifest and artifact hashes it belongs to. The compiled stage is
-judged on a converged solve: `report.solve` gives the iterations and
-residuals; one that does not converge leaves that stage unjudged and the
-report not passed. It covers host stages only (`stages_not_covered` names
-the rest); read `overall_passed` and the per-stage numbers, not just the
-verdict (the host rows are engineering-grade, see `KNOWN_GAPS.md`).
+compiled acados C each compared with the JAX source `f`, per-quantity max
+errors against the tolerance rows, and the manifest and artifact hashes it
+belongs to. Both run over a sweep of initial states (`report.sweep`: the
+spec's, then one either side of it along each state; `initial_states=` to
+choose), each solved to convergence. The compiled stage compares each step
+of the solved trajectory with one step of `f` from the same state, by the
+`acados-c-host` rows (round-off, plus the solve's equality residual), so a
+wrong model fails it. `report.solve` gives the spec's start's iterations and
+residuals; a start that does not converge is not judged and the report not
+passed. It covers host stages only (`stages_not_covered` and
+`not_covered_why` name the rest).
 
 ### Benchmarking
 
