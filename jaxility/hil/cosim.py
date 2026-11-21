@@ -447,7 +447,7 @@ def run_with_plant(
         :meth:`~LocalRunner.set_parameter` changes are applied at their steps.
     plant
         The :class:`PlantProcess`, stepped in lock-step; or a
-        :class:`~jaxility.hil.RealTimePlant`, which keeps the wall clock at
+        :class:`~jaxility.hil.RealTimePlant`, paced by the wall clock at
         ``dt`` (its period) while the controller answers each tick, the
         record's ``realtime`` saying how each tick went.
     inputs, outputs

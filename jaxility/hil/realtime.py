@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The Jaxility Authors
 
-"""A plant that keeps real time, in its own process.
+"""A plant paced by the wall clock, in its own process.
 
 A :class:`~jaxility.hil.JaxonomyPlant` advances by one ``jaxonomy.simulate``
 call per period (tens of milliseconds on a laptop), so
@@ -15,7 +15,7 @@ microseconds. Measured on an Apple-silicon laptop under a load near 40: one
 jitted step 3.5 to 3.9 us median, 13 to 15 us at the 99th percentile; the same
 step lowered to C by ``build_function`` and called from Python 15 to 19 us.
 
-It keeps the wall clock: tick ``k`` is due at ``t0 + k * period``. At each tick
+It is paced by the wall clock: tick ``k`` is due at ``t0 + k * period``. At each tick
 it takes the controller's latest command, advances one period and publishes
 its outputs, so command ``k`` (computed from the outputs of tick ``k``) has
 until tick ``k + 1``. A command that is not there by then is a missed

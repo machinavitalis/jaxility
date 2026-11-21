@@ -577,7 +577,7 @@ against a board. A `JaxonomyPlant` advances with one `jaxonomy.simulate` call
 per period (52 ms for a DC motor and 107 ms for a cart-pole, median, on this
 Apple-silicon host), so the loop against it is lock-step, not real time.
 
-A `RealTimePlant` keeps the wall clock: the plant's RK4 step is compiled once
+A `RealTimePlant` is paced by the wall clock: the plant's RK4 step is compiled once
 in its own process (jitted: 3.5 to 3.9 us a period, median; the same step
 lowered to C and called from Python 15 to 19 us), and each tick's lateness,
 step time, applied command, overruns and missed deadlines are recorded. What

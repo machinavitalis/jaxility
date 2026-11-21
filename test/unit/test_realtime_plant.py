@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The Jaxility Authors
-"""A plant that keeps real time, against the controller's step server.
+"""A plant paced by the wall clock, against the controller's step server.
 
 A ``JaxonomyPlant`` advances by one ``jaxonomy.simulate`` call per period,
 tens of milliseconds each, so ``run_with_plant`` against it is lock-step. A
 ``RealTimePlant`` compiles the plant's fixed-step integration once
-(``integrated_step``, jitted in its own process) and keeps the wall clock:
+(``integrated_step``, jitted in its own process) and is paced by the wall clock:
 each period it takes the controller's latest command, advances one period
 and publishes its outputs, and the next command has until the next tick. A
 command that misses its tick is a missed deadline (the plant holds the last

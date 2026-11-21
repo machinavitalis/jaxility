@@ -560,15 +560,15 @@ and unknown fields are an error.
   loop run in one process to 1e-9; faults hit the named signals at exactly the
   stated steps; the `BenchRecord` carries each step's time. Evidence:
   `test/unit/test_plant_process.py`.
-- **A plant that keeps real time on this machine** (`jaxility.hil.RealTimePlant`).
-  The plant's RK4 step is compiled once in its own process (a period's
-  advance in microseconds, against tens of milliseconds for a
-  `jaxonomy.simulate` period) and paced by the clock; against the
-  controller's step server every tick is recorded, each missed deadline
-  accounted for, and the plant's outputs equal its compiled step's under the
-  commands it applied (the DC motor at 1 kHz, the cart-pole's LQR at 100 Hz).
-  The rates a host keeps are its load's: `KNOWN_GAPS.md`. Evidence:
-  `test/unit/test_realtime_plant.py`.
+- **A plant paced by the wall clock, every missed deadline recorded**
+  (`jaxility.hil.RealTimePlant`). The plant's RK4 step is compiled once in its
+  own process (a period's advance in microseconds, against tens of
+  milliseconds for a `jaxonomy.simulate` period) and paced by the clock;
+  against the controller's step server every tick, overrun and missed
+  deadline is recorded, and the plant's outputs equal its compiled step's
+  under the commands it applied (the DC motor paced at 1 kHz, the cart-pole's
+  LQR at 100 Hz). No rate is claimed kept: on the loaded host measured, none
+  was (`KNOWN_GAPS.md`). Evidence: `test/unit/test_realtime_plant.py`.
 - **Rates mapped to cores** (`jaxility.schedule.place`, `rates_of`). A
   model's periodic blocks (from a jaxonomy diagram) and their measured step
   times (`BenchRecord`) are placed on cores with rate-monotonic response-time

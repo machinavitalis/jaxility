@@ -24,7 +24,7 @@ Public surface (T-033):
 * :func:`run_with_plant` / :class:`PlantProcess` / :class:`Fault` — a
   controller step server against a plant in its own process, with named
   signals, faults at stated times and per-step timing; a
-  :class:`RealTimePlant` keeps the wall clock (:class:`RealTimeRecord`).
+  :class:`RealTimePlant` is paced by the wall clock (:class:`RealTimeRecord`).
 """
 
 from __future__ import annotations
