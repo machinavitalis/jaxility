@@ -491,10 +491,19 @@ and marks another start not judged.
 
 `jaxility build --target <name>` takes every profile. A Cortex-A profile
 (`pi5`, ...) checks its pinned Arm GNU toolchain, cross-builds acados'
-libraries from source in the work directory (ADR-018; minutes, rebuilt on
-every build: there is no cache yet), then cross-compiles. Arm ships no
+libraries from source in the work directory (ADR-018) unless the dependency
+cache holds them (`JAXILITY_DEPS_CACHE`, default `~/.cache/jaxility/deps`,
+`off` to disable), then cross-compiles. The cache's key covers the pinned
+toolchain's name and version (its SHA-256 pin is still `unverified`, below)
+and, in the toolchain image, the image's id; the acados source the build
+reads; the toolchain file and the configure flags. It does not cover the host's
+`cmake` when the build runs on the host (the image's own runs in the image).
+Measured, the cart-pole for the Pi 5 in the toolchain image: 32.3 s from
+source at a load of 15 to 19, 4.1 s from the cache at 18.5 to 18.8, on 12
+cores. Arm ships no
 darwin-arm64 host build of that toolchain, so on Apple-silicon Macs the build
-stops with exit `20` naming it; the end-to-end command-line cross build is not
+stops with exit `20` naming it (unless `JAXILITY_TOOLCHAIN_IMAGE` names a local
+image of it); the end-to-end command-line cross build is not
 exercised by a test that runs without the toolchain. Bare-metal profiles are
 refused for OCP controllers (exit `50`, the section above); `apple-silicon`
 has no cross-compile flags (below). `jaxility hil` and `jaxility bench` take

@@ -14,6 +14,13 @@ live in commits, not here.
 
 ### Command line and build
 
+- **A cache of acados' cross-built libraries** (`JAXILITY_DEPS_CACHE`,
+  `jaxility.builder_deps.dep_cache_key`, `Manifest.dependency_cache`). A
+  Cortex-A build takes acados, blasfeo and hpipm from the cache when the pinned
+  toolchain, the acados source and the target's flags match, each archive
+  checked against the entry's hash before it is linked; the manifest names the
+  entry. A Pi 5 build in the toolchain image: 32.3 s from source, 4.1 s from
+  the cache.
 - **`jaxility build` writes the translation-validation report**
   (`validation.json`, `jaxility.api.write_validation`,
   `Manifest.validation` / `ValidationRecord`). The build checks the

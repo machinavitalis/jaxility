@@ -66,6 +66,7 @@ from .manifest import (
     SCHEMA_VERSION_V0,
     Artifact,
     BuildLogEntry,
+    DependencyCacheRecord,
     Manifest,
 )
 from .manifest.toolchain_detect import detect_toolchain_versions
@@ -931,6 +932,10 @@ def cross_build_for_target(
         # which acados / blasfeo / hpipm binaries the artifact linked.
         for archive_name, archive_hash in deps.archive_hashes:
             toolchain_versions[f"dep-archive:{archive_name}"] = archive_hash.hex()
+        if deps.cache_entry is not None:
+            # The cached install's key: the toolchain, acados source and flags
+            # the archives were built from (jaxility.builder_deps.dep_cache_key).
+            toolchain_versions["dep-cache-entry"] = deps.cache_entry
     manifest = Manifest(
         schema_version=SCHEMA_VERSION_V0,
         source_attestation_handle=source_attestation_handle,
@@ -938,6 +943,13 @@ def cross_build_for_target(
         target_profile_hash=target.hash,
         artifact_content_hash=blake3.blake3(payload).digest(),
         build_timestamp_utc=build_timestamp_utc,
+        dependency_cache=(
+            None
+            if deps is None or deps.cache_entry is None
+            else DependencyCacheRecord(
+                entry=deps.cache_entry, hit=deps.cache_hit, note=deps.cache_note
+            )
+        ),
     )
 
     artifact = Artifact.build(

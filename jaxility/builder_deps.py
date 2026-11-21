@@ -58,10 +58,11 @@ identical inputs then yields byte-identical archives and hashes.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import blake3
@@ -72,6 +73,12 @@ from .targets import Target
 # Default ``cmake --build --parallel`` width. Fixed (not derived from
 # ``os.cpu_count()``) so :class:`DepBuildPlan` is host-independent and
 # the plan-composition tests are stable.
+DEPS_CACHE_ENV = "JAXILITY_DEPS_CACHE"
+"""Where cross-built dependency installs are cached (a directory), or ``off``;
+default ``~/.cache/jaxility/deps``."""
+DEFAULT_DEPS_CACHE = Path("~/.cache/jaxility/deps")
+_CACHE_ENTRY = "entry.json"
+
 DEFAULT_BUILD_JOBS = 4
 
 # ---------------------------------------------------------------------------
@@ -436,6 +443,18 @@ class CrossBuiltDeps:
     link_args: tuple[str, ...]
     archive_hashes: tuple[tuple[str, bytes], ...]
     """``(archive filename, blake3 digest)`` pairs, in link order."""
+    cache_entry: str | None = None
+    """The cache entry's key (BLAKE3 of :attr:`cache_inputs`), or ``None``
+    with the cache off."""
+    cache_hit: bool = False
+    """The install was copied from the cache entry, its archives checked
+    against the entry's own hashes, rather than built."""
+    cache_inputs: dict[str, str] = field(default_factory=dict)
+    """What the key covers: the pinned toolchain (and the image it runs in),
+    the acados source's hash, the toolchain file's and the target's flags."""
+    cache_note: str | None = None
+    """Why a present entry was not used (an archive that no longer hashes as
+    recorded), when one was not."""
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +550,128 @@ def _stage_acados_source(source: Path, build_dir: Path) -> Path:
     return staged
 
 
+def _cache_root() -> Path | None:
+    value = os.environ.get(DEPS_CACHE_ENV)
+    if value is not None and value.strip().lower() in ("off", "0", "no", ""):
+        return None
+    return Path(value).expanduser() if value else DEFAULT_DEPS_CACHE.expanduser()
+
+
+def _source_hash(source: Path) -> str:
+    """BLAKE3 over what the archives' build reads of the acados source (the
+    staged copy's files): each relative path, its size and its bytes."""
+    digest = blake3.blake3()
+    for here, dirs, files in os.walk(source):
+        at = Path(here)
+        skip = {".git"}
+        if at == source:
+            skip |= _STAGE_SKIP_TOP
+        elif at == source / "interfaces":
+            skip |= _STAGE_SKIP_INTERFACES
+        dirs[:] = sorted(d for d in dirs if d not in skip)
+        for name in sorted(files):
+            path = at / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            data = path.read_bytes()
+            digest.update(str(path.relative_to(source)).encode() + b"\0")
+            digest.update(len(data).to_bytes(8, "little"))
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def dep_cache_key(plan: DepBuildPlan, image: str | None) -> tuple[str, dict[str, str]]:
+    """The cache key of ``plan``'s install: BLAKE3 of the pinned toolchain
+    (and the image's id when the compiler runs in one), the acados source's
+    hash, the toolchain file's bytes and the configure flags (paths taken
+    out), and the inputs it covers."""
+    from .toolchain_image import image_id
+
+    pin = plan.target.toolchain
+    paths = {
+        str(plan.acados_source_dir): "<source>",
+        str(plan.build_dir): "<build>",
+        str(plan.install_prefix): "<prefix>",
+        str(plan.toolchain_file): "<toolchain-file>",
+    }
+    flags = [
+        "=".join(paths.get(part, part) for part in arg.split("=", 1))
+        if "=" in arg
+        else paths.get(arg, arg)
+        for arg in plan.configure_argv
+    ]
+    inputs = {
+        "toolchain": f"{pin.name} {pin.version} sha256:{pin.expected_sha256}",
+        "toolchain_image": image_id(image) if image is not None else "",
+        "acados_source": _source_hash(plan.acados_source_dir),
+        "toolchain_file": blake3.blake3(plan.toolchain_file.read_bytes()).hexdigest(),
+        "flags": " ".join(flags),
+        "target_family": plan.target.family,
+    }
+    key = blake3.blake3(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    return key, inputs
+
+
+def _from_cache(
+    plan: DepBuildPlan, entry: Path
+) -> tuple[tuple[tuple[str, bytes], ...] | None, str | None]:
+    """Copy ``entry``'s install into the plan's prefix and check each archive
+    there against the entry's recorded hash; ``(hashes, None)`` on a match,
+    ``(None, why)`` otherwise (the copy is then discarded)."""
+    try:
+        recorded = json.loads((entry / _CACHE_ENTRY).read_text())["archives"]
+    except (OSError, ValueError, KeyError) as exc:
+        return None, f"cache entry {entry.name} has no readable {_CACHE_ENTRY}: {exc}"
+    for sub in ("lib", "include"):
+        if (entry / sub).is_dir():
+            shutil.copytree(entry / sub, plan.install_prefix / sub, dirs_exist_ok=True)
+    hashes = []
+    for path in plan.archive_paths:
+        if not path.exists():
+            return None, f"cache entry {entry.name} lacks {path.name}"
+        digest = blake3.blake3(path.read_bytes()).digest()
+        if recorded.get(path.name) != digest.hex():
+            return None, (
+                f"cache entry {entry.name}'s {path.name} hashes to {digest.hex()}, "
+                f"not the {recorded.get(path.name)} it recorded: rebuilt, not linked"
+            )
+        hashes.append((path.name, digest))
+    return tuple(hashes), None
+
+
+def _to_cache(
+    plan: DepBuildPlan,
+    root: Path,
+    key: str,
+    inputs: dict[str, str],
+    hashes: tuple[tuple[str, bytes], ...],
+) -> None:
+    """Store the plan's install as entry ``key`` (written aside, then renamed
+    into place, so a reader sees a whole entry or none)."""
+    import tempfile
+
+    root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{key[:12]}-", dir=root))
+    for sub in ("lib", "include"):
+        if (plan.install_prefix / sub).is_dir():
+            shutil.copytree(plan.install_prefix / sub, staging / sub)
+    (staging / _CACHE_ENTRY).write_text(
+        json.dumps(
+            {"key": key, "inputs": inputs, "archives": {n: h.hex() for n, h in hashes}},
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    entry = root / key
+    if entry.exists():
+        shutil.rmtree(entry, ignore_errors=True)
+    try:
+        staging.rename(entry)
+    except OSError:  # another build stored it first: theirs stands
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def execute_dep_build(
     plan: DepBuildPlan, *, timeout_s: float = 1800.0
 ) -> CrossBuiltDeps:
@@ -546,6 +687,14 @@ def execute_dep_build(
     into its source tree, so a source tree that is the host's own acados
     install is left as it was. The build dir is created if needed; an
     existing one is reused (CMake handles incremental reconfigure).
+
+    The install is cached (:data:`DEPS_CACHE_ENV`, default
+    ``~/.cache/jaxility/deps``; ``off`` to disable) under the key
+    :func:`dep_cache_key` gives it: a later build with the same pinned
+    toolchain, acados source and flags copies the entry's archives and headers
+    into its prefix and checks each archive against the entry's recorded hash
+    before anything links it; an archive that no longer hashes as recorded
+    sends the build back to source (``cache_note`` says why).
 
     Raises
     ------
@@ -577,6 +726,29 @@ def execute_dep_build(
 
     plan.build_dir.mkdir(parents=True, exist_ok=True)
     plan.install_prefix.mkdir(parents=True, exist_ok=True)
+
+    root = _cache_root()
+    key: str | None = None
+    inputs: dict[str, str] = {}
+    note: str | None = None
+    if root is not None:
+        key, inputs = dep_cache_key(plan, image)
+        entry = root / key
+        if (entry / _CACHE_ENTRY).is_file():
+            cached, note = _from_cache(plan, entry)
+            if cached is not None:
+                return CrossBuiltDeps(
+                    target=plan.target,
+                    install_prefix=plan.install_prefix,
+                    include_dirs=plan.include_dirs,
+                    link_args=plan.link_args,
+                    archive_hashes=cached,
+                    cache_entry=key,
+                    cache_hit=True,
+                    cache_inputs=inputs,
+                )
+            for path in plan.archive_paths:  # never link the copy that failed
+                path.unlink(missing_ok=True)
 
     # acados' configure writes into its source tree (blasfeo's
     # blasfeo_target.h, lib/link_libs.json, lib/git_commit_hash), which a
@@ -626,12 +798,18 @@ def execute_dep_build(
     hashes = tuple(
         (p.name, blake3.blake3(p.read_bytes()).digest()) for p in plan.archive_paths
     )
+    if root is not None and key is not None:
+        _to_cache(plan, root, key, inputs, hashes)
     return CrossBuiltDeps(
         target=plan.target,
         install_prefix=plan.install_prefix,
         include_dirs=plan.include_dirs,
         link_args=plan.link_args,
         archive_hashes=hashes,
+        cache_entry=key,
+        cache_hit=False,
+        cache_inputs=inputs,
+        cache_note=note,
     )
 
 

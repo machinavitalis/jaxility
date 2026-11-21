@@ -142,6 +142,25 @@ class ValidationRecord(BaseModel):
     )
 
 
+class DependencyCacheRecord(BaseModel):
+    """Which cached install of a cross build's dependencies was used.
+
+    The entry's key is in the content hash (``toolchain_versions``'
+    ``dep-cache-entry``); whether the build took it from the cache is not,
+    since the same inputs give the same archives either way.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    entry: str = Field(description="The cache entry's key (BLAKE3 hex).")
+    hit: bool = Field(
+        description="Copied from the entry, each archive checked against its hash."
+    )
+    note: str | None = Field(
+        default=None, description="Why a present entry was not used, when it was not."
+    )
+
+
 class Manifest(BaseModel):
     """Attestation manifest schema v0 (ADR-005)."""
 
@@ -198,6 +217,13 @@ class Manifest(BaseModel):
         description=(
             "Signature over :meth:`content_hash`. ``None`` for OSS "
             "hash-chain manifests; populated by an enterprise signer."
+        ),
+    )
+    dependency_cache: DependencyCacheRecord | None = Field(
+        default=None,
+        description=(
+            "The cached dependency install a cross build used. **Excluded "
+            "from the content hash**; its key is in ``toolchain_versions``."
         ),
     )
     validation: ValidationRecord | None = Field(

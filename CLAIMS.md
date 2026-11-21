@@ -336,7 +336,15 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   (`ARMV8A_ARM_CORTEX_A76` for the Pi 5). `cross_build_for_target(...,
   deps=...)` links the controller against the produced archives and
   records each archive's BLAKE3 hash in the manifest under
-  `dep-archive:<name>` for provenance. The plan layer (configure/build
+  `dep-archive:<name>` for provenance. The install is cached
+  (`JAXILITY_DEPS_CACHE`) by the pinned toolchain (and its image's id), the
+  acados source's hash and the target's flags; a hit is copied in and each
+  archive checked against the entry's own hash before it is linked (one that
+  no longer matches is rebuilt, not linked), and the manifest names the entry
+  (`dep-cache-entry` in the content hash, `dependency_cache.hit` outside it).
+  A Pi 5 cart-pole build in the toolchain image: 32.3 s from source, 4.1 s
+  from the cache, the two manifests' content hashes equal. Evidence:
+  `test/unit/test_builder_deps_cache.py` (the timed build in the slow tier). The plan layer (configure/build
   argv, link-arg grouping, include dirs) is deterministic and verified
   on every host; the real cross-build + end-to-end link is a Tier-B
   test that runs where the aarch64 toolchain **and** an acados source

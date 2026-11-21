@@ -23,7 +23,12 @@ manual shell setup. Users who installed acados elsewhere can export
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
+
+# The suite's dependency builds (real or faked) cache into a directory of its
+# own, never the user's ~/.cache/jaxility/deps (jaxility.builder_deps).
+os.environ["JAXILITY_DEPS_CACHE"] = tempfile.mkdtemp(prefix="jaxility-test-deps-cache-")
 
 
 def _default_acados_root() -> Path | None:

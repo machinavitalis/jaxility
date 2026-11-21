@@ -96,7 +96,10 @@ name `jaxility targets` lists: the host and Cortex-A profiles build the OCP
 controller (Cortex-A cross-builds acados with the pinned Arm toolchain; on a
 machine without it, such as macOS on Apple silicon, set
 `JAXILITY_TOOLCHAIN_IMAGE` to a local image that holds it and the build runs
-there, from a copy of the acados source); bare-metal profiles (`cortex-m4`) are refused for OCP controllers and take a
+there, from a copy of the acados source; acados' cross-built libraries are
+cached in `~/.cache/jaxility/deps`, `JAXILITY_DEPS_CACHE` to move it or `off`,
+each archive checked against the entry's hash before it is linked, and the
+manifest's `dependency_cache` names the entry); bare-metal profiles (`cortex-m4`) are refused for OCP controllers and take a
 fixed control law instead (below). The build writes `manifest.json` into
 `--work-dir`, and beside it `validation.json`: the controller checked against
 its source (the translation validation below, on the host-compiled C; a
