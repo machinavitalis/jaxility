@@ -253,6 +253,11 @@ live in commits, not here.
   bare), acados' example `main_*.c` programs stay out of the shared object,
   as for bare metal, and the generated sources' directory is mapped out of
   the bytes (`-ffile-prefix-map`), so acados' asserts do not carry it.
+- **The acados source is only read, on either route** (`build_cross_deps`,
+  `execute_dep_build`). With the cross compiler on `PATH`, the dependency
+  build configures a copy of the acados source under its build directory, as
+  the image route does, so a source tree that is the host's own acados
+  install keeps its `lib/link_libs.json` and blasfeo's target header.
 - **A value's error is capped by its format** (`error_bound_over`,
   `propose_word_lengths`). A fixed-point value stays inside its format, so
   its error is at most the format's reach from its range: a back-calculation

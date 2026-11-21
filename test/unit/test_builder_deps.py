@@ -326,6 +326,86 @@ def test_make_archive_deterministic_missing_objcopy_raises(
 
 _HAVE_AARCH64 = shutil.which("aarch64-none-linux-gnu-gcc") is not None
 _HAVE_CMAKE = shutil.which("cmake") is not None
+
+
+def _tree_digest(root: Path) -> dict[str, bytes]:
+    """Every file under ``root`` (but ``.git``) by its path, to its BLAKE3."""
+    import blake3
+
+    return {
+        str(p.relative_to(root)): blake3.blake3(p.read_bytes()).digest()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and ".git" not in p.relative_to(root).parts
+    }
+
+
+# acados' configure writes these into its *source* tree; a host install reads
+# them (acados_template reads lib/link_libs.json, the host's headers include
+# blasfeo_target.h). The fake does the same, and installs three archives.
+_FAKE_ACADOS_CMAKE = """\
+cmake_minimum_required(VERSION 3.10)
+project(fake_acados NONE)
+file(WRITE ${PROJECT_SOURCE_DIR}/lib/link_libs.json
+     "{\\"target\\": \\"${BLASFEO_TARGET}\\"}")
+file(WRITE ${PROJECT_SOURCE_DIR}/lib/git_commit_hash "cross")
+file(WRITE ${PROJECT_SOURCE_DIR}/external/blasfeo/include/blasfeo_target.h
+     "#define TARGET_${BLASFEO_TARGET}\\n")
+file(WRITE ${PROJECT_BINARY_DIR}/fake.a "!<arch>\\n")
+foreach(name acados hpipm blasfeo)
+  install(FILES ${PROJECT_BINARY_DIR}/fake.a DESTINATION lib RENAME lib${name}.a)
+endforeach()
+"""
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not _HAVE_CMAKE, reason="needs cmake on PATH")
+def test_host_route_dep_build_leaves_the_acados_source_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host route (the cross compiler on PATH) configures a copy of the
+    acados source, as the image route does: a source tree that is the host's
+    own acados install keeps its ``link_libs.json`` and blasfeo's target
+    header byte for byte, hashed before and after the build."""
+    source = tmp_path / "acados"
+    (source / "lib").mkdir(parents=True)
+    (source / "external" / "blasfeo" / "include").mkdir(parents=True)
+    (source / "CMakeLists.txt").write_text(_FAKE_ACADOS_CMAKE)
+    (source / "lib" / "link_libs.json").write_text('{"target": "host"}')
+    (source / "lib" / "libacados.dylib").write_bytes(b"host library")
+    (source / "external" / "blasfeo" / "include" / "blasfeo_target.h").write_text(
+        "#define TARGET_ARMV8A_APPLE_M1\n"
+    )
+    # The pinned cross compiler "on PATH": a gcc the check finds and the
+    # objcopy the archives' normalization runs.
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    for name, body in (
+        ("aarch64-none-linux-gnu-gcc", "exit 0"),
+        ("aarch64-none-linux-gnu-objcopy", 'cp "$2" "$3"'),
+    ):
+        (shims / name).write_text(f"#!/bin/sh\n{body}\n")
+        (shims / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shims}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.delenv("JAXILITY_TOOLCHAIN_IMAGE", raising=False)
+
+    before = _tree_digest(source)
+    deps = build_cross_deps(
+        target=PI5,
+        acados_source_dir=source,
+        build_dir=tmp_path / "build",
+        install_prefix=tmp_path / "prefix",
+    )
+
+    assert _tree_digest(source) == before
+    assert {name for name, _ in deps.archive_hashes} == {
+        f"lib{n}.a" for n in _CORE_ARCHIVES
+    }
+    # The configure ran, on the copy: the target's header is there, not here.
+    staged = tmp_path / "build" / "acados-source"
+    header = staged / "external" / "blasfeo" / "include" / "blasfeo_target.h"
+    assert header.read_text() == "#define TARGET_ARMV8A_ARM_CORTEX_A76\n"
+
+
 _ACADOS_SRC = _acados_source_dir()
 _IMAGE = "jaxility-cross-aarch64"
 
@@ -368,14 +448,17 @@ def cross_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.skipif(not _TIER_B, reason=_TIER_B_REASON)
 @pytest.mark.usefixtures("cross_toolchain")
 def test_build_cross_deps_pi5_produces_archives(tmp_path: Path) -> None:
-    """Tier B — cross-build the acados deps for Pi 5 and check the archives."""
+    """Tier B — cross-build the acados deps for Pi 5 and check the archives;
+    the acados source tree is the same, file for file, after the build."""
     assert _ACADOS_SRC is not None
+    before = _tree_digest(_ACADOS_SRC)
     deps = build_cross_deps(
         target=PI5,
         acados_source_dir=_ACADOS_SRC,
         build_dir=tmp_path / "build",
         install_prefix=tmp_path / "prefix",
     )
+    assert _tree_digest(_ACADOS_SRC) == before
     names = {name for name, _ in deps.archive_hashes}
     assert names == {f"lib{n}.a" for n in _CORE_ARCHIVES}
     for _, digest in deps.archive_hashes:

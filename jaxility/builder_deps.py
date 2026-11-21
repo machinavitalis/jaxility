@@ -540,11 +540,12 @@ def execute_dep_build(
     toolchain's local image named (``JAXILITY_TOOLCHAIN_IMAGE``,
     :mod:`jaxility.toolchain_image`): with the compiler not on PATH, the
     configure, the build and the archives' normalization run in that image
-    (its own ``cmake``), never pulled, from a copy of the acados source
-    under the build dir (the configure writes into its source tree), the
-    source itself and the toolchain file mounted read-only. The build dir
-    is created if needed; an existing one is reused (CMake handles
-    incremental reconfigure).
+    (its own ``cmake``), never pulled, the source itself and the toolchain
+    file mounted read-only. Either way the configure reads a copy of the
+    acados source under the build dir (``acados-source``), since it writes
+    into its source tree, so a source tree that is the host's own acados
+    install is left as it was. The build dir is created if needed; an
+    existing one is reused (CMake handles incremental reconfigure).
 
     Raises
     ------
@@ -577,17 +578,18 @@ def execute_dep_build(
     plan.build_dir.mkdir(parents=True, exist_ok=True)
     plan.install_prefix.mkdir(parents=True, exist_ok=True)
 
-    configure = plan.configure_argv
+    # acados' configure writes into its source tree (blasfeo's
+    # blasfeo_target.h, lib/link_libs.json, lib/git_commit_hash), which a
+    # host install reads: both routes configure a copy under the build dir.
+    # In the image the copy sits at one path whatever the build directory,
+    # so the archives do not depend on it.
+    staged = _stage_acados_source(plan.acados_source_dir, plan.build_dir)
     binds: dict[Path | str, str] = {}
     if image is not None:
-        # acados' configure writes into its source tree (blasfeo's
-        # blasfeo_target.h, lib/link_libs.json), which a host install uses:
-        # it builds from a copy, at one path in the image whatever the
-        # build directory, so the archives do not depend on it.
-        staged = _stage_acados_source(plan.acados_source_dir, plan.build_dir)
         binds[staged] = _IMAGE_ACADOS_DIR
-        source = str(plan.acados_source_dir)
-        configure = tuple(_IMAGE_ACADOS_DIR if a == source else a for a in configure)
+    source = str(plan.acados_source_dir)
+    copy = _IMAGE_ACADOS_DIR if image is not None else str(staged)
+    configure = tuple(copy if a == source else a for a in plan.configure_argv)
 
     def where(argv: tuple[str, ...]) -> tuple[str, ...]:
         if image is None:
