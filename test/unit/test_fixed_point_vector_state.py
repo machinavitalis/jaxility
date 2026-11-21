@@ -168,6 +168,66 @@ def test_a_state_space_controller_is_bounded_across_steps(resonant_run) -> None:
         assert x_err <= bounds[k][0] and u_err <= bounds[k][1]
 
 
+# The same resonant controller with back-calculation anti-windup: the clipped
+# command's shortfall fed back into the state, so the state's way back passes
+# a clip.
+ANTI_WINDUP = np.array([0.0, 0.1])
+
+
+def _resonant_anti_windup(x: Any, y: Any) -> tuple[Any, Any]:
+    u = jnp.dot(jnp.asarray(GAIN_OUT), x) + 0.5 * y
+    v = jnp.clip(u, -1.0, 1.0)
+    x_next = (
+        jnp.asarray(RESONANCE) @ x
+        + jnp.asarray(GAIN_IN) * y
+        + jnp.asarray(ANTI_WINDUP) * (v - u)
+    )
+    return x_next, v
+
+
+@pytest.mark.unit
+def test_a_contracting_loop_through_a_clip_is_bounded_across_steps() -> None:
+    """A clip, min, max or abs on the state's way back scales its error by a
+    factor of at most one, so the loop's map lies between its vertices'; when
+    one quadratic norm contracts at every vertex the state is bounded across
+    steps, near the integer run, where element by element it reached its
+    formats' limits."""
+    t = np.arange(3000) * 1e-3
+    y = 1.6 * np.sin(2 * np.pi * 50 * t)  # drives the command into its limit
+    fn = jax.jit(_resonant_anti_windup)
+    x, records = np.zeros(2), []
+    for v in y:
+        records.append((x.copy(), np.array(v)))
+        x = np.asarray(fn(x, v)[0])
+    ctrl = to_fixed_point(
+        _resonant_anti_windup,
+        recorded=records,
+        word_length=16,
+        feedback={0: 0},
+        input_names=("state", "measurement"),
+        output_names=("next_state", "command"),
+    )
+    bounds = list(ctrl._running_bounds(3000))
+    elementwise = list(ctrl._running_bounds(3000, across_steps=False))
+    raw, x = ctrl.quantize_input(0, np.zeros(2)), np.zeros(2)
+    worst_x = worst_u = 0.0
+    for k, v in enumerate(y):
+        raw, u_raw = ctrl.step_int(raw, ctrl.quantize_input(1, v))
+        x, u = fn(x, v)
+        x_err = float(np.max(np.abs(ctrl.dequantize_output(0, raw) - np.asarray(x))))
+        u_err = abs(float(ctrl.dequantize_output(1, u_raw)) - float(u))
+        assert x_err <= bounds[k][0] and u_err <= bounds[k][1]
+        worst_x, worst_u = max(worst_x, x_err), max(worst_u, u_err)
+    for new, old in zip(bounds, elementwise):
+        assert new[0] <= old[0] and new[1] <= old[1]
+    # element by element the state's bound reached its format's limit (1.56)
+    assert elementwise[-1][0] > 50 * bounds[-1][0]
+    # across steps it levels off, about 1 / (1 - rho) of the step's own error
+    # (rho 0.9926 in the norm found): within 200 times the integer run's worst
+    assert bounds[-1][0] <= bounds[999][0] * (1 + 1e-3)
+    assert bounds[-1][0] < 200 * worst_x and bounds[-1][1] < 200 * worst_u
+
+
 @pytest.fixture(scope="module")
 def back_calc_pi() -> tuple[Any, list[tuple[Any, ...]]]:
     jaxonomy = pytest.importorskip("jaxonomy")
@@ -197,8 +257,9 @@ def back_calc_pi() -> tuple[Any, list[tuple[Any, ...]]]:
 
 @pytest.mark.unit
 def test_a_back_calculation_pi_bound_is_never_looser(back_calc_pi) -> None:
-    """The PI's state passes its limit's ``clip``: not linear between steps,
-    so its bound is the element-by-element one, step for step."""
+    """The PI's state passes its limit's ``clip`` and is an integrator while
+    the command is inside it: no norm contracts at that vertex, so its bound is
+    the element-by-element one, step for step."""
     step, records = back_calc_pi
     for word_length in (16, 32):
         ctrl = to_fixed_point(step, recorded=records, word_length=word_length)

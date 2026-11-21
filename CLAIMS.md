@@ -285,7 +285,12 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   12 over 300 steps from 144 starts), certified at 16 bits for 0.2; a
   resonant controller with a limited output within 5 to 7 times its
   integer run's error at 16 bits over 3,000 samples, where the
-  element-by-element bound reached its formats' limits. Evidence:
+  element-by-element bound reached its formats' limits. Through a clip on the
+  state's way back (the same controller with back-calculation anti-windup)
+  the state is bounded in a quadratic norm that contracts at every vertex of
+  the clip, within 108 times the integer run's worst at 16 bits, against its
+  format's limit element by element; the back-calculation PI's bound is the
+  element-by-element one, step for step. Evidence:
   `test/unit/test_word_length_proposal.py`,
   `test/unit/test_fixed_point_stateless.py`,
   `test/unit/test_fixed_point_run_bound.py`,

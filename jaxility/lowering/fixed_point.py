@@ -473,6 +473,7 @@ class FixedPointController:
             instrs = [*prog.temps, *(ins for out in prog.outputs for ins in out)]
             boxes = [np.array([e for _, i in lin.pairs for e in fresh[i]])]
             added_max = np.zeros_like(boxes[0])
+            in_norm = math.inf  # |e_k|_P, carried by a loop with a norm
         for k in range(n_steps):
             t_err, o_err, roomy = _bounds(prog, in_err)
             if prog.overflow == "wrap" and not roomy:
@@ -498,13 +499,26 @@ class FixedPointController:
                 )
                 added_max = np.maximum(added_max, step)
                 n_state = len(added_max)
-                if k + 1 <= lin.m:
-                    start, power = boxes[0], lin.powers[k + 1]
-                    tail = lin.sums[k + 1]
+                if lin.norm is not None:
+                    # |e_{k+1}|_P <= rho |e_k|_P + |f_k|_P, each element of
+                    # e at most |e|_P / sqrt(mu) and |f|_P <= sqrt(big) |f|_2;
+                    # the state's last box tightens |e_k|_P too.
+                    rho, mu, big = lin.norm
+                    root = math.sqrt(big)
+                    last = _up(root * math.sqrt(float(np.sum(boxes[-1] ** 2))))
+                    held = min(in_norm, _up(last * (1 + 4 * n_state * _F64_UNIT)))
+                    f_p = _up(root * math.sqrt(float(np.sum(step**2))))
+                    in_norm = _up(_up(rho * held) + f_p)
+                    each = _up(in_norm / math.sqrt(mu))
+                    nxt = np.full(n_state, each)
                 else:
-                    start, power = boxes[k + 1 - lin.m], lin.powers[lin.m]
-                    tail = lin.sums[lin.m]
-                nxt = _lifted(power @ start + tail @ added_max, 2 * n_state)
+                    if k + 1 <= lin.m:
+                        start, power = boxes[0], lin.powers[k + 1]
+                        tail = lin.sums[k + 1]
+                    else:
+                        start, power = boxes[k + 1 - lin.m], lin.powers[lin.m]
+                        tail = lin.sums[lin.m]
+                    nxt = _lifted(power @ start + tail @ added_max, 2 * n_state)
                 pos = 0
                 for o, _ in lin.pairs:
                     size = len(o_err[o])
@@ -2053,6 +2067,87 @@ class _LinearLoop:
     m: int
     """The block length: ``powers[m]``'s rows sum below one."""
 
+    norm: tuple[float, float, float] | None = None
+    """When the state's way back passes a clip, a min, a max or an abs:
+    ``(rho, mu, big)``, a quadratic norm ``|e|_P`` in which the loop's map at
+    every vertex of those factors (each in ``[0, 1]``, an abs's in
+    ``[-1, 1]``) contracts by ``rho``, with ``mu`` at or below ``P``'s least
+    eigenvalue and ``big`` at or above its greatest. :attr:`powers` are then
+    unused."""
+
+
+_LIPSCHITZ_NODES = 8
+"""Most clip, min, max or abs operations on the state's way back whose
+vertices the cross-step bound enumerates."""
+
+_NORM_STATES = 16
+"""The largest state the quadratic norm is sought for."""
+
+
+def _pd(matrix: np.ndarray, shift: float) -> bool:
+    """Whether ``matrix - shift * I`` (symmetric) is positive definite, by a
+    Cholesky factorization of it less a margin for the factorization's own
+    rounding (a positive definite result of the shifted factorization is
+    one of the unshifted matrix)."""
+    n = matrix.shape[0]
+    a = 0.5 * (matrix + matrix.T)
+    margin = 4.0 * (n + 2) * _F64_UNIT * float(np.sum(np.abs(np.diag(a)))) + 1e-300
+    try:
+        np.linalg.cholesky(a - (shift + margin) * np.eye(n))
+    except np.linalg.LinAlgError:
+        return False
+    return True
+
+
+def _norm_contraction(
+    vertices: list[np.ndarray], errors: list[np.ndarray]
+) -> tuple[float, float, float] | None:
+    """A quadratic norm in which every vertex map contracts: ``(rho, mu,
+    big)``, or ``None``. ``errors[v]`` bounds ``|J_v - vertices[v]|`` (the
+    exact map against its float), carried into the check."""
+    n = vertices[0].shape[0]
+    if n > _NORM_STATES:
+        return None
+    centre = np.mean(np.stack(vertices), axis=0)
+    candidates = [np.eye(n)]
+    try:
+        # The discrete Lyapunov equation of the centre: C' P C - P = -I.
+        kron = np.kron(centre.T, centre.T)
+        vec = np.linalg.solve(np.eye(n * n) - kron, np.eye(n).ravel())
+        lyap = vec.reshape(n, n)
+        candidates.append(0.5 * (lyap + lyap.T))
+    except np.linalg.LinAlgError:
+        pass
+    best: tuple[float, np.ndarray] | None = None
+    for p in candidates:
+        if not np.all(np.isfinite(p)) or np.linalg.eigvalsh(p).min() <= 0:
+            continue
+        rho = 0.0
+        for j in vertices:
+            gen = np.linalg.solve(p, j.T @ p @ j)
+            rho = max(rho, float(np.sqrt(max(np.linalg.eigvals(gen).real.max(), 0.0))))
+        if best is None or rho < best[0]:
+            best = (rho, p)
+    if best is None or best[0] >= 1.0:
+        return None
+    estimate, p = best
+    rho = estimate + 0.05 * (1.0 - estimate)
+    abs_p = np.abs(p)
+    gamma = 4.0 * (2 * n + 2) * _F64_UNIT
+    for j, dj in zip(vertices, errors):
+        product = j.T @ p @ j
+        # |J'PJ - fl(Jf'PJf)| by the products' rounding and the map's own.
+        mag = np.abs(j) + dj
+        err = gamma * (np.abs(j).T @ abs_p @ np.abs(j)) + 2.0 * (dj.T @ abs_p @ mag)
+        shift = float(np.max(_lifted(np.maximum(err.sum(axis=0), err.sum(axis=1)), n)))
+        if not _pd(rho * rho * p - product, shift):
+            return None
+    eig = np.linalg.eigvalsh(p)
+    mu, big = 0.9 * float(eig.min()), 1.1 * float(eig.max())
+    if not (_pd(p, mu) and _pd(big * np.eye(n) - p, 0.0)):
+        return None
+    return rho, mu, big
+
 
 def _linear_loop(prog: _Program, loop: Mapping[int, int]) -> _LinearLoop | None:
     """The loop's linear map and its powers, or ``None`` when a path from the
@@ -2068,6 +2163,9 @@ def _linear_loop(prog: _Program, loop: Mapping[int, int]) -> _LinearLoop | None:
         return None
     Coef = dict[int, Fraction]
     temps: list[Coef | None] = []
+    choice: dict[int, int] = {}
+    nodes: list[int] = []
+    where = {"g": 0, "union": 0}
 
     def operand(op: _Operand) -> Coef | None:
         if op.src == "in":
@@ -2101,20 +2199,99 @@ def _linear_loop(prog: _Program, loop: Mapping[int, int]) -> _LinearLoop | None:
                 if op.src == "const":
                     real = Fraction(op.real)
                     return {s: real * c for s, c in coefs[1 - k].items()}
-        return None  # a product of signals, abs, max or min of the state
+            return None  # a product of signals, one of them the state
+        if kind in ("max", "min", "abs"):
+            # 1-Lipschitz: the error out is a factor of the error in, at a
+            # vertex of its range: max / min one operand's or the other's
+            # (a convex weight between them), abs the operand's or its negation.
+            g = where["g"]
+            if g not in nodes:
+                nodes.append(g)
+            if where["union"]:
+                # Finding the nodes: depend on whatever either operand reads.
+                merged = dict(coefs[0])
+                for other in coefs[1:]:
+                    merged.update({k: v for k, v in other.items() if k not in merged})
+                return merged
+            pick = choice.get(g, 1)
+            if kind == "abs":
+                return dict(coefs[0]) if pick else {s: -c for s, c in coefs[0].items()}
+            return dict(coefs[0] if pick else coefs[1])
+        return None
 
-    for ins in prog.temps:
-        temps.append(linear(ins))
-    outs = [[linear(ins) for ins in out] for out in prog.outputs]
-    exact = np.zeros((n, n), dtype=object)
-    exact[:] = Fraction(0)
-    for o, _ in pairs:
-        for j, row in enumerate(outs[o]):
-            if row is None:
+    def coefficients(picked: dict[int, int]) -> tuple[Any, Any]:
+        choice.clear()
+        choice.update(picked)
+        temps.clear()
+        for g, ins in enumerate(prog.temps):
+            where["g"] = g
+            temps.append(linear(ins))
+        outs = []
+        g = len(prog.temps)
+        for out in prog.outputs:
+            row = []
+            for ins in out:
+                where["g"] = g
+                row.append(linear(ins))
+                g += 1
+            outs.append(row)
+        return list(temps), outs
+
+    def matrix(outs: Any) -> np.ndarray | None:
+        exact = np.zeros((n, n), dtype=object)
+        exact[:] = Fraction(0)
+        for o, _ in pairs:
+            for j, row in enumerate(outs[o]):
+                if row is None:
+                    return None
+                for s, c in row.items():
+                    exact[slot[(loop[o], j)], s] = c
+        return exact
+
+    # Find every clip, min, max or abs the state can reach, whichever vertex
+    # the ones before take; what reads the state under any of them must keep
+    # inside its format.
+    where["union"] = 1
+    temps_u, outs_u = coefficients({})
+    where["union"] = 0
+    if matrix(outs_u) is None:
+        return None
+    found = list(nodes)
+    dependent = tuple(
+        bool(c) or g in found
+        for g, c in enumerate((*temps_u, *(c for out in outs_u for c in out)))
+    )
+    _, outs_1 = coefficients({})
+    exact = matrix(outs_1)
+    if exact is None:
+        return None
+    if nodes != found:
+        return None
+    if nodes:
+        if len(nodes) > _LIPSCHITZ_NODES:
+            return None
+        vertices, errors = [], []
+        for mask in range(1 << len(nodes)):
+            picked = {g: (mask >> b) & 1 for b, g in enumerate(nodes)}
+            _, outs_v = coefficients(picked)
+            exact_v = matrix(outs_v)
+            if exact_v is None or nodes != found:
                 return None
-            for s, c in row.items():
-                exact[slot[(loop[o], j)], s] = c
-    dependent = tuple(bool(c) for c in (*temps, *(c for out in outs for c in out)))
+            vertices.append(np.array([[float(c) for c in r] for r in exact_v]))
+            errors.append(
+                np.array(
+                    [
+                        [_frac_up(abs(c - Fraction(float(c)))) for c in r]
+                        for r in exact_v
+                    ]
+                )
+            )
+        norm = _norm_contraction(vertices, errors)
+        if norm is None:
+            return None
+        return _LinearLoop(
+            pairs=pairs, dependent=dependent, powers=(), sums=(), m=0, norm=norm
+        )
 
     jf = np.array([[float(c) for c in r] for r in exact], dtype=np.float64)
     dj = np.array(

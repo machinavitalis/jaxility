@@ -621,13 +621,21 @@ the loop's own map where every operation from the state to the fed-back
 output is linear in it (a state-space controller, an observer, a filter), so
 a loop that contracts is bounded a block of steps at a time: a damped
 rotation (spectral radius 0.99, ranges of ±20) stays within 143 LSBs at 32
-bits over 3,000 steps, the integer run's worst 12 LSBs. A state that passes
-a limit, an `abs` or a product of signals on its way back (the PI's
-anti-windup `clip`) is carried element by element, each element's bound
-taken on its own, and such a loop whose elements feed each other can still
-be bounded by a factor a step though it contracts. The cross-step bound
-looks for a contracting block of at most 512 steps; a loop slower than
-that keeps the element-by-element bound. A refused tolerance states the
+bits over 3,000 steps, the integer run's worst 12 LSBs. A state whose way
+back passes a `clip`, a `min`, a `max` or an `abs` (at most 8 of them) is
+carried by the loop's maps at their vertices, each a factor of at most one:
+when one quadratic norm contracts at every vertex (verified by Cholesky
+factorizations with a margin for their rounding), the state is bounded in
+that norm across steps, a resonant controller with back-calculation
+anti-windup within 108 times its integer run's worst at 16 bits (0.0135
+against 1.56 element by element). That norm is coarser than the linear
+loop's block bound (about `1 / (1 - rho)` of a step's own error). A loop
+that does not contract at a vertex (the back-calculation PI, an integrator
+while its command is inside the limit), a product of signals on the way
+back, or a state of more than 16 elements keeps the element-by-element
+bound, which can grow by a factor a step though the loop contracts. The
+linear block bound looks for a contracting block of at most 512 steps; a
+slower loop keeps the element-by-element bound. A refused tolerance states the
 whole run's bound and the longest run that holds (`FixedPointBoundError`).
 
 ### Static checks: the host's checkers only

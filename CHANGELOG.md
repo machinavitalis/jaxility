@@ -290,6 +290,13 @@ live in commits, not here.
   bounded at 2.1e-6 over 3,000 steps at 32 bits, not 53.7, and certifies at
   16 bits. Bounds and proposals of such controllers are tighter; a loop
   through a limit, as the back-calculation PI's, is unchanged.
+- **A limit on a state's way back is carried across steps**
+  (`error_bound_over`, `propose_word_lengths`). A `clip`, `min`, `max` or
+  `abs` scales its error by a factor of at most one, so the loop's map lies
+  between its vertices'; when one quadratic norm contracts at all of them the
+  state is bounded in that norm across steps. A resonant controller with
+  back-calculation anti-windup is bounded at 0.0135 at 16 bits, not 1.56; the
+  back-calculation PI, an integrator inside its limit, is unchanged.
 - **A refused tolerance names the run that holds**
   (`propose_word_lengths`, `jaxility.errors.FixedPointBoundError`). When no
   word lengths meet a tolerance over `n_steps`, the refusal gives each
