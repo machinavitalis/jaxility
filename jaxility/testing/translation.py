@@ -8,9 +8,9 @@ and the JAX dynamics it was lowered from, and checks each lowering stage it
 can observe on the build host against the source:
 
 * ``jax_to_casadi`` — the CasADi function :func:`~jaxility.lowering.translate`
-  produced, forward-integrated with ERK4 over the compared control sequence,
-  against the JAX source integrated the same way. Tolerances:
-  ``jax-casadi`` × ``float64``.
+  produced against the JAX source: one ERK4 step of each from every state of
+  the solved trajectories under its control. Tolerances: ``jax-casadi`` ×
+  ``float64``.
 * ``casadi_to_acados_c_host`` — the acados-generated C, compiled for the
   build host and loaded as the build's shared library: each step of its
   solved trajectory against one step of the JAX source from the same state
@@ -296,6 +296,24 @@ def _acados_integrator(solver: Any) -> tuple[int | None, str]:
     return int(steps[0]), f"ERK, 4 stages, {int(steps[0])} sub-step(s) per interval"
 
 
+def _one_step(
+    f: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    states: np.ndarray,
+    controls: np.ndarray,
+    dt: float,
+    substeps: int,
+) -> np.ndarray:
+    """The first state, then one step of ``f`` from each state under its
+    control: the rows line up with ``states``."""
+    return np.vstack(
+        [states[:1]]
+        + [
+            _rk4_step(f, states[k], controls[k], dt, substeps)[None]
+            for k in range(len(controls))
+        ]
+    )
+
+
 def default_sweep(x0: Sequence[float]) -> list[list[float]]:
     """The spec's start, then one either side of it along each state, by
     :data:`SWEEP_STEP` ``* max(1, |x0_i|)``."""
@@ -417,7 +435,7 @@ def _solver_trajectory(solver: Any, n: int) -> tuple[np.ndarray, np.ndarray]:
 
 def validate_translation(
     bundle: BuildBundle,
-    source: Callable[[Any, Any], Any],
+    source: Callable[[Any, Any], Any] | None,
     dynamics: CasadiFunction,
     *,
     source_model: str,
@@ -434,9 +452,13 @@ def validate_translation(
     Args
     ----
     bundle : BuildBundle
-        From :func:`jaxility.build_for_target` on a host target.
-    source : callable
-        The JAX dynamics ``f(x, u) -> x_dot`` the build was lowered from.
+        From :func:`jaxility.build_for_target`, or a cross build (its
+        host-side solver runs the same generated C compiled for the host).
+    source : callable | None
+        The JAX dynamics ``f(x, u) -> x_dot`` the build was lowered from;
+        ``None`` for dynamics generated as CasADi (no JAX source): the
+        ``jax_to_casadi`` stage is then not covered and the compiled stage is
+        judged against ``dynamics`` itself.
     dynamics : CasadiFunction
         The translation of ``source`` the build used.
     source_model : str
@@ -474,11 +496,14 @@ def validate_translation(
     sweep = initial_states or default_sweep(spec_x0.tolist())
     starts = [list(map(float, s)) for s in sweep]
 
-    def f_jax(x: np.ndarray, u: np.ndarray) -> np.ndarray:
-        return np.asarray(source(jnp.asarray(x), jnp.asarray(u)), dtype=np.float64)
-
     def f_casadi(x: np.ndarray, u: np.ndarray) -> np.ndarray:
         return np.asarray(dynamics.fn(x, u), dtype=np.float64).reshape(-1)
+
+    def f_jax(x: np.ndarray, u: np.ndarray) -> np.ndarray:
+        assert source is not None
+        return np.asarray(source(jnp.asarray(x), jnp.asarray(u)), dtype=np.float64)
+
+    f_source = f_jax if source is not None else f_casadi
 
     substeps, integrator = _acados_integrator(solver)
     swept: list[SweptStart] = []
@@ -531,28 +556,45 @@ def validate_translation(
         _pin_start(solver, spec_x0)
     assert first_solve is not None
 
-    # The translation: the CasADi function against the JAX source, one ERK4
-    # step a period, over every start's controls.
-    source_rollouts, casadi_rollouts = [], []
-    for c_states, controls in solved_runs:
-        x0 = c_states[0]
-        source_rollouts.append(quantities(_erk4(f_jax, x0, controls, dt_s), controls))
-        casadi_rollouts.append(
-            quantities(_erk4(f_casadi, x0, controls, dt_s), controls)
+    # The translation: one ERK4 step of the CasADi function against one of the
+    # JAX source, from each state of every start's solved trajectory under its
+    # control. Step by step, not a rollout: a rollout amplifies the evaluators'
+    # rounding through the plant (a six-joint arm's reached 1e-11 over 20
+    # steps, one step from the same state differing by 1e-14).
+    stages: list[StageResult] = []
+    not_covered = list(STAGES_NOT_COVERED)
+    why = dict(NOT_COVERED_WHY)
+    if source is not None:
+        source_rollouts, casadi_rollouts = [], []
+        for c_states, controls in solved_runs:
+            source_rollouts.append(
+                quantities(_one_step(f_jax, c_states, controls, dt_s, 1), controls)
+            )
+            casadi_rollouts.append(
+                quantities(_one_step(f_casadi, c_states, controls, dt_s, 1), controls)
+            )
+        stages.append(
+            StageResult(
+                stage=STAGE_JAX_CASADI,
+                candidate=(
+                    "CasADi function, one ERK4 step from each solved state under "
+                    "its control"
+                ),
+                passed=False,
+                equivalence=compare(
+                    _stack(source_rollouts),
+                    _stack(casadi_rollouts),
+                    target_family=JAX_CASADI_FAMILY,
+                    dtype="float64",
+                ),
+            )
         )
-    stages = [
-        StageResult(
-            stage=STAGE_JAX_CASADI,
-            candidate="CasADi function, ERK4 over the compared controls",
-            passed=False,
-            equivalence=compare(
-                _stack(source_rollouts),
-                _stack(casadi_rollouts),
-                target_family=JAX_CASADI_FAMILY,
-                dtype="float64",
-            ),
+    else:
+        not_covered.insert(0, STAGE_JAX_CASADI)
+        why[STAGE_JAX_CASADI] = (
+            "the dynamics were generated as CasADi: there is no JAX source to "
+            "translate; the compiled stage is judged against the CasADi function"
         )
-    ]
 
     # The compiled C: each step of each judged start's solved trajectory
     # against one step of the source from the same state, integrated as
@@ -563,21 +605,13 @@ def validate_translation(
         for run, start in zip(solved_runs, solved_starts, strict=True)
         if start.judged
     ]
-    not_covered = list(STAGES_NOT_COVERED)
-    why = dict(NOT_COVERED_WHY)
     if judged and substeps is not None:
         residual = max(
             s.solve.residuals.equality for s in swept if s.judged and s.solve
         )
         c_side, source_side = [], []
         for c_states, controls in judged:
-            stepped = np.vstack(
-                [c_states[:1]]
-                + [
-                    _rk4_step(f_jax, c_states[k], controls[k], dt_s, substeps)[None]
-                    for k in range(len(controls))
-                ]
-            )
+            stepped = _one_step(f_source, c_states, controls, dt_s, substeps)
             c_side.append(quantities(c_states, controls))
             source_side.append(quantities(stepped, controls))
         source_q, c_q = _stack(source_side), _stack(c_side)
@@ -591,8 +625,9 @@ def validate_translation(
             StageResult(
                 stage=STAGE_ACADOS_C_HOST,
                 candidate=(
-                    "acados C compiled for the build host: each step of its solved "
-                    f"trajectory against one step of the source ({integrator})"
+                    f"acados C compiled for the build host{_cross_note(bundle)}: each "
+                    "step of its solved trajectory against one step of the source "
+                    f"({integrator})"
                 ),
                 passed=False,
                 equivalence=compare(
@@ -646,6 +681,18 @@ def validate_translation(
             and all(start.judged for start in swept)
             and all(s.passed for s in stages)
         ),
+    )
+
+
+def _cross_note(bundle: BuildBundle) -> str:
+    """For a cross build: whose generated C the host-side solver compiled."""
+    from ..targets import is_host
+
+    if is_host(bundle.target):
+        return ""
+    return (
+        f" (the same generated sources this build cross-compiled for "
+        f"{bundle.target.name}, compiled for the host)"
     )
 
 

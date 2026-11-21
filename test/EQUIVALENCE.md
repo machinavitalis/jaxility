@@ -113,10 +113,14 @@ not distinguish darwin from linux at the dynamics layer.
 ### `jax-casadi` × `float64` (translation stage)
 
 The `jax_to_casadi` stage of a translation-validation report
-(`jaxility.testing.validate_translation`): the CasADi function the JAX
-dynamics were translated to, integrated with the same ERK4 step over the
-same controls as the JAX source. Same arithmetic in another evaluator, so
-the bound is the `mock-cortex-a` × `float64` ULP envelope.
+(`jaxility.testing.validate_translation`): one ERK4 step of the CasADi
+function the JAX dynamics were translated to against one of the JAX source,
+from every state of the solved trajectories under its control. Same
+arithmetic in another evaluator, so the bound is the `mock-cortex-a` ×
+`float64` ULP envelope. Step by step rather than a rollout: over a 20-step
+rollout the so100 arm's two evaluators drifted 1.2e-11 apart (rounding
+amplified through the plant), where one step from the same state differs by
+9.2e-15 at states up to 4.25.
 
 | Quantity            | abs_tol   | rel_tol   | Grade         | Rationale                                                                     |
 |---------------------|-----------|-----------|---------------|-------------------------------------------------------------------------------|

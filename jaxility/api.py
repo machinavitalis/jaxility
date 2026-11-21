@@ -4,8 +4,10 @@
 """``jaxility.build``: the Python mirror of ``jaxility build``.
 
 One call takes a zoo robot, a target name and a controller template, runs the
-lane that reaches that target, and writes the manifest ``jaxility verify``
-reads. The command line is a thin wrapper over it (ADR-013), so the two
+lane that reaches that target, validates the controller against its source
+(:func:`~jaxility.testing.validate_translation`, written as
+``validation.json``) and writes the manifest ``jaxility verify`` reads, naming
+that report. The command line is a thin wrapper over it (ADR-013), so the two
 cannot drift.
 
 Lanes by target:
@@ -26,7 +28,7 @@ Lanes by target:
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +36,7 @@ import blake3
 
 from .builder import BuildBundle, build_for_target
 from .errors import CoverageError, TargetError
-from .manifest import Manifest
+from .manifest import Manifest, ValidationRecord
 from .targets import Target
 from .targets.registry import is_bare_metal, is_host, is_mock, resolve_target
 
@@ -49,6 +51,8 @@ TEMPLATES: dict[str, str] = {
 """Accepted ``template`` spellings (case-insensitive) → template name."""
 
 MANIFEST_FILENAME = "manifest.json"
+VALIDATION_FILENAME = "validation.json"
+"""The translation-validation report a build writes beside its manifest."""
 
 
 def write_manifest(manifest: Manifest, path: Path) -> Path:
@@ -253,7 +257,18 @@ def build(
         source_attestation_handle=source_attestation_handle,
         work_dir=work_dir,
         build_timestamp_utc=build_timestamp_utc,
+        source=zoo_source(entry),
+        source_model=entry.name,
     )
+
+
+def zoo_source(entry: Any) -> Callable[[Any, Any], Any] | None:
+    """The JAX dynamics ``f(x, u)`` zoo ``entry`` is lowered from, or ``None``
+    for an entry generated as CasADi (no JAX source)."""
+    if entry.casadi_dynamics_factory is not None or entry.jax_dynamics_factory is None:
+        return None
+    fn: Callable[[Any, Any], Any] = entry.jax_dynamics_factory()[0]
+    return fn
 
 
 def _resolve(target: str | Target) -> Target:
@@ -277,6 +292,9 @@ def build_spec(
     source_attestation_handle: bytes,
     work_dir: Path | str,
     build_timestamp_utc: int | None = None,
+    source: Callable[[Any, Any], Any] | None = None,
+    source_model: str | None = None,
+    validate: bool = True,
 ) -> BuildBundle:
     """Build an OCP ``spec`` over ``dynamics`` by the lane that reaches ``target``.
 
@@ -286,6 +304,17 @@ def build_spec(
     its pinned toolchain, cross-builds acados' libraries (ADR-018) and
     cross-compiles; a bare-metal or mock target is refused. Writes
     ``manifest.json`` into ``work_dir``.
+
+    With ``validate`` (the default) the controller is checked against its
+    source (:func:`~jaxility.testing.validate_translation`, over its default
+    sweep of initial states; positions the first half of the state, rounded
+    up, velocities the rest) and the report written as ``validation.json`` beside the
+    manifest, which names its hash and whether it passed
+    (:class:`~jaxility.manifest.ValidationRecord`). ``source`` is the JAX
+    dynamics ``dynamics`` was translated from; without it the compiled stage
+    is judged against ``dynamics`` and the translation stage is not covered.
+    A cross build is validated on its host-side solver: the same generated C
+    compiled for the host.
 
     Raises
     ------
@@ -298,6 +327,7 @@ def build_spec(
 
     resolved = _resolve(target)
     out = Path(work_dir).expanduser()
+    deps = None
     if is_host(resolved):
         ensure_acados()
         bundle = build_for_target(
@@ -312,7 +342,6 @@ def build_spec(
         from .builder_cross import cross_build_for_target, verify_toolchain_installed
         from .builder_deps import build_cross_deps
 
-        deps = None
         if not is_bare_metal(resolved):
             # Fail on a missing pinned toolchain before minutes of dep builds.
             verify_toolchain_installed(resolved)
@@ -332,12 +361,71 @@ def build_spec(
             deps=deps,
             build_timestamp_utc=build_timestamp_utc,
         )
-    manifest_path = write_manifest(bundle.manifest, out / MANIFEST_FILENAME)
-    return dataclasses.replace(bundle, manifest_path=manifest_path)
+    manifest = bundle.manifest
+    if validate and bundle.solver is not None:
+        record = write_validation(
+            bundle,
+            dynamics,
+            spec,
+            out / VALIDATION_FILENAME,
+            source=source,
+            source_model=source_model
+            or ("blake3:" + bundle.manifest.source_attestation_handle.hex()),
+        )
+        manifest = manifest.model_copy(update={"validation": record})
+    manifest_path = write_manifest(manifest, out / MANIFEST_FILENAME)
+    return dataclasses.replace(bundle, manifest=manifest, manifest_path=manifest_path)
+
+
+def write_validation(
+    bundle: BuildBundle,
+    dynamics: Any,
+    spec: Any,
+    path: Path,
+    *,
+    source: Callable[[Any, Any], Any] | None,
+    source_model: str,
+) -> ValidationRecord:
+    """Validate ``bundle`` against its source and write the report to ``path``.
+
+    Returns the record the manifest carries: the report's hash, whether it
+    passed, its stages; or, when acados failed at the spec's start (nothing
+    to compare), no report and the error.
+    """
+    from .errors import EquivalenceError
+    from .testing import index_quantities, validate_translation
+
+    nx = len(spec.initial_state)
+    half = (nx + 1) // 2  # a quaternion pose (7) before its rates (6)
+    quantities = index_quantities(position=range(half), velocity=range(half, nx))
+    try:
+        report = validate_translation(
+            bundle,
+            source,
+            dynamics,
+            source_model=source_model,
+            n_steps=spec.horizon_steps,
+            dt_s=spec.time_horizon_s / spec.horizon_steps,
+            quantities=quantities,
+        )
+    except EquivalenceError as exc:
+        return ValidationRecord(
+            file=path.name, report_hash=None, passed=False, error=str(exc)
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(report.model_dump_json(indent=2) + "\n")
+    return ValidationRecord(
+        file=path.name,
+        report_hash=report.content_hash(),
+        passed=report.overall_passed,
+        stages_covered=report.stages_covered,
+        stages_not_covered=report.stages_not_covered,
+    )
 
 
 __all__ = [
     "MANIFEST_FILENAME",
+    "VALIDATION_FILENAME",
     "TEMPLATES",
     "build",
     "build_spec",
@@ -345,5 +433,7 @@ __all__ = [
     "source_handle",
     "template_spec",
     "write_manifest",
+    "write_validation",
     "zoo_dynamics",
+    "zoo_source",
 ]

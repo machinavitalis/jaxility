@@ -474,8 +474,13 @@ smaller than the residual the solve converged to is not seen (the tests'
 solves reach 1e-15 to 7e-12; acados' default tolerance is `1e-6`). The sweep
 of initial states is the spec's and one either side of it along each state,
 the others warm from the spec's solve, not a covering of the state space.
-`jaxility build` does not write the report yet; it is a library call. The
-compiled stage needs solves that converge: each is iterated to acados' own
+`jaxility build` writes the report as `validation.json` beside the manifest,
+which names its hash and verdict; a Cortex-A build's compiled stage is the
+same generated C compiled for the host (the host-side solver), not the
+cross-compiled binary. The build compares the first half of the state
+(rounded up) as positions and the rest as velocities; the rows of both are
+the same, so the split labels the report and does not change its verdict.
+The compiled stage needs solves that converge: each is iterated to acados' own
 tolerances (an `SQP_RTI` solver one iteration per call, warm from the last)
 within `nlp_solver_max_iter` (100 by default, or `max_iterations=`). A start
 that does not converge is not judged and the report not passed; a failed

@@ -515,7 +515,13 @@ and unknown fields are an error.
   upright to hanging passes both stages on a converged solve; a solve cut
   short is reported unjudged with its residuals) and
   `test/unit/test_translation_validation_templates.py` (every shipped
-  template's host build passes over its sweep).
+  template's host build passes over its sweep). `jaxility build` writes the
+  report as `validation.json` beside the manifest, which names its hash and
+  whether it passed (outside the content hash; the report binds to it), and
+  `jaxility verify` checks the report against both. Evidence:
+  `test/unit/test_build_writes_validation.py` (the cart-pole built for the
+  host; a changed report fails verify, exit 40; CasADi-generated dynamics
+  judged with the translation stage not covered).
 
 ## Hardware-in-the-loop on real silicon (T-033 / T-034 / T-035)
 

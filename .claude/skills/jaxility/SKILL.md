@@ -98,7 +98,12 @@ machine without it, such as macOS on Apple silicon, set
 `JAXILITY_TOOLCHAIN_IMAGE` to a local image that holds it and the build runs
 there, from a copy of the acados source); bare-metal profiles (`cortex-m4`) are refused for OCP controllers and take a
 fixed control law instead (below). The build writes `manifest.json` into
-`--work-dir`; `--project DIR` also writes a self-contained C project (sources,
+`--work-dir`, and beside it `validation.json`: the controller checked against
+its source (the translation validation below, on the host-compiled C; a
+Cortex-A build's is the same generated C compiled for the host). The manifest's
+`validation` names that report's hash and whether it passed, outside the
+content hash, and `jaxility verify` checks the report against both; the JSON
+on stdout carries `validation_path` and `validation_passed`. `--project DIR` also writes a self-contained C project (sources,
 acados' headers and libraries, a relative-path Makefile, a lock and its own
 manifest). Exit codes: `2` bad name, `10` coverage, `20` toolchain (acados or
 the pinned compiler; the message names the variable or install step), `50`

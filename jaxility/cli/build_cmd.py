@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from ..targets import Target
 
@@ -63,6 +64,7 @@ def run_build(
         source_handle,
         template_spec,
         zoo_dynamics,
+        zoo_source,
     )
     from ..errors import (
         CoverageError,
@@ -141,6 +143,8 @@ def run_build(
             target=target,
             source_attestation_handle=handle,
             work_dir=out,
+            source=zoo_source(entry),
+            source_model=zoo_name,
         )
     except ToolchainError as exc:
         _emit({"ok": False, "reason": str(exc), "error": "ToolchainError"})
@@ -182,10 +186,28 @@ def run_build(
             "shared_library_path": str(bundle.shared_library_path),
             "manifest_path": str(bundle.manifest_path),
             "payload_bytes": len(bundle.artifact.payload),
+            **_validation_report(bundle),
             **project_report,
         }
     )
     return 0
+
+
+def _validation_report(bundle: Any) -> dict[str, Any]:
+    """What the build's translation validation found, for the JSON report."""
+    record = bundle.manifest.validation
+    if record is None:
+        return {}
+    said: dict[str, Any] = {
+        "validation_passed": record.passed,
+        "validation_stages_covered": record.stages_covered,
+    }
+    if record.report_hash is not None:
+        said["validation_path"] = str(Path(bundle.manifest_path).parent / record.file)
+        said["validation_hash_hex"] = record.report_hash.hex()
+    if record.error is not None:
+        said["validation_error"] = record.error
+    return said
 
 
 __all__ = ["run_build", "_select_target", "_select_template_spec"]

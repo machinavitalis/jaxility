@@ -116,6 +116,32 @@ review can see at a glance what enters the hash chain.
 """
 
 
+class ValidationRecord(BaseModel):
+    """The translation-validation report a build wrote beside its manifest.
+
+    Outside :meth:`Manifest.content_hash`: the report binds to that hash
+    (its ``manifest_content_hash``), and the manifest names the report by
+    its own (:meth:`~jaxility.testing.TranslationValidationReport.content_hash`),
+    so ``jaxility verify`` checks each against the other.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    file: str = Field(description="The report's file name, beside the manifest.")
+    report_hash: HexBytes | None = Field(
+        description=(
+            "BLAKE3 of the report's canonical bytes; ``None`` when none was written."
+        )
+    )
+    passed: bool = Field(description="The report's ``overall_passed``.")
+    stages_covered: list[str] = Field(default_factory=list)
+    stages_not_covered: list[str] = Field(default_factory=list)
+    error: str | None = Field(
+        default=None,
+        description="Why no report was written (acados failed at the spec's start).",
+    )
+
+
 class Manifest(BaseModel):
     """Attestation manifest schema v0 (ADR-005)."""
 
@@ -172,6 +198,14 @@ class Manifest(BaseModel):
         description=(
             "Signature over :meth:`content_hash`. ``None`` for OSS "
             "hash-chain manifests; populated by an enterprise signer."
+        ),
+    )
+    validation: ValidationRecord | None = Field(
+        default=None,
+        description=(
+            "The translation-validation report the build wrote beside this "
+            "manifest. **Excluded from the content hash**: the report binds to "
+            "that hash."
         ),
     )
 

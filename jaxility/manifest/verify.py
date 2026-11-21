@@ -73,6 +73,14 @@ class ChainReport(BaseModel):
     """Whether the artifact file given to verification hashes to the
     manifest's ``artifact_content_hash``; ``None`` when no file was given."""
 
+    validation_matches: bool | None = None
+    """Whether the translation-validation report the manifest names
+    (``validation``) is the one beside it, bound to this manifest's content
+    hash; ``None`` when the manifest names none."""
+
+    validation_passed: bool | None = None
+    """The named report's ``overall_passed``, when it matches."""
+
 
 class ManifestVerificationError(ManifestError):
     """Raised when a manifest cannot even be parsed against schema v0.
@@ -251,6 +259,51 @@ def load_manifest(path: Path) -> Manifest:
         ) from exc
 
 
+def _check_validation(
+    report: ChainReport, manifest: Manifest, folder: Path
+) -> ChainReport:
+    """Check the report the manifest names: its hash, and that it binds to
+    this manifest's content hash."""
+    from ..testing.translation import TranslationValidationReport
+
+    record = manifest.validation
+    assert record is not None
+    if record.report_hash is None:
+        return report.model_copy(
+            update={"validation_matches": None, "validation_passed": False}
+        )
+    path = folder / record.file
+    reason = None
+    try:
+        named = TranslationValidationReport.model_validate_json(path.read_text())
+    except (OSError, ValueError) as exc:
+        reason = (
+            f"{record.file} cannot be read as a translation-validation report: {exc}"
+        )
+    else:
+        if named.content_hash() != record.report_hash:
+            reason = (
+                f"{record.file} hashes to {named.content_hash().hex()}, not the "
+                f"manifest's validation.report_hash {record.report_hash.hex()}: it "
+                "is not the report the build wrote."
+            )
+        elif named.manifest_content_hash != manifest.content_hash():
+            reason = (
+                f"{record.file} belongs to another manifest "
+                "(its manifest_content_hash)."
+            )
+        elif named.overall_passed != record.passed:
+            reason = f"{record.file}'s verdict is not the one the manifest records."
+    if reason is None:
+        return report.model_copy(
+            update={"validation_matches": True, "validation_passed": record.passed}
+        )
+    update: dict[str, object] = {"validation_matches": False}
+    if report.ok:
+        update.update(ok=False, reason=reason)
+    return report.model_copy(update=update)
+
+
 def verify_cli(
     manifest_path: Path,
     expected_hash_hex: str | None,
@@ -285,6 +338,8 @@ def verify_cli(
             return EXIT_INVALID_ARGS
 
     report = verify_manifest(manifest, expected_content_hash=expected_bytes)
+    if manifest.validation is not None:
+        report = _check_validation(report, manifest, Path(manifest_path).parent)
     if artifact_path is not None:
         if not artifact_path.is_file():
             msg = f"artifact file not found: {artifact_path}"

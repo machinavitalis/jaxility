@@ -14,6 +14,14 @@ live in commits, not here.
 
 ### Command line and build
 
+- **`jaxility build` writes the translation-validation report**
+  (`validation.json`, `jaxility.api.write_validation`,
+  `Manifest.validation` / `ValidationRecord`). The build checks the
+  controller against its source over the default sweep and writes the report
+  beside the manifest; the manifest names its hash and whether it passed,
+  outside the content hash, and `jaxility verify` checks it
+  (`validation_matches`). Dynamics generated as CasADi are judged against the
+  CasADi function, the translation stage said not covered.
 - **`jaxility build` reaches every target** (`jaxility build`,
   `jaxility.build`). `--target` takes any profile (`pi5`, `cortex-m4`, ...),
   `--template` picks the controller, and the build writes the `manifest.json`

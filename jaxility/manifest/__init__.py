@@ -21,7 +21,7 @@ from .artifact import (
     default_cache_root,
 )
 from .canonical import canonical_dumps
-from .models import SCHEMA_VERSION_V0, Manifest
+from .models import SCHEMA_VERSION_V0, Manifest, ValidationRecord
 from .signer import HASH_CHAIN_SIGNER_IDENTITY, HashChainSigner, Signer
 from .toolchain_detect import (
     JAXILITY_ACADOS_DIR_ENV,
@@ -53,6 +53,7 @@ __all__ = [
     "JAXILITY_ACADOS_LIBRARY_PIN",
     "JAXILITY_ACADOS_TEMPLATE_PIN",
     "Manifest",
+    "ValidationRecord",
     "ManifestVerificationError",
     "SCHEMA_VERSION_V0",
     "Signer",

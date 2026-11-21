@@ -99,7 +99,7 @@ def test_build_reaches_the_builder_for_every_target_name(
         seen.append(("", template))
         return real_spec(entry, dynamics, template)
 
-    def fake_build(dynamics, spec, *, target, source_attestation_handle, work_dir):
+    def fake_build(dynamics, spec, *, target, source_attestation_handle, work_dir, **_):
         seen.append((target.name, None))
         raise api.TargetError("stop here")
 
