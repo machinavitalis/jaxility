@@ -29,7 +29,14 @@ from pathlib import Path
 
 from .errors import ToolchainError
 
-__all__ = ["ENV", "image_for", "image_id", "in_image", "manifest_entries"]
+__all__ = [
+    "ENV",
+    "image_for",
+    "image_id",
+    "image_platform",
+    "in_image",
+    "manifest_entries",
+]
 
 ENV = "JAXILITY_TOOLCHAIN_IMAGE"
 """The environment variable naming the local toolchain image."""
@@ -78,6 +85,20 @@ def image_id(image: str, *, timeout_s: float = 30.0) -> str:
             f"{(done.stderr or done.stdout).strip()[:300]}"
         )
     return done.stdout.strip()
+
+
+def image_platform(image: str, *, timeout_s: float = 30.0) -> str:
+    """The local image's ``"<os>/<architecture>"`` (``"linux/arm64"``); never
+    pulls. Raises :class:`~jaxility.errors.ToolchainError` as :func:`image_id`."""
+    image_id(image, timeout_s=timeout_s)
+    done = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    return done.stdout.strip() or "linux"
 
 
 def _outermost(paths: set[Path]) -> list[Path]:

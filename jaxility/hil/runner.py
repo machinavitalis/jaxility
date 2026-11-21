@@ -7,11 +7,14 @@ A :class:`TargetRunner` is the transport seam between the host harness
 and wherever the deployed artifact actually runs. The harness does not
 care *how* the artifact executes — only that, given a cycle count and a
 seed, it returns the artifact's raw stdout trace (parsed downstream by
-:mod:`jaxility.hil.trace`). Two runners ship today:
+:mod:`jaxility.hil.trace`). Three runners ship today:
 
 * :class:`LocalRunner` — runs a host-native binary as a subprocess. The
   everywhere-available path (CI, dev box) for validating the harness and
   the codegen logic without hardware.
+* :class:`ContainerRunner` — runs a cross-built Linux binary in a local
+  container image (the cross toolchain's), off the board: a container on
+  the build host, not the target, as its ``where`` says.
 * :class:`SshRunner` — runs a binary already present on a remote target
   over SSH. The real-silicon path: the Raspberry Pi 5 launch target, or
   any reachable Cortex-A box. :meth:`SshRunner.deploy_binary` ships a
@@ -34,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from ..errors import HILError
+from ..toolchain_image import image_id, image_platform, in_image
 
 if TYPE_CHECKING:
     from .cosim import StepConnection
@@ -146,6 +150,76 @@ class LocalRunner:
                 f"local HIL run timed out after {self.timeout_s}s: {shlex.join(argv)}"
             ) from exc
         return _check(completed, what=f"local HIL run {shlex.join(argv)}")
+
+
+@dataclass(frozen=True)
+class ContainerRunner:
+    """Run a cross-built Linux HIL binary in a local container image.
+
+    The image (the cross toolchain's, ``JAXILITY_TOOLCHAIN_IMAGE``) is
+    already on this machine and is never pulled; the binary's directory is
+    mounted at its own path and the container has no network
+    (:func:`jaxility.toolchain_image.in_image`). A binary that loads a shared
+    object finds it through its rpath, inside that directory
+    (:func:`jaxility.hil.cross_build_controller_hil_binary` puts the build's
+    own beside it).
+
+    The machine is a Linux container on this build host, not the target:
+    :attr:`where` says so, and :func:`jaxility.hil.run_hil` copies it into
+    the report. On an Arm host an arm64 image runs natively; elsewhere it
+    runs under emulation.
+    """
+
+    executable: Path
+    image: str
+    target_family: str | None = None
+    """The target the binary was built for (``"cortex-a76"``), named in
+    :attr:`where` as the machine it did not run on."""
+    timeout_s: float = DEFAULT_TIMEOUT_S
+    parameter_changes: list[ScheduledChange] = field(
+        default_factory=list, compare=False, repr=False
+    )
+    """Parameter changes :meth:`set_parameter` scheduled; a trace run has no
+    parameter channel, so any is refused."""
+
+    @property
+    def label(self) -> str:
+        return f"container:{self.image}:{self.executable}"
+
+    @property
+    def where(self) -> str:
+        """Where the binary runs, in words: the image's container on this
+        build host, and not the target."""
+        target = f"a {self.target_family}" if self.target_family else "the target"
+        return (
+            f"the {self.image} image's {image_platform(self.image)} container "
+            f"on this build host, not {target}"
+        )
+
+    def set_parameter(self, name: str, value: object, *, at_step: int = 0) -> None:
+        """Schedule a parameter change; :meth:`run` refuses it, as
+        :meth:`LocalRunner.run` does."""
+        _schedule(self.parameter_changes, name, value, at_step)
+
+    def run(self, *, n_steps: int, seed: int) -> str:
+        _no_parameter_channel(self.parameter_changes, self.label)
+        exe = Path(self.executable).absolute()
+        if not exe.exists():
+            raise HILError(f"HIL executable not found: {exe}")
+        image_id(self.image)
+        argv = in_image(
+            self.image, [str(exe), str(n_steps), str(seed)], mounts=(exe.parent,)
+        )
+        try:
+            completed = subprocess.run(
+                argv, capture_output=True, text=True, timeout=self.timeout_s
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise HILError(
+                f"container HIL run timed out after {self.timeout_s}s: "
+                f"{shlex.join(argv)}"
+            ) from exc
+        return _check(completed, what=f"container HIL run in {self.image}")
 
 
 @dataclass(frozen=True)

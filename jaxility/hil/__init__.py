@@ -10,9 +10,13 @@ Divergence reports point at the offending code-generation step
 Public surface (T-033):
 
 * :func:`run_hil` / :class:`HILReport` — the step-locked parity check.
-* :class:`TargetRunner` / :class:`LocalRunner` / :class:`SshRunner` —
-  the transport to the deployed artifact (local subprocess or SSH to a
-  real Cortex-A target such as the Raspberry Pi 5).
+* :class:`TargetRunner` / :class:`LocalRunner` / :class:`ContainerRunner` /
+  :class:`SshRunner` — the transport to the deployed artifact (local
+  subprocess, a cross-built binary in a local container image off the
+  board, or SSH to a real Cortex-A target such as the Raspberry Pi 5).
+* :func:`cross_build_controller_hil_binary` — an OCP controller's
+  closed-loop HIL binary for a Cortex-A target, linked against the build's
+  own shared object.
 * :class:`StateSchema` / :func:`parse_trace` / :data:`CARTPOLE_SCHEMA` —
   the JSONL trace contract the on-target artifact emits.
 * :func:`ocp_closed_loop_reference` — the host reference of an OCP
@@ -28,6 +32,7 @@ from .controller import (
     CARTPOLE_LQR_TRACE,
     TraceQuantity,
     build_controller_hil_binary,
+    cross_build_controller_hil_binary,
     generate_controller_hil_source,
 )
 from .cosim import (
@@ -44,6 +49,7 @@ from .reference import ocp_closed_loop_reference, rk4_step
 from .remote import build_controller_on_target
 from .runner import (
     DEFAULT_TIMEOUT_S,
+    ContainerRunner,
     LocalRunner,
     SshRunner,
     TargetRunner,
@@ -57,6 +63,7 @@ from .trace import (
 )
 
 __all__ = [
+    "ContainerRunner",
     "CosimRecord",
     "Fault",
     "JaxonomyPlant",
@@ -78,6 +85,7 @@ __all__ = [
     "TraceQuantity",
     "build_controller_hil_binary",
     "build_controller_on_target",
+    "cross_build_controller_hil_binary",
     "generate_controller_hil_source",
     "ocp_closed_loop_reference",
     "parse_trace",

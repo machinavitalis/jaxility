@@ -510,6 +510,15 @@ and unknown fields are an error.
   reference at `cortex-a76 × float64`, measured to ~1e-15 (ULP)
   cross-architecture. `jaxility.hil.controller` generates the closed-loop
   binary; `build_controller_on_target` builds it on the Pi.
+- **The Pi 5 build's HIL parity off the board** (`jaxility.hil.ContainerRunner`,
+  `cross_build_controller_hil_binary`). The cartpole OCP controller
+  cross-built for the Pi 5 in the local toolchain image runs its closed-loop
+  HIL binary, linked against the build's own shared object, in that image's
+  arm64 container, and passes step-locked parity against the host reference
+  at `cortex-a76 × float64` (~5e-15 over 40 steps); `HILReport.where` says
+  the container on the build host, not a Cortex-A76. Evidence:
+  `test/hil/test_hil_in_image.py` (skips without Docker, the image and an
+  acados source tree).
 - **The robot-rooted launch demo runs on the Pi 5** (Jaxterity T-102): a
   controller built **from a calibrated Robot** — dynamics via
   `jaxterity.zoo.cartpole.reduced_params`, manifest rooted on the robot's real

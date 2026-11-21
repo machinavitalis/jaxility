@@ -97,6 +97,13 @@ live in commits, not here.
   acados, blasfeo and hpipm are cross-built in the image from a copy of the
   acados source, which is only read, and the controller links there; the
   manifest records the image beside the dependency archives.
+- **A Pi 5 OCP controller's HIL parity in its toolchain image**
+  (`jaxility.hil.ContainerRunner`, `cross_build_controller_hil_binary`,
+  `HILReport.where`). The controller's closed-loop HIL binary is built with
+  the pinned compiler, linked against the cross-built shared object itself,
+  and `run_hil` runs it in the local image's container (never pulled, no
+  network); the report says where it ran: a container on the build host,
+  not a Cortex-A76.
 - **A cross-built step stepped in its toolchain image**
   (`FunctionBuild.run_steps`, `jaxility.stepping.run_steps_in_image`). A Pi 5
   build whose compiler runs from `JAXILITY_TOOLCHAIN_IMAGE` steps its own

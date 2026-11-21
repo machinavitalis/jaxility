@@ -53,7 +53,13 @@ class HILReport(BaseModel):
     trace_schema_version: int = Field(default=HIL_TRACE_SCHEMA_V0, ge=0)
 
     runner_label: str
-    """The transport that produced the candidate trace (``local:...`` / ``ssh:...``)."""
+    """The transport that produced the candidate trace (``local:...`` /
+    ``container:...`` / ``ssh:...``)."""
+
+    where: str | None = None
+    """Where the candidate ran, in words, when the runner says (a
+    :class:`~jaxility.hil.ContainerRunner`: its image's container on the
+    build host, not the target); ``None`` otherwise."""
 
     n_steps: int
     seed: int
@@ -94,7 +100,8 @@ def run_hil(
         typically from a zoo ``Source.simulate``. Must carry exactly the
         quantities in ``schema``.
     runner : TargetRunner
-        The transport to the deployed artifact (local or SSH).
+        The transport to the deployed artifact (local, a local container
+        image, or SSH). A runner with a ``where`` puts it in the report.
     target_family : str
         Tolerance-table family key (``"cortex-a76"`` for the Pi 5).
     dtype : {"float32", "float64"}
@@ -129,8 +136,10 @@ def run_hil(
         dtype=dtype,
         tolerances=tolerances,
     )
+    where = getattr(runner, "where", None)
     return HILReport(
         runner_label=runner.label,
+        where=where if isinstance(where, str) else None,
         n_steps=n_steps,
         seed=seed,
         equivalence=report,

@@ -208,6 +208,10 @@ Runs the source simulation on the host and the deployed binary on the
 target, step-locked, comparing every state at every cycle (`--target host`
 runs the same check on the host; `pi5` needs `JAXILITY_HIL_SSH_HOST`). The
 host reference is a library call, `jaxility.hil.ocp_closed_loop_reference`.
+Off the board, a Pi 5 build from the toolchain image runs its HIL binary
+(`jaxility.hil.cross_build_controller_hil_binary`) in that image with
+`jaxility.hil.ContainerRunner`; `report.where` says it ran in a container on
+the build host, not on the Pi.
 A failed quantity names its first violating step, the largest error and
 whether the error grows. Compare signals of your own with
 `compare(..., tolerances={"voltage": Tolerance(abs_tol=..., rel_tol=...)})`.

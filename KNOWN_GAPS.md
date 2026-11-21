@@ -339,11 +339,13 @@ present. With a local image of the pinned compiler named
 `FunctionBuild.run_steps` steps it there for parity; an OCP controller
 (`jaxility build --target pi5`) builds there in one call, acados, blasfeo
 and hpipm cross-built in the image from a copy of the acados source, the
-same bytes from any build directory. A
-pinned toolchain SHA-256 is checked only on `PATH`. A time measured in the
-container is the build host's Apple silicon running arm64 Linux, not a
-Cortex-A76: the Pi 5's timing and parity are measured on the board, and
-the OCP controller cross-built so has not been run there.
+same bytes from any build directory, and its closed-loop HIL binary,
+linked against that shared object, runs its step-locked parity there
+(`jaxility.hil.ContainerRunner`). A
+pinned toolchain SHA-256 is checked only on `PATH`. A time or a parity
+measured in the container is the build host's Apple silicon running arm64
+Linux, not a Cortex-A76: the Pi 5's timing and parity are measured on the
+board, and the OCP controller cross-built so has not been run there.
 
 **Tracked in:** `jaxility.builder_deps`; ADR-018; the
 `extra_link_args` / `deps=` seam in `plan_cross_compile` /
@@ -432,6 +434,16 @@ ships the generated C and builds it natively on the Pi, and
 reference at `cortex-a76` × `float64` — measured ~1e-15 (ULP). The
 benchmark (`jaxility bench cartpole --target pi5`) measures the solve at
 mean 98 µs / max 265 µs, meeting 1 kHz.
+
+**Off the board, in the toolchain image.** The same controller cross-built
+for the Pi 5 in the local image (`jaxility build --target pi5`) runs its
+closed loop in that image's arm64 container:
+`cross_build_controller_hil_binary` links the generated HIL `main` against
+the build's own shared object, and `run_hil` with a `ContainerRunner` passes
+step-locked parity at `cortex-a76` × `float64` against the host reference,
+measured to ~5e-15 over 40 steps. The report's `where` names the container
+on the build host; the numbers on the Cortex-A76 need the board. The
+command line's `jaxility hil --target pi5` still takes the board.
 
 **Attested artifact — DONE (T-037).** The controller is now also built with
 the **pinned Arm GNU 15.2.Rel1** toolchain in a Docker container

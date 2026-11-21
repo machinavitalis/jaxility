@@ -13,7 +13,7 @@ measures and the T-034 HIL gate validates.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import jax.numpy as jnp
 
@@ -50,12 +50,8 @@ def cartpole_dynamics(state, control):
     return jnp.array([x_dot, theta_dot, x_ddot, theta_ddot])
 
 
-def build_cartpole_controller(
-    work_dir: Path, *, model_name: str = MODEL_NAME
-) -> BuildBundle:
-    """Build the Cartpole LQR controller for the host; return the BuildBundle."""
-    from ..builder import build_for_target
-
+def cartpole_spec(*, model_name: str = MODEL_NAME) -> tuple[Any, Any]:
+    """The Cartpole's translated dynamics and its LQR spec, for any target."""
     cf = translate(cartpole_dynamics, in_shapes=((NX,), (NU,)), name=model_name)
     spec = lqr(
         cf,
@@ -67,6 +63,16 @@ def build_cartpole_controller(
         horizon_steps=HORIZON_STEPS,
         time_horizon_s=TIME_HORIZON_S,
     )
+    return cf, spec
+
+
+def build_cartpole_controller(
+    work_dir: Path, *, model_name: str = MODEL_NAME
+) -> BuildBundle:
+    """Build the Cartpole LQR controller for the host; return the BuildBundle."""
+    from ..builder import build_for_target
+
+    cf, spec = cartpole_spec(model_name=model_name)
     return build_for_target(
         dynamics=cf,
         spec=spec,

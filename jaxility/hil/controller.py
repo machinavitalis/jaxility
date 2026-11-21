@@ -35,8 +35,13 @@ import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..errors import HILError
+
+if TYPE_CHECKING:
+    from ..builder import BuildBundle
+    from ..builder_deps import CrossBuiltDeps
 
 DEFAULT_HIL_BUILD_TIMEOUT_S = 180.0
 """Wall-clock budget for compiling the HIL binary."""
@@ -261,3 +266,115 @@ def build_controller_hil_binary(
             f"{completed.stderr.strip() or '(no stderr)'}"
         )
     return Path(out_path)
+
+
+def cross_build_controller_hil_binary(
+    bundle: BuildBundle,
+    *,
+    deps: CrossBuiltDeps | Path,
+    source: str,
+    generated_code_dir: Path | None = None,
+    out_dir: Path | None = None,
+    timeout_s: float = DEFAULT_HIL_BUILD_TIMEOUT_S,
+) -> Path:
+    """Build the closed-loop HIL binary of a cross-built OCP controller.
+
+    ``bundle`` is a Cortex-A build from
+    :func:`~jaxility.builder_cross.cross_build_for_target` (or
+    :func:`jaxility.build` for ``target="pi5"``), and ``deps`` the
+    dependency build it linked (:func:`~jaxility.builder_deps.build_cross_deps`,
+    or its install prefix: ``deps`` beside a :func:`jaxility.build`), whose
+    headers the program reads. ``source`` (from
+    :func:`generate_controller_hil_source`) is compiled with the target's
+    pinned compiler, in its local image when it runs from one
+    (``JAXILITY_TOOLCHAIN_IMAGE``), and linked against the build's own
+    shared object, copied beside the program (``$ORIGIN`` rpath): the
+    controller and the sim plant it steps are the build's bytes, not a
+    rebuild. Run it with a :class:`~jaxility.hil.ContainerRunner` in that
+    image, or ship the directory to the target.
+
+    ``generated_code_dir`` defaults to ``c_generated_code`` beside the
+    shared object, ``out_dir`` to ``hil`` there. Returns the program's path.
+
+    Raises
+    ------
+    HILError
+        The generated code, the shared object or its copy does not match the
+        build, or the compile fails.
+    ToolchainError
+        The compiler is neither on ``PATH`` nor in a local image.
+    """
+    import shutil
+
+    import blake3
+
+    from ..builder_deps import link_args_for_prefix
+    from ..errors import ToolchainError
+    from ..toolchain_image import image_for, image_id, in_image
+
+    if isinstance(deps, Path):
+        include_dirs = link_args_for_prefix(deps)[0]
+    else:
+        include_dirs = deps.include_dirs
+
+    library = Path(bundle.shared_library_path).resolve()
+    if library.suffix != ".so" or not library.exists():
+        raise HILError(
+            f"{library} is not a cross-built shared object; build the controller "
+            "with cross_build_for_target (or jaxility.build for a Cortex-A target)"
+        )
+    gen = Path(generated_code_dir or library.parent / "c_generated_code").resolve()
+    if not gen.is_dir():
+        raise HILError(f"generated_code_dir not found: {gen}")
+    out = Path(out_dir or library.parent / "hil").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    beside = out / library.name
+    shutil.copyfile(library, beside)
+    if blake3.blake3(beside.read_bytes()).digest() != (
+        bundle.manifest.artifact_content_hash
+    ):
+        raise HILError(
+            f"{library.name} does not hash to its manifest's artifact; "
+            "rebuild the controller"
+        )
+
+    stem = library.stem.removeprefix("lib")
+    main_c = out / f"{stem}_hil_main.c"
+    main_c.write_text(source)
+    exe = out / f"{stem}_hil"
+    cc = bundle.target.toolchain.name
+    argv = [
+        cc,
+        "-std=c99",
+        "-O2",
+        f"-I{gen}",
+        *(f"-I{p}" for p in include_dirs),
+        str(main_c),
+        f"-L{out}",
+        f"-l:{library.name}",
+        "-lm",
+        "-Wl,-rpath,$ORIGIN",
+        "-o",
+        str(exe),
+    ]
+    image = image_for(cc)
+    if image is not None:
+        image_id(image)
+        argv = in_image(image, argv, cwd=out)
+    elif shutil.which(cc) is None:
+        raise ToolchainError(
+            f"{cc!r} is not on PATH and no toolchain image is named "
+            "(JAXILITY_TOOLCHAIN_IMAGE); the HIL binary cannot be built"
+        )
+    try:
+        completed = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout_s
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HILError(f"HIL binary compile timed out after {timeout_s}s") from exc
+    if completed.returncode != 0:
+        raise HILError(
+            f"HIL binary compile failed ({cc} ...):\n"
+            f"{completed.stderr.strip() or '(no stderr)'}"
+        )
+    return exe
