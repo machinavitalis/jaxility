@@ -72,6 +72,12 @@ live in commits, not here.
 
 ### HIL and live tuning
 
+- **`jaxility hil` and `jaxility bench` take a built bundle's directory**
+  (`jaxility hil DIR --target host|pi5`, `jaxility.bundle_dir`). Each build
+  writes `bundle.json` and its dynamics or function in CasADi's format; an
+  OCP build's closed loop and a fixed law's fed-back step run and are timed
+  from the directory, on the host or the Pi 5 (the board, or the toolchain
+  image off it), and what the directory lacks is refused by name (exit 2).
 - **Rates mapped to cores** (`jaxility.schedule.place`, `rates_of`). Takes a
   model's rates (or a jaxonomy system), each task's measured step time (a
   `BenchRecord`) and a core count; returns a placement with per-core load,

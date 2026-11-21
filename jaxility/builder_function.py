@@ -19,7 +19,10 @@ function to a built artifact in one call:
    :func:`plan_cross_compile`, so the flags are the family's);
 3. a manifest binds the source handle, the detected compiler version, CasADi's
    version, the target profile and the artifact's BLAKE3, and is written as
-   ``manifest.json`` beside the artifact for ``jaxility verify``.
+   ``manifest.json`` beside the artifact for ``jaxility verify``; ``bundle.json``
+   and the function in CasADi's format (``<name>.casadi``) describe the
+   directory for ``jaxility hil`` and ``jaxility bench``
+   (:mod:`jaxility.bundle_dir`).
 
 On the host, :meth:`FunctionBuild.load` returns a :class:`HostFunction`: the
 compiled C, loaded with ``casadi.external``, callable like the
@@ -478,7 +481,7 @@ def build_function(
         source_attestation_handle=source_attestation_handle,
         build_timestamp_utc=build_timestamp_utc,
     )
-    return FunctionBuild(
+    built = FunctionBuild(
         function=cf,
         target=resolved,
         c_path=c_path,
@@ -489,6 +492,11 @@ def build_function(
         static_check=report,
         source=fn if isinstance(fn, DiscreteStep) else None,
     )
+    # What `jaxility hil` and `jaxility bench` read of this directory.
+    from .bundle_dir import describe_function_build
+
+    describe_function_build(built, out)
+    return built
 
 
 @dataclass(frozen=True)

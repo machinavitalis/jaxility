@@ -374,7 +374,14 @@ def build_spec(
         )
         manifest = manifest.model_copy(update={"validation": record})
     manifest_path = write_manifest(manifest, out / MANIFEST_FILENAME)
-    return dataclasses.replace(bundle, manifest=manifest, manifest_path=manifest_path)
+    bundle = dataclasses.replace(bundle, manifest=manifest, manifest_path=manifest_path)
+    # What `jaxility hil` and `jaxility bench` read of this directory.
+    from .bundle_dir import describe_ocp_build
+
+    describe_ocp_build(
+        bundle, dynamics, spec, out, deps_dir=None if deps is None else out / "deps"
+    )
+    return bundle
 
 
 def write_validation(

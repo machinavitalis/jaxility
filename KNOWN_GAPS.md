@@ -498,7 +498,14 @@ stops with exit `20` naming it; the end-to-end command-line cross build is not
 exercised by a test that runs without the toolchain. Bare-metal profiles are
 refused for OCP controllers (exit `50`, the section above); `apple-silicon`
 has no cross-compile flags (below). `jaxility hil` and `jaxility bench` take
-`cartpole` only.
+`cartpole` or a built bundle's directory (`bundle.json`): an OCP build's or a
+fixed law's, for the host or the Pi 5 (the board, or its toolchain image off
+it); a bare-metal build, or a Cortex-A profile other than the Pi 5, is refused.
+A fixed law with no state fed back is timed, not stepped. A Pi 5 fixed law's
+`hil` runs in the image only (on the board it is not wired). The OCP's HIL
+comparison names the first half of the state (rounded up) positions, the rest
+velocities, under the `cortex-a76` × `float64` rows; a fixed law's state and
+outputs are compared under that family's `joint_position` row.
 
 ### MCP server: `ping` only
 

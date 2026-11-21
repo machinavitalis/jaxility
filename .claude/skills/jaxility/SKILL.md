@@ -223,7 +223,19 @@ in the image and runs its HIL binary
 (`jaxility.hil.ContainerRunner`); `report.where` says it ran in a container on
 the build host, not on the Pi.
 A failed quantity names its first violating step, the largest error and
-whether the error grows. Compare signals of your own with
+whether the error grows.
+
+Both commands also take a built bundle's directory in place of `cartpole`
+(`jaxility hil ./build --target host`): the directory `jaxility build` or
+`jaxility.build_function` wrote, described by its `bundle.json`
+(`jaxility.bundle_dir`). An OCP build's `hil` runs its closed loop against
+the host closed loop of its own solver and dynamics; a fixed law's (a
+`discrete_step` build) steps the built C over a seeded input sequence, the
+state fed back, against the function the build saved; `bench` times either.
+`--target` must be the build's (`host`, or `pi5`: the board, or the toolchain
+image off it). What the directory lacks is refused by name, exit 2: no
+`bundle.json`, a file it names that is gone, a host build asked for the Pi 5,
+a function with no state fed back (`bench` times it, `hil` does not). Compare signals of your own with
 `compare(..., tolerances={"voltage": Tolerance(abs_tol=..., rel_tol=...)})`.
 
 A plant outside the controller's binary:

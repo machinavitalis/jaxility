@@ -127,14 +127,25 @@ def run_hil_cmd(
     Prints the :class:`~jaxility.hil.HILReport` as JSON. Exit codes: ``0``
     parity holds, ``2`` invalid arguments, ``20`` toolchain (acados, cc),
     ``30`` parity fails (the report names each quantity and its first
-    violating step), ``60`` HIL transport error.
+    violating step), ``60`` HIL transport error. A built bundle's directory
+    in place of ``robot`` runs that build (:mod:`jaxility.cli.bundle_cmd`).
     """
+    from .bundle_cmd import hil_bundle, is_bundle_path
+
+    if robot not in _SUPPORTED_ROBOTS and is_bundle_path(robot):
+        return hil_bundle(
+            robot,
+            target_name=target_name,
+            n_steps=n_steps,
+            seed=seed,
+            work_dir=work_dir,
+        )
     if robot not in _SUPPORTED_ROBOTS:
         _emit(
             {
                 "ok": False,
                 "reason": f"unknown robot {robot!r}; supported: "
-                f"{', '.join(_SUPPORTED_ROBOTS)}",
+                f"{', '.join(_SUPPORTED_ROBOTS)}, or a built bundle's directory",
             }
         )
         return 2

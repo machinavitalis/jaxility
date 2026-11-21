@@ -560,7 +560,13 @@ and unknown fields are an error.
   `jaxility.hil.ocp_closed_loop_reference` is the host reference (it matches
   the generated binary under the `cortex-a76` × `float64` rows, and a planted
   plant mismatch fails). Evidence: `test/unit/test_cli_matches_skill.py`,
-  `test/unit/test_build_function.py`.
+  `test/unit/test_build_function.py`. Past the cart-pole, `jaxility hil` and
+  `jaxility bench` take a built bundle's directory (`bundle.json`): the DC
+  motor's discrete PI (a fixed law, its state fed back) and the
+  mass-spring-damper LQR (an OCP) pass parity and are timed from their
+  directories on the host, and built for the Pi 5 in the toolchain image, in
+  its container; what a directory lacks is refused by name. Evidence:
+  `test/unit/test_cli_bundle_dir.py` (the image's route in the slow tier).
 - **Live tuning** (`jaxility.build_tunable`, `LocalRunner.set_parameter`).
   The parameters are one C struct (no gain is a literal in the generated C);
   the A2L file's offsets equal the compiler's `offsetof`; a change made at a

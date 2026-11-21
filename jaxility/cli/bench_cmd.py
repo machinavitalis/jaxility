@@ -27,10 +27,27 @@ def run_bench(
     Builds the controller, runs the timing binary on the target, and writes
     the :class:`jaxility.bench.BenchRecord` as JSON (to ``--out`` or stdout).
     Exit codes: ``0`` success, ``2`` invalid arguments, ``1`` benchmark failure.
+    A built bundle's directory in place of ``robot`` times that build
+    (:mod:`jaxility.cli.bundle_cmd`).
     """
+    from .bundle_cmd import bench_bundle, is_bundle_path
+
+    if robot not in _SUPPORTED_ROBOTS and is_bundle_path(robot):
+        if n_cycles < 1:
+            print("--cycles must be >= 1", file=sys.stderr)
+            return 2
+        return bench_bundle(
+            robot,
+            target_name=target_name,
+            n_cycles=n_cycles,
+            n_warmup=n_warmup,
+            seed=seed,
+            out=out,
+        )
     if robot not in _SUPPORTED_ROBOTS:
         print(
-            f"unknown robot {robot!r}; supported: {', '.join(_SUPPORTED_ROBOTS)}",
+            f"unknown robot {robot!r}; supported: {', '.join(_SUPPORTED_ROBOTS)}, "
+            "or a built bundle's directory",
             file=sys.stderr,
         )
         return 2

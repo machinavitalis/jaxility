@@ -171,7 +171,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Emits the HILReport as JSON."
         ),
     )
-    hil.add_argument("robot", help="Robot (currently ``cartpole``).")
+    hil.add_argument(
+        "robot",
+        help="``cartpole``, or a built bundle's directory (``bundle.json``).",
+    )
     hil.add_argument(
         "--target",
         dest="target_name",
@@ -268,7 +271,10 @@ def build_parser() -> argparse.ArgumentParser:
             "memory on a target (T-035). Emits a BenchRecord as JSON."
         ),
     )
-    bench.add_argument("robot", help="Robot to benchmark (currently ``cartpole``).")
+    bench.add_argument(
+        "robot",
+        help="``cartpole``, or a built bundle's directory (``bundle.json``).",
+    )
     bench.add_argument(
         "--target",
         dest="target_name",
