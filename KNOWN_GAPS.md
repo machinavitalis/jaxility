@@ -598,10 +598,18 @@ the same premise (the float signals stay inside their analyzed ranges).
 Within a step, correlated errors cancel and a value's error is capped by its
 format, so a 1 kHz PI with back-calculation anti-windup whose recorded run
 never saturates is bounded by a fixed amount a step (about 34 µV at 32 bits
-over 3,000 samples). Between steps a fed-back state's error is carried
-element by element, each element's bound taken on its own, so a state whose
-elements feed each other (a damped rotation, an observer) can be bounded by a
-factor a step though the loop contracts. A refused tolerance states the
+over 3,000 samples). Between steps a fed-back state's error is carried by
+the loop's own map where every operation from the state to the fed-back
+output is linear in it (a state-space controller, an observer, a filter), so
+a loop that contracts is bounded a block of steps at a time: a damped
+rotation (spectral radius 0.99, ranges of ±20) stays within 143 LSBs at 32
+bits over 3,000 steps, the integer run's worst 12 LSBs. A state that passes
+a limit, an `abs` or a product of signals on its way back (the PI's
+anti-windup `clip`) is carried element by element, each element's bound
+taken on its own, and such a loop whose elements feed each other can still
+be bounded by a factor a step though it contracts. The cross-step bound
+looks for a contracting block of at most 512 steps; a loop slower than
+that keeps the element-by-element bound. A refused tolerance states the
 whole run's bound and the longest run that holds (`FixedPointBoundError`).
 
 ### Static checks: the host's checkers only

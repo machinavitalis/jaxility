@@ -400,7 +400,14 @@ class FixedPointController:
         function). Every other input is quantized afresh each step. The error
         a fed-back output carries becomes its input's error at the next step
         (plus its requantization when the two formats differ), and the
-        propagation is iterated element by element. The result bounds each
+        propagation is iterated element by element. Where every operation
+        from the state to a fed-back output is linear in it and keeps inside
+        its format (a state-space controller, an observer, a filter), the
+        state's error is also carried by the loop's own map across steps
+        (``e' = J e + f``, ``J`` the quantized coefficients'), so a loop that
+        contracts, even one whose elements feed each other, is bounded by
+        about what a sequence of roundings can drive it to, and each bound is
+        the tighter of the two. The result bounds each
         output at every one of the ``n_steps`` steps, provided the float run
         keeps every signal inside its analyzed range. In ``"wrap"`` mode a
         bound is ``inf`` once the accumulated error could push a value past
@@ -412,9 +419,19 @@ class FixedPointController:
         return worst
 
     def _running_bounds(
-        self, n_steps: int, feedback: Mapping[int, int] | None = None
+        self,
+        n_steps: int,
+        feedback: Mapping[int, int] | None = None,
+        *,
+        across_steps: bool = True,
     ) -> Iterator[tuple[float, ...]]:
-        """:meth:`error_bound_over` after each of ``n_steps`` steps, in turn."""
+        """:meth:`error_bound_over` after each of ``n_steps`` steps, in turn.
+
+        With ``across_steps`` (the default), a loop whose state is linear
+        between steps is also bounded by its own map (:class:`_LinearLoop`),
+        and each bound is the tighter of the two; without, the state is
+        carried element by element only.
+        """
         prog = self._program
         if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 1:
             raise _refuse(
@@ -437,17 +454,73 @@ class FixedPointController:
         in_err = [list(e) for e in fresh]
         worst = [0.0] * len(self.output_shapes)
         wrapped = tuple(math.inf for _ in worst)
+        lin = _linear_loop(prog, loop) if across_steps and loop else None
+        if lin is not None:
+            # What a step adds to the state's error whatever the state's own
+            # error is: the step's bound with the state exact, plus the
+            # coefficient slack on the state's share and the requantization.
+            zeroed = [list(e) for e in fresh]
+            for _, i in lin.pairs:
+                zeroed[i] = [0.0] * len(zeroed[i])
+            _, added, _ = _bounds(prog, zeroed)
+            slack = _affine_slack(prog, sum(len(e) for e in fresh))
+            extras = {
+                o: _requant_error(
+                    prog.output_formats[o], prog.input_formats[i], prog.rounding
+                )
+                for o, i in lin.pairs
+            }
+            instrs = [*prog.temps, *(ins for out in prog.outputs for ins in out)]
+            boxes = [np.array([e for _, i in lin.pairs for e in fresh[i]])]
+            added_max = np.zeros_like(boxes[0])
         for k in range(n_steps):
-            _, o_err, roomy = _bounds(prog, in_err)
+            t_err, o_err, roomy = _bounds(prog, in_err)
             if prog.overflow == "wrap" and not roomy:
                 yield from (wrapped for _ in range(k, n_steps))
                 return
+            if lin is not None:
+                errs = [*t_err, *(e for es in o_err for e in es)]
+                if not all(
+                    _fits(ins, e)
+                    for ins, e, dep in zip(instrs, errs, lin.dependent)
+                    if dep
+                ):
+                    lin = None  # saturation could scale the state's error
+            ahead: dict[int, list[float]] = {}
+            if lin is not None:
+                _, o_mag = _propagate(prog, in_err)
+                step = np.array(
+                    [
+                        _up(_up(added[o][j] + slack * o_mag[o][j]) + extras[o])
+                        for o, _ in lin.pairs
+                        for j in range(len(o_err[o]))
+                    ]
+                )
+                added_max = np.maximum(added_max, step)
+                n_state = len(added_max)
+                if k + 1 <= lin.m:
+                    start, power = boxes[0], lin.powers[k + 1]
+                    tail = lin.sums[k + 1]
+                else:
+                    start, power = boxes[k + 1 - lin.m], lin.powers[lin.m]
+                    tail = lin.sums[lin.m]
+                nxt = _lifted(power @ start + tail @ added_max, 2 * n_state)
+                pos = 0
+                for o, _ in lin.pairs:
+                    size = len(o_err[o])
+                    ahead[o] = [float(v) for v in nxt[pos : pos + size]]
+                    pos += size
+            raw = [list(e) for e in o_err]
+            for o, nxt_o in ahead.items():
+                o_err[o] = [min(e, _up(v + extras[o])) for e, v in zip(o_err[o], nxt_o)]
             worst = [max(w, max(e, default=0.0)) for w, e in zip(worst, o_err)]
             in_err = [list(e) for e in fresh]
             for o, i in loop.items():
                 src, dst = prog.output_formats[o], prog.input_formats[i]
                 extra = _requant_error(src, dst, prog.rounding)
-                in_err[i] = [_up(e + extra) for e in o_err[o]]
+                in_err[i] = [_up(e + extra) for e in raw[o]]
+                if o in ahead:
+                    in_err[i] = [min(e, v) for e, v in zip(in_err[i], ahead[o])]
                 lo, hi = self.report.ranges[self.output_names[o]]
                 reach = max(in_err[i], default=0.0)
                 if prog.overflow == "wrap" and (
@@ -456,6 +529,8 @@ class FixedPointController:
                     # Requantized into its input's format, the output could wrap.
                     yield from (wrapped for _ in range(k, n_steps))
                     return
+            if lin is not None:
+                boxes.append(np.array([e for _, i in lin.pairs for e in in_err[i]]))
             yield tuple(worst)
 
     # -- provenance --------------------------------------------------------
@@ -1921,6 +1996,163 @@ def _bounds(
         t_err = [min(a, b) for a, b in zip(t_err, t_aff)]
         o_err = [[min(a, b) for a, b in zip(m, f)] for m, f in zip(o_err, o_aff)]
     return t_err, o_err, roomy
+
+
+# ---------------------------------------------------------------------------
+# A fed-back state's error between steps.
+# ---------------------------------------------------------------------------
+
+_CONTRACTION_STEPS = 512
+"""Most steps of a linear loop composed in search of a block that contracts."""
+
+
+def _lifted(x: np.ndarray, terms: int) -> np.ndarray:
+    """At or above the exact value of a float computation on non-negative
+    numbers (``x``, its result) whose every entry sums at most ``terms``
+    rounded products."""
+    return np.nextafter(x * (1.0 + 2.0 * (terms + 2) * _F64_UNIT), np.inf)
+
+
+def _affine_slack(prog: _Program, n_inputs: int) -> float:
+    """The relative slack :func:`_affine` charges for coefficient rounding."""
+    instrs = [*prog.temps, *(ins for out in prog.outputs for ins in out)]
+    n_sym = n_inputs + sum(1 + len(ins.operands) for ins in instrs)
+    return (len(instrs) + n_sym + 8) * 2.0**-50
+
+
+@dataclass(frozen=True)
+class _LinearLoop:
+    """A fed-back state's error map between steps, where it is linear.
+
+    The state is every fed-back input's elements, in ``pairs`` order. When
+    each operation on a path from the state to a fed-back output is linear
+    in it (a sum, a difference, a negation, a copy or a product with a
+    constant) and keeps inside its format, the state's error after a step is
+    ``J e + f``: ``e`` its error before, ``J`` the loop's own map (the
+    quantized constants' products along those paths, exactly) and ``f`` what
+    the step adds, whatever ``e`` is. Then ``e_k = J**k e_0 + sum_i J**i
+    f_{k-1-i}``: the bound carries the state's affine form across steps
+    rather than element by element, and over blocks of ``m`` steps, where
+    ``|J**m|`` contracts in the infinity norm, it does not grow.
+    """
+
+    pairs: tuple[tuple[int, int], ...]
+    """``(output, input)`` of each fed-back pair."""
+
+    dependent: tuple[bool, ...]
+    """Per intermediate then output element: whether it reads the state
+    linearly (and must keep inside its format for ``J`` to hold)."""
+
+    powers: tuple[np.ndarray, ...]
+    """``powers[l]`` is at or above ``|J**l|``, element by element, for
+    ``l`` up to :attr:`m`."""
+
+    sums: tuple[np.ndarray, ...]
+    """``sums[l]`` is at or above ``sum_{i<l} |J**i|``."""
+
+    m: int
+    """The block length: ``powers[m]``'s rows sum below one."""
+
+
+def _linear_loop(prog: _Program, loop: Mapping[int, int]) -> _LinearLoop | None:
+    """The loop's linear map and its powers, or ``None`` when a path from the
+    state to a fed-back output is not linear or no block of up to
+    :data:`_CONTRACTION_STEPS` steps contracts."""
+    pairs = tuple(sorted(loop.items()))
+    slot: dict[tuple[int, int], int] = {}
+    for o, i in pairs:
+        for j in range(len(prog.outputs[o])):
+            slot[(i, j)] = len(slot)
+    n = len(slot)
+    if n == 0:
+        return None
+    Coef = dict[int, Fraction]
+    temps: list[Coef | None] = []
+
+    def operand(op: _Operand) -> Coef | None:
+        if op.src == "in":
+            s = slot.get((op.index[0], op.index[1]))
+            return {} if s is None else {s: Fraction(1)}
+        if op.src == "t":
+            return temps[op.index[0]]
+        return {}
+
+    def linear(ins: _Instr) -> Coef | None:
+        """The value's coefficients on the state, ``None`` when not linear."""
+        args = [operand(op) for op in ins.operands]
+        if any(a is None for a in args):
+            return None
+        coefs = [a for a in args if a is not None]
+        if not any(coefs):
+            return {}
+        kind = ins.kind
+        if kind in ("add", "sub"):
+            out = dict(coefs[0])
+            sign = 1 if kind == "add" else -1
+            for s, c in coefs[1].items():
+                out[s] = out.get(s, Fraction(0)) + sign * c
+            return out
+        if kind == "neg":
+            return {s: -c for s, c in coefs[0].items()}
+        if kind == "copy":
+            return dict(coefs[0])
+        if kind == "mul":
+            for k, op in enumerate(ins.operands):
+                if op.src == "const":
+                    real = Fraction(op.real)
+                    return {s: real * c for s, c in coefs[1 - k].items()}
+        return None  # a product of signals, abs, max or min of the state
+
+    for ins in prog.temps:
+        temps.append(linear(ins))
+    outs = [[linear(ins) for ins in out] for out in prog.outputs]
+    exact = np.zeros((n, n), dtype=object)
+    exact[:] = Fraction(0)
+    for o, _ in pairs:
+        for j, row in enumerate(outs[o]):
+            if row is None:
+                return None
+            for s, c in row.items():
+                exact[slot[(loop[o], j)], s] = c
+    dependent = tuple(bool(c) for c in (*temps, *(c for out in outs for c in out)))
+
+    jf = np.array([[float(c) for c in r] for r in exact], dtype=np.float64)
+    dj = np.array(
+        [[_frac_up(abs(c - Fraction(float(c)))) for c in r] for r in exact],
+        dtype=np.float64,
+    )
+    abs_j = np.abs(jf)
+    unit = n * _F64_UNIT
+    power, err = np.eye(n), np.zeros((n, n))
+    powers, sums = [np.eye(n)], [np.zeros((n, n))]
+    best: tuple[float, int] | None = None
+    for length in range(1, _CONTRACTION_STEPS + 1):
+        # J**l - P_l, with P_l the float power and J the exact map, is bounded
+        # by |Jf| D + |J - Jf| (|P| + D) + n u |Jf| |P| from the last step's.
+        mag = np.abs(power)
+        err = _lifted(abs_j @ err + dj @ (mag + err) + unit * (abs_j @ mag), 3 * n)
+        power = jf @ power
+        bound = _lifted(np.abs(power) + err, 1)
+        total = _lifted(sums[-1] + powers[-1], 1)
+        if not (np.all(np.isfinite(bound)) and np.all(np.isfinite(total))):
+            break
+        powers.append(bound)
+        sums.append(total)
+        q = float(np.max(_lifted(bound.sum(axis=1), n)))
+        if q < 1.0:
+            score = float(np.max(_lifted(total.sum(axis=1), n))) / (1.0 - q)
+            if best is None or score < best[0]:
+                best = (score, length)
+    if best is None:
+        return None
+    m = best[1]
+    return _LinearLoop(
+        pairs=pairs,
+        dependent=dependent,
+        powers=tuple(powers[: m + 1]),
+        sums=tuple(sums[: m + 1]),
+        m=m,
+    )
 
 
 # ---------------------------------------------------------------------------

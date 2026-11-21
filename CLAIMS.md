@@ -279,9 +279,17 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   back-calculation anti-windup is certified at the same tolerance over a
   3,000-sample run (its state at 32 bits, its voltage at 16), its run bound
   growing by a fixed amount a step, and its integer run stays within the
-  bound. Evidence: `test/unit/test_word_length_proposal.py`,
+  bound. A linear state whose elements feed each other is bounded by its
+  own loop across steps: a damped rotation (spectral radius 0.99, ranges of
+  ±20) within 143 LSBs at 32 bits over 3,000 steps (the integer run's worst
+  12 over 300 steps from 144 starts), certified at 16 bits for 0.2; a
+  resonant controller with a limited output within 5 to 7 times its
+  integer run's error at 16 bits over 3,000 samples, where the
+  element-by-element bound reached its formats' limits. Evidence:
+  `test/unit/test_word_length_proposal.py`,
   `test/unit/test_fixed_point_stateless.py`,
-  `test/unit/test_fixed_point_run_bound.py`.
+  `test/unit/test_fixed_point_run_bound.py`,
+  `test/unit/test_fixed_point_vector_state.py`.
 - **Checks on the generated C** (`jaxility.lowering.check_generated_c`,
   `build_function(..., static_check=...)`). The checkers the host has run
   (`clang --analyze`, GCC `-fanalyzer`, strict warnings from both compilers;

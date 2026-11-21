@@ -270,6 +270,14 @@ live in commits, not here.
   its error is at most the format's reach from its range: a back-calculation
   PI whose anti-windup term is recorded at zero is bounded by a fixed amount
   a step, not a fixed factor, and its bounds and proposals are tighter.
+- **A linear state's error is carried by its own loop** (`error_bound_over`,
+  `propose_word_lengths`). Where every operation from a fed-back state to
+  its next value is linear in it, the run bound carries the state's error
+  by the loop's own map across steps and takes the tighter of that and the
+  element-by-element bound: a damped rotation (spectral radius 0.99) is
+  bounded at 2.1e-6 over 3,000 steps at 32 bits, not 53.7, and certifies at
+  16 bits. Bounds and proposals of such controllers are tighter; a loop
+  through a limit, as the back-calculation PI's, is unchanged.
 - **A refused tolerance names the run that holds**
   (`propose_word_lengths`, `jaxility.errors.FixedPointBoundError`). When no
   word lengths meet a tolerance over `n_steps`, the refusal gives each
