@@ -536,6 +536,9 @@ and unknown fields are an error.
   `test/hil/test_robot_on_pi.py`.
 - **HIL from the command line and a library reference.** `jaxility hil
   cartpole --target host` runs step-locked parity and prints the `HILReport`;
+  `--target pi5` with no board and the toolchain image named builds the
+  controller for the Pi 5 in the image and passes the same parity in its
+  container, `where` saying so;
   `jaxility.hil.ocp_closed_loop_reference` is the host reference (it matches
   the generated binary under the `cortex-a76` × `float64` rows, and a planted
   plant mismatch fails). Evidence: `test/unit/test_cli_matches_skill.py`,

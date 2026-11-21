@@ -179,7 +179,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "``host`` (local binary; the host stand-in for the Pi 5 gate) or "
             "``pi5`` (built and run on a tethered Pi 5 via "
-            "``JAXILITY_HIL_SSH_HOST``). Default ``host``."
+            "``JAXILITY_HIL_SSH_HOST``; with no board named and "
+            "``JAXILITY_TOOLCHAIN_IMAGE`` naming the Pi 5's compiler image, "
+            "built and run in that image's container, the report saying so). "
+            "Default ``host``."
         ),
     )
     hil.add_argument("--steps", dest="n_steps", type=int, default=40)

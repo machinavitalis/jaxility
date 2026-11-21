@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The Jaxility Authors
 
-"""``jaxility hil <robot> --target <host|pi5>``: step-locked HIL parity."""
+"""``jaxility hil <robot> --target <host|pi5>``: step-locked HIL parity.
+
+``--target pi5`` runs on the tethered board (``JAXILITY_HIL_SSH_HOST``); with
+no board named and the Pi 5's toolchain image named
+(``JAXILITY_TOOLCHAIN_IMAGE``), the controller built for the Pi 5 in the
+image runs its closed loop in that image's container, and the report's
+``where`` says it is the container's, not a Cortex-A76's.
+"""
 
 from __future__ import annotations
 
@@ -24,8 +31,52 @@ same check on the host, as the stand-in for the on-silicon gate."""
 _NO_SSH_HOST = (
     "target 'pi5' needs JAXILITY_HIL_SSH_HOST set to the tethered Pi "
     "(e.g. pi@raspberrypi.local), with acados installed on it "
-    "(JAXILITY_HIL_ACADOS, default $HOME/acados on the Pi)."
+    "(JAXILITY_HIL_ACADOS, default $HOME/acados on the Pi); or, off the board, "
+    "JAXILITY_TOOLCHAIN_IMAGE naming a local image of the Pi 5's pinned "
+    "compiler, whose container then runs the parity (not a Cortex-A76)."
 )
+
+
+def _pi5_image() -> str | None:
+    """The toolchain image the Pi 5's build runs in, when no board is named
+    and the image is (its compiler not on PATH); else ``None``."""
+    from ..targets import PI5
+    from ..toolchain_image import image_for
+
+    if os.environ.get("JAXILITY_HIL_SSH_HOST"):
+        return None
+    return image_for(PI5.toolchain.name)
+
+
+def _pi5_image_runner(root: Path, source: str, image: str):  # type: ignore[no-untyped-def]
+    """The cartpole controller built for the Pi 5 in ``image`` (acados,
+    blasfeo and hpipm from a copy of the acados source), its closed-loop HIL
+    program linked against that build's shared object, run in the image's
+    container: off the board, the container's numbers."""
+    from ..acados_env import ensure_acados
+    from ..bench import cartpole as cp
+    from ..builder_cross import cross_build_for_target
+    from ..builder_deps import build_cross_deps
+    from ..hil import ContainerRunner, cross_build_controller_hil_binary
+    from ..targets import PI5
+
+    deps = build_cross_deps(
+        target=PI5,
+        acados_source_dir=ensure_acados(),
+        build_dir=root / "deps-build",
+        install_prefix=root / "deps",
+    )
+    cf, spec = cp.cartpole_spec()
+    bundle = cross_build_for_target(
+        dynamics=cf,
+        spec=spec,
+        target=PI5,
+        source_attestation_handle=bytes.fromhex("34" * 32),
+        work_dir=root / "pi5",
+        deps=deps,
+    )
+    exe = cross_build_controller_hil_binary(bundle, deps=deps, source=source)
+    return ContainerRunner(exe, image=image, target_family=PI5.family)
 
 
 def _emit(payload: dict) -> None:
@@ -99,8 +150,13 @@ def run_hil_cmd(
     if n_steps < 1:
         _emit({"ok": False, "reason": "--steps must be >= 1"})
         return 2
-    if target_name == "pi5" and not os.environ.get("JAXILITY_HIL_SSH_HOST"):
-        # Before minutes of build: the run cannot reach a board.
+    image = _pi5_image() if target_name == "pi5" else None
+    if (
+        target_name == "pi5"
+        and not os.environ.get("JAXILITY_HIL_SSH_HOST")
+        and image is None
+    ):
+        # Before minutes of build: the run reaches neither a board nor an image.
         _emit({"ok": False, "reason": _NO_SSH_HOST, "error": "HILError"})
         return 60
 
@@ -137,6 +193,8 @@ def run_hil_cmd(
                         out_path=gen_dir / f"{cp.MODEL_NAME}_hil",
                     )
                 )
+            elif image is not None:
+                runner = _pi5_image_runner(root, source, image)
             else:
                 runner = _pi5_runner(gen_dir, cp.MODEL_NAME, source)
             reference = ocp_closed_loop_reference(

@@ -443,7 +443,9 @@ the build's own shared object, and `run_hil` with a `ContainerRunner` passes
 step-locked parity at `cortex-a76` × `float64` against the host reference,
 measured to ~5e-15 over 40 steps. The report's `where` names the container
 on the build host; the numbers on the Cortex-A76 need the board. The
-command line's `jaxility hil --target pi5` still takes the board.
+command line's `jaxility hil cartpole --target pi5` does the same when no
+board is named and the image is (`JAXILITY_TOOLCHAIN_IMAGE`); with neither it
+exits 60 naming both.
 
 **Attested artifact — DONE (T-037).** The controller is now also built with
 the **pinned Arm GNU 15.2.Rel1** toolchain in a Docker container

@@ -199,12 +199,62 @@ def test_targets_lists_every_profile_with_its_status(
 
 
 @pytest.mark.unit
-def test_hil_for_pi5_without_a_board_names_the_variable(
+def test_hil_for_pi5_without_a_board_or_an_image_names_both(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv("JAXILITY_HIL_SSH_HOST", raising=False)
+    monkeypatch.delenv("JAXILITY_TOOLCHAIN_IMAGE", raising=False)
     code, payload = _run(["hil", "cartpole", "--target", "pi5"], capsys)
-    assert code == 60 and "JAXILITY_HIL_SSH_HOST" in payload["reason"]
+    assert code == 60
+    assert "JAXILITY_HIL_SSH_HOST" in payload["reason"]
+    assert "JAXILITY_TOOLCHAIN_IMAGE" in payload["reason"]
+
+
+def _have_image(image: str) -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        done = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
+
+
+_IMAGE = "jaxility-cross-aarch64"
+_IN_THE_IMAGE = pytest.mark.skipif(
+    shutil.which("aarch64-none-linux-gnu-gcc") is not None or not _have_image(_IMAGE),
+    reason=f"needs the local {_IMAGE!r} image, the Pi 5's compiler not on PATH",
+)
+
+
+@pytest.mark.slow
+@_NEEDS_ACADOS
+@_IN_THE_IMAGE
+def test_hil_for_pi5_without_a_board_runs_its_parity_in_the_image(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """No board named, the toolchain image named: the controller built for
+    the Pi 5 in the image runs its closed loop there, step-locked with the
+    host reference, and the report says it is the container's."""
+    monkeypatch.delenv("JAXILITY_HIL_SSH_HOST", raising=False)
+    monkeypatch.setenv("JAXILITY_TOOLCHAIN_IMAGE", _IMAGE)
+    code = cli_main(
+        ["hil", "cartpole", "--target", "pi5", "--steps", "20"]
+        + ["--work-dir", str(tmp_path)]
+    )
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("{")]
+    report = json.loads(lines[-1])
+    assert code == 0, report
+    assert report["equivalence"]["overall_passed"] is True
+    assert report["runner_label"].startswith(f"container:{_IMAGE}:")
+    assert "container on this build host, not a cortex-a76" in report["where"]
 
 
 @pytest.mark.unit

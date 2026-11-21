@@ -104,6 +104,12 @@ live in commits, not here.
   and `run_hil` runs it in the local image's container (never pulled, no
   network); the report says where it ran: a container on the build host,
   not a Cortex-A76.
+- **`jaxility hil --target pi5` off the board.** With no board named
+  (`JAXILITY_HIL_SSH_HOST`) and the Pi 5's toolchain image named
+  (`JAXILITY_TOOLCHAIN_IMAGE`), the command builds the controller for the Pi 5
+  in the image and runs its step-locked parity in the image's container; the
+  report's `where` says it is the container's, not a Cortex-A76's. With
+  neither it exits 60, naming both.
 - **A cross-built step stepped in its toolchain image**
   (`FunctionBuild.run_steps`, `jaxility.stepping.run_steps_in_image`). A Pi 5
   build whose compiler runs from `JAXILITY_TOOLCHAIN_IMAGE` steps its own
