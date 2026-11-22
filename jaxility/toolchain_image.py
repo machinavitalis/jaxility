@@ -150,16 +150,20 @@ def in_image(
     mounts: Iterable[Path | str] = (),
     read_only: Iterable[Path | str] = (),
     binds: Mapping[Path | str, str] | None = None,
+    interactive: bool = False,
 ) -> list[str]:
     """``argv`` as a ``docker run`` in ``image``: no pull, no network, the
     directories it names (``mounts`` and ``cwd`` too) mounted at their own
     paths, ``read_only`` ones read-only, each of ``binds`` (a host directory
-    to a path in the image) where it says, run as this user."""
+    to a path in the image) where it says, run as this user; ``interactive``
+    keeps the container's stdin open (``-i``), for a step server."""
     extra = [Path(m) for m in mounts]
     work = Path(os.path.abspath(cwd)) if cwd is not None else None
     if work is not None:
         extra.append(work)
     head = ["docker", "run", "--rm", "--pull=never", "--network=none"]
+    if interactive:
+        head.append("-i")
     if hasattr(os, "getuid"):
         head += ["--user", f"{os.getuid()}:{os.getgid()}"]
     binds = binds or {}

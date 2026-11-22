@@ -49,6 +49,12 @@ if TYPE_CHECKING:
 FaultKind = Literal["set", "offset", "scale", "stuck"]
 
 
+def _where(runner: Any) -> str | None:
+    """The runner's ``where`` (a container runner's), when it says one."""
+    where = getattr(runner, "where", None)
+    return where if isinstance(where, str) else None
+
+
 class StepConnection:
     """A running step server, spoken to line by line over its stdin / stdout.
 
@@ -196,6 +202,10 @@ class CosimRecord:
     artifact_hash_hex: str | None
     """BLAKE3 of the controller binary, the same before and after the run."""
     realtime: RealTimeRecord | None = None
+    where: str | None = None
+    """Where the controller ran, in words, when its runner says (a
+    :class:`~jaxility.hil.ContainerRunner`: its image's container on the
+    build host, not the target)."""
     """Against a :class:`~jaxility.hil.RealTimePlant`: each tick's lateness, its
     step's time, the command it applied, the overruns and missed deadlines."""
 
@@ -576,6 +586,7 @@ def run_with_plant(
     )
     return CosimRecord(
         runner_label=runner.label,
+        where=_where(runner),
         n_steps=n_steps,
         dt=dt,
         time=np.arange(n_steps) * dt,

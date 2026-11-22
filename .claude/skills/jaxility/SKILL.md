@@ -251,7 +251,11 @@ named signals, `Fault`s at stated times, per-step timing in the
 recorded at run time. `RealTimePlant(f, period_s=dt)` in place of `PlantProcess(f)` compiles the
 plant's step once and paces it by the wall clock: `record.realtime` lists each
 tick's lateness, the overruns and the missed deadlines (on this machine; a
-board's I/O is not wired).
+board's I/O is not wired). `build_tunable(..., target="pi5")` cross-builds the
+step server for the Pi 5, in the toolchain image when `JAXILITY_TOOLCHAIN_IMAGE`
+names it; its `runner()` runs the server in that image's container
+(`ContainerRunner.open`, over the container's stdin), and `record.where` says
+so: the container's numbers, not a Cortex-A76's.
 
 ### MCP tools (when running under MCP)
 

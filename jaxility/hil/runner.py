@@ -201,6 +201,19 @@ class ContainerRunner:
         :meth:`LocalRunner.run` does."""
         _schedule(self.parameter_changes, name, value, at_step)
 
+    def open(self) -> StepConnection:
+        """Start the executable as a step server in the image's container,
+        over the container's stdin and stdout (``docker run -i``, no pull, no
+        network); see :class:`StepConnection`."""
+        from .cosim import StepConnection
+
+        exe = Path(self.executable).absolute()
+        if not exe.exists():
+            raise HILError(f"step server not found: {exe}")
+        image_id(self.image)
+        argv = in_image(self.image, [str(exe)], mounts=(exe.parent,), interactive=True)
+        return StepConnection(argv, label=self.label, timeout_s=self.timeout_s)
+
     def run(self, *, n_steps: int, seed: int) -> str:
         _no_parameter_channel(self.parameter_changes, self.label)
         exe = Path(self.executable).absolute()

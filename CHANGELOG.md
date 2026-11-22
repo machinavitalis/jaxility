@@ -79,6 +79,12 @@ live in commits, not here.
 
 ### HIL and live tuning
 
+- **A Pi 5 step server in the toolchain image** (`build_tunable(...,
+  target="pi5")`, `ContainerRunner.open`, `CosimRecord.where`). The step
+  server is cross-built with the Pi 5's pinned compiler, in its image when the
+  compiler runs from one, and runs in that image's container over its stdin
+  against a plant (`run_with_plant`, a `RealTimePlant` too); the record says
+  it is the container's, not a Cortex-A76's.
 - **`jaxility hil` and `jaxility bench` take a built bundle's directory**
   (`jaxility hil DIR --target host|pi5`, `jaxility.bundle_dir`). Each build
   writes `bundle.json` and its dynamics or function in CasADi's format; an

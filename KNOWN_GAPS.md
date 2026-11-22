@@ -616,6 +616,16 @@ judges both rates on a quiet host. A board's I/O (a bus, a serial line, GPIO)
 is not wired: the plant and the step server meet in shared memory and pipes
 on this machine.
 
+A Pi 5 build's step server (`build_tunable(step, target="pi5")`) runs off the
+board only in the toolchain image's container (`ContainerRunner.open`, the
+container's stdin and stdout); on the board it is not wired. The co-simulation
+record's `where` says it is the container's, not a Cortex-A76's. Its round
+trip through the container is the transport's: against the DC motor paced at
+1 kHz, at a load of 20 on 12 cores, 0.94 ms median (12.8 ms p99), so 999 of
+1,000 commands missed their tick and the delayed loop overshot (174 rad/s
+against 50); the host's step server, at the same load, 0.11 ms median and 163
+missed. The container's numbers say nothing of the Pi 5's.
+
 ### Fixed point: what converts
 
 `to_fixed_point` takes add, subtract, multiply, division by a constant,

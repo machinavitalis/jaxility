@@ -595,7 +595,12 @@ and unknown fields are an error.
   deadline is recorded, and the plant's outputs equal its compiled step's
   under the commands it applied (the DC motor paced at 1 kHz, the cart-pole's
   LQR at 100 Hz). No rate is claimed kept: on the loaded host measured, none
-  was (`KNOWN_GAPS.md`). Evidence: `test/unit/test_realtime_plant.py`.
+  was (`KNOWN_GAPS.md`). Evidence: `test/unit/test_realtime_plant.py`. A Pi
+  5 build's step server (`build_tunable(..., target="pi5")`), cross-built in
+  the toolchain image, runs in its container against the same plant
+  (`ContainerRunner.open`), every tick accounted for and the plant's outputs
+  its compiled step's, `where` naming the container, not a Cortex-A76.
+  Evidence: `test/unit/test_step_server_in_image.py` (slow tier).
 - **Rates mapped to cores** (`jaxility.schedule.place`, `rates_of`). A
   model's periodic blocks (from a jaxonomy diagram) and their measured step
   times (`BenchRecord`) are placed on cores with rate-monotonic response-time
