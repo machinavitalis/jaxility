@@ -340,10 +340,13 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   (`JAXILITY_DEPS_CACHE`) by the pinned toolchain (and its image's id), the
   acados source's hash and the target's flags; a hit is copied in and each
   archive checked against the entry's own hash before it is linked (one that
-  no longer matches is rebuilt, not linked), and the manifest names the entry
-  (`dep-cache-entry` in the content hash, `dependency_cache.hit` outside it).
-  A Pi 5 cart-pole build in the toolchain image: 32.3 s from source, 4.1 s
-  from the cache, the two manifests' content hashes equal. Evidence:
+  no longer matches is rebuilt, not linked). The manifest names the entry
+  (`dep-cache-entry`, in the content hash) and not whether it was a hit, which
+  the build says (`BuildBundle.dependency_cache`, `dependency_cache_hit` in the
+  command line's JSON): a build from the cache writes the manifest a build from
+  source does. A Pi 5 cart-pole build in the toolchain image: 32.3 s from
+  source, 4.1 s from the cache, the two manifests the same but for the build's
+  time. Evidence:
   `test/unit/test_builder_deps_cache.py` (the timed build in the slow tier). The plan layer (configure/build
   argv, link-arg grouping, include dirs) is deterministic and verified
   on every host; the real cross-build + end-to-end link is a Tier-B

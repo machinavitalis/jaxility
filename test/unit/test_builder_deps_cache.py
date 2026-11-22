@@ -151,13 +151,16 @@ def _have_image(name: str) -> bool:
 
 @pytest.mark.slow
 @pytest.mark.skipif(not _have_image(_IMAGE), reason=f"needs the local {_IMAGE!r} image")
-def test_a_pi5_build_takes_its_libraries_from_the_cache_the_second_time(
+def test_a_pi5_build_from_the_cache_writes_the_manifest_a_build_from_source_does(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`jaxility build cartpole --target pi5` in the toolchain image, twice with
     one cache: the first builds acados from source and stores it, the second
-    copies the entry and checks it; the manifests name the entry and their
-    content hashes are equal. The times are printed with the load."""
+    copies the entry and checks it, each build saying which. The manifests name
+    the entry and are the same but for the build's time: whether the libraries
+    came from the cache is the build's to say, not the manifest's, so a build
+    from the cache is byte for byte the build from source. The times are
+    printed with the load."""
     import json
     import os
     import time
@@ -178,16 +181,21 @@ def test_a_pi5_build_takes_its_libraries_from_the_cache_the_second_time(
         took = time.monotonic() - started
         out = capsys.readouterr().out
         assert code == 0, out
+        said = json.loads([ln for ln in out.splitlines() if ln.startswith("{")][-1])
         manifest = Manifest.model_validate_json(
             (tmp_path / run / "manifest.json").read_text()
         )
-        seen.append((manifest, took, load, os.getloadavg()[0]))
-    (first, t1, l1a, l1b), (second, t2, l2a, l2b) = seen
-    assert first.dependency_cache is not None and first.dependency_cache.hit is False
-    assert second.dependency_cache is not None and second.dependency_cache.hit is True
-    assert first.dependency_cache.entry == second.dependency_cache.entry
-    assert second.toolchain_versions["dep-cache-entry"] == second.dependency_cache.entry
+        seen.append((manifest, said, took, load, os.getloadavg()[0]))
+    (first, said1, t1, l1a, l1b), (second, said2, t2, l2a, l2b) = seen
+    assert (
+        said1["dependency_cache_hit"] is False and said2["dependency_cache_hit"] is True
+    )
+    entry = said1["dependency_cache_entry"]
+    assert said2["dependency_cache_entry"] == entry
+    assert second.toolchain_versions["dep-cache-entry"] == entry
     assert first.content_hash() == second.content_hash()
+    stamp = {"build_timestamp_utc"}
+    assert first.model_dump(exclude=stamp) == second.model_dump(exclude=stamp)
     with capsys.disabled():
         print(
             json.dumps(

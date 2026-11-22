@@ -67,6 +67,10 @@ class BuildBundle:
     manifest_path: Path | None = None
     """The ``manifest.json`` ``jaxility verify`` reads, when one was written
     (:func:`jaxility.build` writes it; the lower-level builders do not)."""
+    dependency_cache: Any = None
+    """A cross build's use of the dependency cache
+    (:class:`~jaxility.builder_deps.DependencyCacheUse`): the entry, and whether
+    its libraries came from it. Not in the manifest, which names the entry only."""
 
 
 def _locate_shared_library(work_dir: Path, model_name: str) -> Path:

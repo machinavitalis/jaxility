@@ -23,7 +23,6 @@ from .artifact import (
 from .canonical import canonical_dumps
 from .models import (
     SCHEMA_VERSION_V0,
-    DependencyCacheRecord,
     Manifest,
     ValidationRecord,
 )
@@ -57,7 +56,6 @@ __all__ = [
     "JAXILITY_ACADOS_DIR_ENV",
     "JAXILITY_ACADOS_LIBRARY_PIN",
     "JAXILITY_ACADOS_TEMPLATE_PIN",
-    "DependencyCacheRecord",
     "Manifest",
     "ValidationRecord",
     "ManifestVerificationError",

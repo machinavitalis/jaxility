@@ -187,10 +187,25 @@ def run_build(
             "manifest_path": str(bundle.manifest_path),
             "payload_bytes": len(bundle.artifact.payload),
             **_validation_report(bundle),
+            **_dependency_cache(bundle),
             **project_report,
         }
     )
     return 0
+
+
+def _dependency_cache(bundle: Any) -> dict[str, Any]:
+    """Which cached install of acados' libraries a cross build used."""
+    use = getattr(bundle, "dependency_cache", None)
+    if use is None:
+        return {}
+    said: dict[str, Any] = {
+        "dependency_cache_entry": use.entry,
+        "dependency_cache_hit": use.hit,
+    }
+    if use.note:
+        said["dependency_cache_note"] = use.note
+    return said
 
 
 def _validation_report(bundle: Any) -> dict[str, Any]:

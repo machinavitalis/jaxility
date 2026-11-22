@@ -66,7 +66,6 @@ from .manifest import (
     SCHEMA_VERSION_V0,
     Artifact,
     BuildLogEntry,
-    DependencyCacheRecord,
     Manifest,
 )
 from .manifest.toolchain_detect import detect_toolchain_versions
@@ -943,13 +942,6 @@ def cross_build_for_target(
         target_profile_hash=target.hash,
         artifact_content_hash=blake3.blake3(payload).digest(),
         build_timestamp_utc=build_timestamp_utc,
-        dependency_cache=(
-            None
-            if deps is None or deps.cache_entry is None
-            else DependencyCacheRecord(
-                entry=deps.cache_entry, hit=deps.cache_hit, note=deps.cache_note
-            )
-        ),
     )
 
     artifact = Artifact.build(
@@ -959,12 +951,21 @@ def cross_build_for_target(
         build_log=tuple(log),
     )
 
+    from .builder_deps import DependencyCacheUse
+
     return BuildBundle(
         artifact=artifact,
         manifest=manifest,
         target=target,
         solver=solver,
         shared_library_path=library_path,
+        dependency_cache=(
+            None
+            if deps is None or deps.cache_entry is None
+            else DependencyCacheUse(
+                entry=deps.cache_entry, hit=deps.cache_hit, note=deps.cache_note
+            )
+        ),
     )
 
 

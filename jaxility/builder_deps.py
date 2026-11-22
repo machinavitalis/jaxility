@@ -429,6 +429,24 @@ def plan_dep_build(
 
 
 @dataclass(frozen=True)
+class DependencyCacheUse:
+    """Which cached install of a cross build's dependencies it used, and how.
+
+    The build says this (:attr:`jaxility.BuildBundle.dependency_cache`, the
+    command line's JSON); the manifest names only the entry
+    (``toolchain_versions``' ``dep-cache-entry``, in its content hash), so a
+    build from the cache writes the manifest a build from source does.
+    """
+
+    entry: str
+    """The cache entry's key (BLAKE3 hex)."""
+    hit: bool
+    """Copied from the entry, each archive checked against its hash."""
+    note: str | None = None
+    """Why a present entry was not used, when it was not."""
+
+
+@dataclass(frozen=True)
 class CrossBuiltDeps:
     """Output of :func:`execute_dep_build` — the cross-built archives.
 
