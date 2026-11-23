@@ -616,10 +616,11 @@ it keeps is the host's load's. On this 12-core host at a load average of 24
 to 42, other work running, no rate tried was kept: the DC motor's PI at 1 kHz
 missed 913 of 2,000 deadlines and overran 389 ticks (lateness 73 ms at the
 99th percentile), at 200 Hz 125 of 400 and 50; the cart-pole's LQR at 100 Hz
-missed 40 to 46 of 500 and overran 8 to 17. The tick's own work is 18 us at
-the median; the tails are the scheduler's, the plant process descheduled for
-tens of milliseconds though it runs at macOS's user-interactive QoS (a
-real-time class needs privilege). The timing tier (`pytest -m timing`)
+missed 40 to 46 of 500 and overran 8 to 17; at a load of 12 to 16 the motor's
+PI kept 20 Hz and 10 Hz and missed at 50 Hz and above (the table below). The
+tick's own work is 18 us at the median; the tails are the scheduler's, the
+plant process descheduled for tens of milliseconds though it runs at macOS's
+user-interactive QoS (a real-time class needs privilege). The timing tier (`pytest -m timing`)
 judges both rates on a quiet host. The clock starts after the step server's
 first answer (`RealTimeRecord.server_ready_ns`), which no tick counts: a
 freshly linked server's first start, which macOS checks, took 2.2 s while
@@ -632,11 +633,29 @@ A Pi 5 build's step server (`build_tunable(step, target="pi5")`) runs off the
 board only in the toolchain image's container (`ContainerRunner.open`, the
 container's stdin and stdout); on the board it is not wired. The co-simulation
 record's `where` says it is the container's, not a Cortex-A76's. Its round
-trip through the container is the transport's: against the DC motor paced at
-1 kHz, at a load of 20 on 12 cores, 0.94 ms median (12.8 ms p99), so 999 of
-1,000 commands missed their tick and the delayed loop overshot (174 rad/s
-against 50); the host's step server, at the same load, 0.11 ms median and 163
-missed. The container's numbers say nothing of the Pi 5's.
+trip is the transport's, and no transport the container offers here keeps
+1 kHz. Measured on this 12-core host at a load of 12 to 16, other work
+running, with the DC motor's speed PI: 3,000 back-to-back steps per transport,
+then runs against the motor paced by the wall clock, three at each of 1 kHz,
+500, 250, 200, 100, 50, 20 and 10 Hz, each at least 100 ticks. A rate is kept
+when its three runs had no missed deadline and no overrun.
+
+| Transport | Round trip, median | 99th percentile | Fastest rate kept |
+|---|---|---|---|
+| The container's stdin and stdout (`docker run -i`, no network) | 0.43 to 0.58 ms | 2.2 to 7.4 ms | 10 Hz |
+| A TCP port published from the container (a bridge network) | 0.24 to 0.50 ms | 1.6 to 6.1 ms | 20 Hz |
+| A Unix socket on the bind mount | not offered: macOS cannot connect to a socket made inside Docker's VM | | |
+| The host's own step server, for comparison | 9 to 18 us | 31 to 40 us | 20 Hz |
+
+At 1 kHz the container's stdin missed 237 to 1,435 of 2,000 commands, a TCP
+port 235 to 1,414, the host's own server 130 to 1,138: at this load the
+host's scheduling costs ticks too. The step server stays on the container's
+stdin: a TCP port keeps one rate more but puts the container on a network,
+and neither comes near 1 kHz. `RealTimePlant(..., wall_period_s=)` runs a
+controller at its own period over a slower clock (a 1 kHz controller paced
+at 10 Hz runs at a hundredth of real time), so its loop can be judged where
+the transport keeps up; that says nothing of its timing at 1 kHz. The
+container's numbers say nothing of the Pi 5's.
 
 ### Fixed point: what converts
 

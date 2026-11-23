@@ -169,7 +169,10 @@ live in commits, not here.
   step's under those commands. The clock starts once the step server has
   answered a first `ping` (`StepConnection.ping`,
   `RealTimeRecord.server_ready_ns`), so a slow server start is not counted as
-  missed deadlines.
+  missed deadlines; `RealTimePlant(..., wall_period_s=)` paces the ticks
+  slower than real time, each still one period of the plant
+  (`RealTimeRecord.wall_period_s`), for a transport that cannot keep the
+  controller's own rate.
 
 ### Lowering
 

@@ -21,7 +21,10 @@ first start, which the system checks, took 2.2 s on a laptop linking and
 running other fresh binaries, longer than a short run, and a container's
 start takes about a second; none of it is the loop's.
 
-It is paced by the wall clock: tick ``k`` is due at ``t0 + k * period``. At each tick
+It is paced by the wall clock: tick ``k`` is due at ``t0 + k * period``, or at
+``t0 + k * wall_period_s`` when a slower clock is asked for: the plant still
+advances one period a tick, so a controller built for 1 kHz runs as it would,
+at a fraction of real time, over a transport that cannot keep 1 kHz. At each tick
 it takes the controller's latest command, advances one period and publishes
 its outputs, so command ``k`` (computed from the outputs of tick ``k``) has
 until tick ``k + 1``. A command that is not there by then is a missed
@@ -145,6 +148,8 @@ class RealTimeRecord:
     round_trip_ns: np.ndarray
     """Per controller step: from the plant's outputs received to the command
     sent (the controller's step and its transport)."""
+    wall_period_s: float | None = None
+    """The wall-clock time between ticks (``period_s`` in real time)."""
     server_ready_ns: int | None = None
     """From the step server's start to its first answer; the plant's clock
     started after it, so no tick counts it."""
@@ -158,6 +163,7 @@ class RealTimeRecord:
         steps = self.step_ns[1:] if self.step_ns.size > 1 else self.step_ns
         return {
             "period_s": self.period_s,
+            "wall_period_s": self.wall_period_s or self.period_s,
             "ticks": float(self.ticks),
             "overruns": float(len(self.overruns)),
             "missed": float(len(self.missed)),
@@ -280,8 +286,10 @@ def _realtime_main(
     period: float,
     method: str,
     warmup: int,
+    wall: float,
 ) -> None:
-    """The plant process: compile, warm up, then keep the clock.
+    """The plant process: compile, warm up, then keep the clock (a tick every
+    ``wall`` seconds, each advancing ``period``).
 
     During a run nothing waits: commands are read from shared memory at each
     tick (the latest one written) and outputs written there, the counts
@@ -323,7 +331,7 @@ def _realtime_main(
         applied = np.full(n, -1, dtype=np.int64)
         overruns: list[int] = []
         x, held, held_seq = x0, zeros, -1
-        due_ns = int(round(period * 1e9))
+        due_ns = int(round(wall * 1e9))
         gc.disable()  # no collection pause inside a tick
         for k in range(n):
             due = t0 + k * due_ns
@@ -368,7 +376,9 @@ class RealTimePlant:
 
     :func:`~jaxility.hil.run_with_plant` given a ``RealTimePlant`` runs in real
     time: see the module. Its record's ``realtime`` field is a
-    :class:`RealTimeRecord`.
+    :class:`RealTimeRecord`. ``wall_period_s`` paces the ticks by another
+    clock than ``period_s``: each tick still advances one ``period_s``, so a
+    1 ms controller runs at a tenth of real time with ``wall_period_s=0.01``.
 
     Raises
     ------
@@ -384,10 +394,16 @@ class RealTimePlant:
         method: str = "rk4",
         warmup: int = 200,
         timeout_s: float = 180.0,
+        wall_period_s: float | None = None,
     ) -> None:
         if not period_s > 0:
             raise HILError(f"period_s must be positive, got {period_s!r}")
+        if wall_period_s is not None and not wall_period_s > 0:
+            raise HILError(f"wall_period_s must be positive, got {wall_period_s!r}")
         self.period_s = float(period_s)
+        self.wall_period_s = float(wall_period_s or period_s)
+        """The wall-clock time between ticks; ``period_s`` (real time) by
+        default."""
         self.method = method
         self.timeout_s = timeout_s
         self.route = f"jax.jit of the plant's {method} step, compiled once"
@@ -407,6 +423,7 @@ class RealTimePlant:
                 self.period_s,
                 method,
                 warmup,
+                self.wall_period_s,
             ),
             daemon=True,
         )
@@ -429,10 +446,18 @@ class RealTimePlant:
 
     @property
     def where(self) -> str:
+        slowed = (
+            ""
+            if self.wall_period_s == self.period_s
+            else (
+                f", one {self.period_s * 1e3:g} ms period a tick "
+                f"({self.period_s / self.wall_period_s:g}x real time)"
+            )
+        )
         return (
             f"the plant on this machine (pid {self.pid}, {self.priority}), "
-            f"{self.route}, paced by its clock at {1 / self.period_s:g} Hz; a "
-            "board's I/O is not wired"
+            f"{self.route}, paced by its clock at {1 / self.wall_period_s:g} Hz"
+            f"{slowed}; a board's I/O is not wired"
         )
 
     # -- the run, as run_with_plant drives it --------------------------------
@@ -501,6 +526,7 @@ class RealTimePlant:
             overruns=tuple(int(k) for k in overruns),
             missed=missed,
             round_trip_ns=np.asarray(round_trip_ns, dtype=np.int64),
+            wall_period_s=self.wall_period_s,
             server_ready_ns=server_ready_ns,
         )
 

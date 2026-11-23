@@ -186,6 +186,41 @@ def test_the_plant_clock_starts_after_the_step_servers_first_answer(speed_pi) ->
 
 
 @pytest.mark.unit
+def test_a_plant_paced_slower_than_real_time_keeps_its_period(speed_pi) -> None:
+    """A transport that keeps no 1 kHz loop can still run the 1 kHz motor: the
+    plant integrates one 1 ms period a tick, its ticks 4 ms apart on the wall
+    clock (a quarter of real time), and its outputs are its compiled step's at
+    the controller's own period."""
+    n = 100
+    wall = 4 * DT
+    with RealTimePlant(dc_motor_plant, period_s=DT, wall_period_s=wall) as plant:
+        started = time.monotonic()
+        rec = run_with_plant(
+            speed_pi.runner(),
+            plant,
+            n_steps=n,
+            dt=DT,
+            inputs=speed_pi.input_names,
+            outputs=speed_pi.output_names,
+            sources={"reference": lambda t: SET_POINT},
+        )
+        took = time.monotonic() - started
+    rt = rec.realtime
+    assert rt is not None and rt.period_s == DT and rt.wall_period_s == wall
+    assert took >= 0.95 * n * wall
+    assert "250 Hz" in rt.where and "0.25x real time" in rt.where
+    assert rt.summary()["wall_period_s"] == wall
+    voltage = rec.signals["voltage"][:, 0]
+    applied = [np.array([0.0 if a < 0 else voltage[a]]) for a in rt.applied[1:]]
+    np.testing.assert_allclose(
+        rec.signals["speed"][1:, 0],
+        _replay(dc_motor_plant, applied, DT)[:, 0],
+        rtol=0,
+        atol=1e-12,
+    )
+
+
+@pytest.mark.unit
 def test_the_cartpole_runs_in_real_time_against_its_lqr(cartpole_lqr_server) -> None:
     """The cartpole's LQR step server at 100 Hz against the cartpole: kept
     upright, every tick accounted for, the outputs the compiled step's."""

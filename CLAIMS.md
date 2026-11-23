@@ -623,8 +623,14 @@ and unknown fields are an error.
   against the controller's step server every tick, overrun and missed
   deadline is recorded, and the plant's outputs equal its compiled step's
   under the commands it applied (the DC motor paced at 1 kHz, the cart-pole's
-  LQR at 100 Hz). No rate is claimed kept: on the loaded host measured, none
-  was (`KNOWN_GAPS.md`). Evidence: `test/unit/test_realtime_plant.py`. A Pi
+  LQR at 100 Hz). Its clock starts after the step server's first answer, so
+  a server slow to start (a freshly linked binary's first exec, checked by
+  macOS) is not counted as missed deadlines: with a start longer than the
+  whole run the loop still closes. With `wall_period_s` the ticks are paced
+  slower than real time, each still one period of the plant, its outputs the
+  compiled step's at the controller's period. No rate is claimed kept: on
+  the loaded host measured, none was (`KNOWN_GAPS.md`). Evidence:
+  `test/unit/test_realtime_plant.py`. A Pi
   5 build's step server (`build_tunable(..., target="pi5")`), cross-built in
   the toolchain image, runs in its container against the same plant
   (`ContainerRunner.open`), every tick accounted for and the plant's outputs
