@@ -44,7 +44,12 @@ live in commits, not here.
 - **Self-contained OCP project** (`jaxility.export_project`,
   `jaxility build --project DIR`). The generated sources with acados' headers
   and libraries copied in, a Makefile with relative paths, a lock of every
-  file, and a manifest recording each vendored file.
+  file, and a manifest recording each vendored file. A Cortex-A build's
+  project (`export_project(..., deps=)`, `ProjectExport.hil_name`) carries
+  the static archives its build cross-built, each checked against the
+  manifest's `dep-archive:` hash, a Makefile for the target's pinned
+  compiler, and the closed-loop HIL program, so it builds and runs its
+  parity in the toolchain image with nothing else.
 - **A lowered function built in one call** (`jaxility.build_function`,
   `jaxility.build_host`). Generates, compiles (host, Cortex-A or bare-metal)
   and attests a translated function, writing `manifest.json`; on the host it

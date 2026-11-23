@@ -198,7 +198,16 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   --project`). A copy of the project in another directory builds with `make`
   and its example solver runs, with no acados environment; the Makefile has
   no absolute path; the manifest records every vendored library and the header
-  tree by BLAKE3. Host builds. Evidence: `test/unit/test_project_export.py`.
+  tree by BLAKE3. Evidence: `test/unit/test_project_export.py` (host). A
+  Pi 5 build's project (`export_project(..., deps=)`) vendors the static
+  archives its build cross-built from the pinned source (ADR-018), each
+  checked against the BLAKE3 the build's manifest records (`dep-archive:`),
+  and builds with the Pi 5's pinned compiler and flags; a copy builds in the
+  toolchain image's container from its own files with the network off, and
+  its closed-loop HIL program there is step-locked with the host reference
+  by the `cortex-a76` × `float64` rows (largest error 1.8e-15 on the MSD
+  LQR's control over 40 steps), in the container, not on a Cortex-A76.
+  Evidence: `test/hil/test_project_export_in_image.py` (slow tier).
 - **A lowered function's C in one call** (`jaxility.build_function`,
   `jaxility.build_host`). Host builds load as a callable matching the CasADi
   function to 1e-15 and step a `discrete_step` PID like its JAX step to

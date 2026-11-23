@@ -112,7 +112,11 @@ container, said to be the container's, not the target's). The manifest's
 content hash, and `jaxility verify` checks the report against both; the JSON
 on stdout carries `validation_path` and `validation_passed`. `--project DIR` also writes a self-contained C project (sources,
 acados' headers and libraries, a relative-path Makefile, a lock and its own
-manifest). Exit codes: `2` bad name, `10` coverage, `20` toolchain (acados or
+manifest); for a Cortex-A target the libraries are the static archives the
+build cross-built (each checked against the manifest's `dep-archive:` hash),
+the Makefile uses the target's pinned compiler, and `make` also builds the
+closed-loop HIL program `<model>_hil` (run it on the board, or in the
+toolchain image's container with a `ContainerRunner`). Exit codes: `2` bad name, `10` coverage, `20` toolchain (acados or
 the pinned compiler; the message names the variable or install step), `50`
 target.
 

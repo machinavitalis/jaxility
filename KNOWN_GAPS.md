@@ -528,15 +528,17 @@ outputs are compared under that family's `joint_position` row.
 verify, bench, HIL and targets operations are command-line and Python calls;
 no MCP tool wraps them yet.
 
-### Self-contained project: host builds only
+### Self-contained project: host libraries not rebuilt
 
 `export_project` (`jaxility build --project`) copies acados' headers and the
-host's shared libraries into the project and links them through a
-loader-relative rpath. A cross bundle is refused: its project would carry the
-cross-built static archives (ADR-018), which `export_project` does not take
-yet. The vendored libraries are the local install's build, recorded by
-BLAKE3; they are not rebuilt from the pinned source as the cross path's
-archives are.
+host's shared libraries into a host build's project and links them through a
+loader-relative rpath; those libraries are the local install's build,
+recorded by BLAKE3, not rebuilt from the pinned source as the cross path's
+archives are. A Cortex-A build's project carries the static archives that
+build cross-built (ADR-018) and builds with the target's pinned compiler; it
+has been built and its parity run only in the toolchain image's container on
+this host (the network off, from the project's own files), not on a Pi 5.
+A bare-metal target has no OCP project.
 
 ### Firmware packages: ROS 2 and PX4 generated, not built
 

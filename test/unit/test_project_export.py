@@ -149,14 +149,22 @@ def test_export_is_deterministic(exported, tmp_path: Path) -> None:
     assert again.manifest.content_hash() == project.manifest.content_hash()
 
 
-def test_export_refuses_a_cross_target_bundle(exported, tmp_path: Path) -> None:
+def test_export_asks_a_cross_target_bundle_for_its_dependency_build(
+    exported, tmp_path: Path
+) -> None:
+    """A Cortex-A project vendors the archives its build linked, so it needs
+    that dependency build (test/hil/test_project_export_in_image.py builds
+    one); a bare-metal target has no OCP project."""
     from jaxility import export_project
     from jaxility.errors import TargetError
-    from jaxility.targets import PI5
+    from jaxility.targets import PI5, resolve_target
 
     bundle, _ = exported
-    with pytest.raises(TargetError, match="host builds only"):
+    with pytest.raises(TargetError, match="deps="):
         export_project(dataclasses.replace(bundle, target=PI5), tmp_path / "c")
+    m4 = resolve_target("cortex-m4")
+    with pytest.raises(TargetError, match="bare-metal"):
+        export_project(dataclasses.replace(bundle, target=m4), tmp_path / "d")
 
 
 def test_cli_build_writes_the_project(tmp_path: Path, capsys) -> None:

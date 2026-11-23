@@ -69,6 +69,7 @@ def run_build(
     from ..errors import (
         CoverageError,
         JaxilityError,
+        ManifestError,
         TargetError,
         ToolchainError,
     )
@@ -162,12 +163,20 @@ def run_build(
     project_report: dict[str, str] = {}
     if project is not None:
         from ..project import export_project
+        from ..targets import is_host
 
         try:
-            exported = export_project(bundle, Path(project).expanduser())
+            exported = export_project(
+                bundle,
+                Path(project).expanduser(),
+                deps=None if is_host(target) else out / "deps",
+            )
         except TargetError as exc:
             _emit({"ok": False, "reason": str(exc), "error": "TargetError"})
             return 50
+        except ManifestError as exc:
+            _emit({"ok": False, "reason": str(exc), "error": "ManifestError"})
+            return 40
         project_report = {
             "project_dir": str(exported.project_dir),
             "project_manifest_path": str(exported.manifest_path),
