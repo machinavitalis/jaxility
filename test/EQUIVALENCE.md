@@ -201,6 +201,15 @@ differences on real Cortex-A76, to be re-confirmed when the on-Pi gate lands
 (T-036). A looser bound would hide real codegen divergence. Quantities follow
 the nx=4 Cartpole layout (`joint_position`/`joint_velocity` are 2-vectors).
 
+The `c_cross_compile_target` stage of a translation-validation report judges
+by these rows too, plus its solves' equality residual: the C cross-compiled
+for the Pi 5, solved over the sweep in the toolchain image's linux/arm64
+container (not a Cortex-A76), each step against one step of the source. On
+the mass-spring-damper LQR (5 starts) the container's solves took the host's
+iterations, their controls within 7e-16 of the host's, and the largest
+differences were the host stage's: 1.0e-13 on position, 2.0e-12 on velocity
+(the solve's equality residual, 2.0e-12), 0 on the controls.
+
 | Quantity            | abs_tol  | rel_tol  | Grade         | Rationale                                                                                          |
 |---------------------|----------|----------|---------------|----------------------------------------------------------------------------------------------------|
 | `joint_position`    | `1e-9`   | `1e-7`   | `ulp-bounded` | Closed-loop acados controller vs host acados control + JAX ERK4 plant; measured ~1e-14 host-vs-host, bound carries cross-arch libm/FMA margin for Cortex-A76. |

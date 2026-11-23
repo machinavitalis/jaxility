@@ -105,7 +105,9 @@ bare-metal profiles (`cortex-m4`) are refused for OCP controllers and take a
 fixed control law instead (below). The build writes `manifest.json` into
 `--work-dir`, and beside it `validation.json`: the controller checked against
 its source (the translation validation below, on the host-compiled C; a
-Cortex-A build's is the same generated C compiled for the host). The manifest's
+Cortex-A build's is the same generated C compiled for the host, and, with
+`JAXILITY_TOOLCHAIN_IMAGE` named, the cross-compiled C run in that image's
+container, said to be the container's, not the target's). The manifest's
 `validation` names that report's hash and whether it passed, outside the
 content hash, and `jaxility verify` checks the report against both; the JSON
 on stdout carries `validation_path` and `validation_passed`. `--project DIR` also writes a self-contained C project (sources,
@@ -198,8 +200,13 @@ of the solved trajectory with one step of `f` from the same state, by the
 `acados-c-host` rows (round-off, plus the solve's equality residual), so a
 wrong model fails it. `report.solve` gives the spec's start's iterations and
 residuals; a start that does not converge is not judged and the report not
-passed. It covers host stages only (`stages_not_covered` and
-`not_covered_why` name the rest).
+passed. For a Cortex-A build, `cross_deps=` (the dependency build it linked)
+with `JAXILITY_TOOLCHAIN_IMAGE` named adds the `c_cross_compile_target`
+stage: the cross-compiled C solves the same sweep in that image's container
+and is judged by the target family's rows (`cortex-a76` for the Pi 5); the
+stage's `where` says it ran in the container on the build host, not on the
+target. Execution on the target is not covered (`stages_not_covered` and
+`not_covered_why` name what is not).
 
 ### Benchmarking
 

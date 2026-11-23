@@ -256,6 +256,15 @@ live in commits, not here.
 
 ### Equivalence
 
+- **A Cortex-A build's cross-compiled C judged in its toolchain image**
+  (`validate_translation(..., cross_deps=)`, `jaxility.testing.cross_sweep`,
+  `StageResult.where` / `sweep`). With `JAXILITY_TOOLCHAIN_IMAGE` named, the
+  `c_cross_compile_target` stage solves the sweep with the build's own
+  cross-compiled shared object in that image's container and compares each
+  step with the source by the target family's rows, said to be the
+  container's, not the target's; `jaxility build` writes it for a Pi 5
+  build. Report schema v2 when the stage runs; a report without it is v1 and
+  keeps its hash.
 - **A wrong model fails the compiled stage** (`validate_translation`,
   `report.sweep`, `initial_states=`, new `acados-c-host` × `float64` rows).
   The compiled acados C is compared step by step with one step of the source

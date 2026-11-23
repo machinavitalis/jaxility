@@ -18,6 +18,15 @@ can observe on the build host against the source:
   sub-steps). Tolerances: ``acados-c-host`` × ``dtype``, set from what the
   compiled C achieves, plus the solve's own equality residual (how far the
   solved states may sit from the trajectory their controls give).
+* ``c_cross_compile_target`` — for a Cortex-A build, when a toolchain image
+  is named (``JAXILITY_TOOLCHAIN_IMAGE``) and the dependency build's headers
+  are given (``cross_deps``): the C cross-compiled for the target (the
+  build's own shared object), solved over the same sweep in that image's
+  container (:mod:`jaxility.testing.cross_sweep`) and compared as the host
+  stage compares. Tolerances: the target family's rows (``cortex-a76`` ×
+  ``dtype`` for the Pi 5) plus the container's solves' equality residual.
+  The stage carries its own solves and says where it ran: the container on
+  the build host, not the target.
 
 Both stages run over a sweep of initial states (by default the spec's, then
 one either side of it along each state): each start is solved to
@@ -34,11 +43,12 @@ within its iteration budget leaves the host stage unjudged: the report
 lists it under ``stages_not_covered``, with the residuals, and does not
 pass.
 
-Cross-compilation for an Arm target and execution on that target are
-*not* covered here; the report lists them under ``stages_not_covered``
-(on-target parity is :mod:`jaxility.hil`). The report carries what it was
-run on (initial state, control sequence, step, integrator), the per-quantity
-max errors against the tolerance rows used, the toolchain versions, and the
+Execution on the target is *not* covered here, nor is the cross-compiled C
+without an image to run it in; the report lists them under
+``stages_not_covered``, with why (on-target parity is :mod:`jaxility.hil`).
+The report carries what it was run on (initial state, control sequence,
+step, integrator), the per-quantity max errors against the tolerance rows
+used, the toolchain versions, and the
 hashes that tie it to the build: the source model's handle, the source
 attestation handle, the manifest's content hash and the artifact's content
 hash. :meth:`TranslationValidationReport.content_hash` is BLAKE3 over its
@@ -61,7 +71,10 @@ from .equivalence import EquivalenceReport, Trajectory, compare
 from .tolerances import Tolerance, lookup_tolerance
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from ..builder import BuildBundle
+    from ..builder_deps import CrossBuiltDeps
     from ..lowering import CasadiFunction
 
 TRANSLATION_REPORT_KIND: Literal["jaxility.translation_validation"] = (
@@ -70,9 +83,14 @@ TRANSLATION_REPORT_KIND: Literal["jaxility.translation_validation"] = (
 TRANSLATION_SCHEMA_V0 = 0
 TRANSLATION_SCHEMA_V1 = 1
 """v1: the sweep of initial states and each stage's reason when not covered."""
+TRANSLATION_SCHEMA_V2 = 2
+"""v2: a stage run elsewhere (the cross-compiled C, in the toolchain image's
+container) says where (``StageResult.where``) and carries its own solves
+(``StageResult.sweep``). A report without such a stage stays v1."""
 
 STAGE_JAX_CASADI = "jax_to_casadi"
 STAGE_ACADOS_C_HOST = "casadi_to_acados_c_host"
+STAGE_C_CROSS = "c_cross_compile_target"
 STAGES_NOT_COVERED = ("c_cross_compile_target", "on_target_execution")
 """Stages a host translation validation does not observe."""
 NOT_COVERED_WHY = {
@@ -170,6 +188,12 @@ class StageResult(BaseModel):
     """What was evaluated as the candidate, in words."""
     passed: bool
     equivalence: EquivalenceReport
+    where: str | None = None
+    """Where the candidate ran, when not here: the toolchain image's
+    container on the build host, not the target (v2)."""
+    sweep: list[SweptStart] | None = None
+    """The candidate's own solves of the sweep, when it solved them
+    elsewhere (v2): a start not judged fails the stage."""
 
 
 class TranslationValidationReport(BaseModel):
@@ -205,8 +229,14 @@ class TranslationValidationReport(BaseModel):
     """Every covered stage passed, every start of the sweep judged."""
 
     def content_hash(self) -> bytes:
-        """BLAKE3 over the canonical bytes of the report."""
-        return blake3.blake3(canonical_dumps(self.model_dump(mode="python"))).digest()
+        """BLAKE3 over the canonical bytes of the report (a stage's v2 fields
+        only when set, so a v1 report keeps its hash)."""
+        data = self.model_dump(mode="python")
+        for stage in data["stages"]:
+            for key in _V2_STAGE_FIELDS:
+                if stage.get(key) is None:
+                    stage.pop(key, None)
+        return blake3.blake3(canonical_dumps(data)).digest()
 
     def assert_passed(self) -> None:
         """Raise :class:`EquivalenceError` naming every failed stage, or the
@@ -223,11 +253,21 @@ class TranslationValidationReport(BaseModel):
                     f"{start.initial_state}: {why}"
                 )
         for stage in self.stages:
+            for start in stage.sweep or []:
+                if not start.judged:
+                    why = start.failed or _not_converged(start.solve)  # type: ignore[arg-type]
+                    raise EquivalenceError(
+                        f"stage {stage.stage} not judged from "
+                        f"{start.initial_state}: {why}"
+                    )
             if not stage.passed:
                 try:
                     stage.equivalence.assert_passed()
                 except EquivalenceError as exc:
                     raise EquivalenceError(f"stage {stage.stage}: {exc}") from exc
+
+
+_V2_STAGE_FIELDS = ("where", "sweep")
 
 
 def index_quantities(position: Sequence[int], velocity: Sequence[int]) -> QuantityMap:
@@ -446,6 +486,7 @@ def validate_translation(
     solve: bool = True,
     max_iterations: int | None = None,
     initial_states: Sequence[Sequence[float]] | None = None,
+    cross_deps: CrossBuiltDeps | Path | None = None,
 ) -> TranslationValidationReport:
     """Check a host build against its JAX source, stage by stage.
 
@@ -480,6 +521,13 @@ def validate_translation(
         The sweep, its first the spec's start; default :func:`default_sweep`
         of the spec's initial state. The other starts are solved warm, from
         the spec's converged solve.
+    cross_deps : CrossBuiltDeps | Path | None
+        For a Cortex-A build: the dependency build it linked (or its install
+        prefix), whose headers the program that solves the sweep in the
+        toolchain image reads. With it and an image named
+        (``JAXILITY_TOOLCHAIN_IMAGE``), the ``c_cross_compile_target`` stage
+        runs the cross-compiled C in that image's container; without either,
+        the stage is not covered, with why.
 
     Raises
     ------
@@ -648,13 +696,41 @@ def validate_translation(
             if substeps is None
             else f"no start's solve converged: {_not_converged(first_solve)}"
         )
+    cross, cross_why = _cross_stage(
+        bundle,
+        cross_deps,
+        starts,
+        f_source,
+        n_steps=n_steps,
+        dt_s=dt_s,
+        substeps=substeps,
+        integrator=integrator,
+        quantities=quantities,
+        dtype=dtype,
+        max_iterations=max_iterations,
+    )
+    if cross is not None:
+        stages.append(cross)
+        not_covered.remove(STAGE_C_CROSS)
+        del why[STAGE_C_CROSS]
+    elif cross_why is not None:
+        why[STAGE_C_CROSS] = cross_why
     stages = [
-        s.model_copy(update={"passed": s.equivalence.overall_passed}) for s in stages
+        s.model_copy(
+            update={
+                "passed": s.equivalence.overall_passed
+                and all(t.judged for t in s.sweep or [])
+            }
+        )
+        for s in stages
     ]
     spec_run = solved_runs[0]
     manifest = bundle.manifest
     target = bundle.target
     return TranslationValidationReport(
+        schema_version=(
+            TRANSLATION_SCHEMA_V2 if cross is not None else TRANSLATION_SCHEMA_V1
+        ),
         source_model=source_model,
         source_attestation_handle=manifest.source_attestation_handle,
         manifest_content_hash=manifest.content_hash(),
@@ -681,6 +757,149 @@ def validate_translation(
             and all(start.judged for start in swept)
             and all(s.passed for s in stages)
         ),
+    )
+
+
+def _cross_stage(
+    bundle: BuildBundle,
+    deps: CrossBuiltDeps | Path | None,
+    starts: Sequence[Sequence[float]],
+    f_source: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    *,
+    n_steps: int,
+    dt_s: float,
+    substeps: int | None,
+    integrator: str,
+    quantities: QuantityMap,
+    dtype: Literal["float32", "float64"],
+    max_iterations: int | None,
+) -> tuple[StageResult | None, str | None]:
+    """The C cross-compiled for a Cortex-A target, solved over the sweep in
+    the toolchain image's container and compared step by step with the
+    source; or ``None`` and why it was not (``None`` for a host build, whose
+    reason is :data:`NOT_COVERED_WHY`'s)."""
+    import os
+
+    from ..errors import JaxilityError
+    from ..targets import is_host
+    from ..toolchain_image import ENV, image_platform
+    from .cross_sweep import solve_sweep_in_image
+
+    if is_host(bundle.target):
+        return None, None
+    target = bundle.target
+    image = os.environ.get(ENV) or None
+    if image is None:
+        return None, (
+            f"no toolchain image is named ({ENV}): the C cross-compiled for "
+            f"{target.name} runs on the target or in that image's container"
+        )
+    if deps is None:
+        return None, (
+            "the dependency build the cross build linked was not given "
+            "(cross_deps): the program that solves the sweep in the image needs "
+            "its headers"
+        )
+    if substeps is None:
+        return None, integrator
+    try:
+        solves = solve_sweep_in_image(
+            bundle,
+            deps=deps,
+            image=image,
+            starts=starts,
+            n_steps=n_steps,
+            max_iterations=max_iterations,
+        )
+        where = (
+            f"the {image} image's {image_platform(image)} container on this "
+            f"build host, not a {target.family}"
+        )
+    except JaxilityError as exc:
+        return None, (
+            f"the C cross-compiled for {target.name} did not run in {image}: "
+            f"{' '.join(str(exc).split())[:600]}"
+        )
+    opts = bundle.solver.ocp.solver_options
+    tol = SolveResiduals(
+        stationarity=opts.nlp_solver_tol_stat,
+        equality=opts.nlp_solver_tol_eq,
+        inequality=opts.nlp_solver_tol_ineq,
+        complementarity=opts.nlp_solver_tol_comp,
+    )
+    budget = int(opts.nlp_solver_max_iter if max_iterations is None else max_iterations)
+    swept: list[SweptStart] = []
+    judged: list[tuple[np.ndarray, np.ndarray]] = []
+    for i, solved in enumerate(solves):
+        if solved.failed is not None or solved.residuals is None:
+            swept.append(
+                SweptStart(
+                    initial_state=solved.initial_state,
+                    controls=[],
+                    solve=None,
+                    judged=False,
+                    failed=f"in the container: {solved.failed}",
+                )
+            )
+            continue
+        res = _residuals(solved.residuals)
+        record = SolveRecord(
+            nlp_solver_type=opts.nlp_solver_type,
+            start="cold" if i == 0 else "caller",
+            iterations=solved.iterations,
+            max_iterations=budget,
+            residuals=res,
+            tolerances=tol,
+            converged=all(getattr(res, k) <= getattr(tol, k) for k in _RESIDUALS),
+        )
+        assert solved.states is not None and solved.controls is not None
+        swept.append(
+            SweptStart(
+                initial_state=solved.initial_state,
+                controls=[[float(v) for v in row] for row in solved.controls],
+                solve=record,
+                judged=record.converged,
+            )
+        )
+        if record.converged:
+            judged.append((solved.states, solved.controls))
+    if not judged:
+        said = [s.failed or _not_converged(s.solve) for s in swept if s.solve]
+        said += [s.failed for s in swept if s.solve is None and s.failed]
+        return None, f"no start's solve converged in {image}'s container: " + (
+            "; ".join(said)
+        )
+    residual = max(s.solve.residuals.equality for s in swept if s.judged and s.solve)
+    c_side, source_side = [], []
+    for states, controls in judged:
+        stepped = _one_step(f_source, states, controls, dt_s, substeps)
+        c_side.append(quantities(states, controls))
+        source_side.append(quantities(stepped, controls))
+    source_q, c_q = _stack(source_side), _stack(c_side)
+    rows = {
+        q: _with_residual(lookup_tolerance(target.family, dtype, q), residual)
+        for q in source_q
+    }
+    return (
+        StageResult(
+            stage=STAGE_C_CROSS,
+            candidate=(
+                f"acados C cross-compiled for {target.name} (the build's own shared "
+                f"object), run in {where}: each step of its solved trajectory "
+                f"against one step of the source ({integrator})"
+            ),
+            passed=False,
+            equivalence=compare(
+                source_q,
+                c_q,
+                target_family=target.family,
+                dtype=dtype,
+                tolerances=rows,
+            ),
+            where=where,
+            sweep=swept,
+        ),
+        None,
     )
 
 

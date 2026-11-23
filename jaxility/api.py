@@ -313,8 +313,9 @@ def build_spec(
     (:class:`~jaxility.manifest.ValidationRecord`). ``source`` is the JAX
     dynamics ``dynamics`` was translated from; without it the compiled stage
     is judged against ``dynamics`` and the translation stage is not covered.
-    A cross build is validated on its host-side solver: the same generated C
-    compiled for the host.
+    A cross build is validated on its host-side solver (the same generated C
+    compiled for the host) and, when a toolchain image is named, on its
+    cross-compiled C run in that image's container.
 
     Raises
     ------
@@ -371,6 +372,7 @@ def build_spec(
             source=source,
             source_model=source_model
             or ("blake3:" + bundle.manifest.source_attestation_handle.hex()),
+            cross_deps=deps,
         )
         manifest = manifest.model_copy(update={"validation": record})
     manifest_path = write_manifest(manifest, out / MANIFEST_FILENAME)
@@ -392,8 +394,13 @@ def write_validation(
     *,
     source: Callable[[Any, Any], Any] | None,
     source_model: str,
+    cross_deps: Any = None,
 ) -> ValidationRecord:
     """Validate ``bundle`` against its source and write the report to ``path``.
+
+    ``cross_deps``, a Cortex-A build's dependency build, lets the report run
+    the cross-compiled C in the toolchain image when one is named
+    (:func:`~jaxility.testing.validate_translation`).
 
     Returns the record the manifest carries: the report's hash, whether it
     passed, its stages; or, when acados failed at the spec's start (nothing
@@ -414,6 +421,7 @@ def write_validation(
             n_steps=spec.horizon_steps,
             dt_s=spec.time_horizon_s / spec.horizon_steps,
             quantities=quantities,
+            cross_deps=cross_deps,
         )
     except EquivalenceError as exc:
         return ValidationRecord(

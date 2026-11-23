@@ -458,12 +458,17 @@ records `aarch64-none-linux-gnu-gcc 15.2.1` + the dep-archive BLAKE3 hashes
 artifact references only `GLIBC ≤ 2.34` (≤ the Pi's 2.36), so it loads
 dynamically with no static-libc workaround needed.
 
-### Translation-validation report — host stages only
+### Translation-validation report — no stage on the target
 
 `validate_translation` covers the CasADi translation and the acados C
-compiled for the build host. It does not cover the C cross-compiled for an
-Arm target or its execution there (the report says so under
-`stages_not_covered`; on-target parity is the HIL harness, Cartpole only).
+compiled for the build host. For a Cortex-A build with a toolchain image
+named (`JAXILITY_TOOLCHAIN_IMAGE`), it also covers the C cross-compiled for
+the target, run in that image's container on the build host
+(`c_cross_compile_target`, judged by the target family's rows): the stage is
+the container's, not a Cortex-A76's, so a difference only the target's own
+cores or libraries would make is not seen there. With no image named that
+stage is not covered, with why. Execution on the target is never covered
+(`on_target_execution`; on-target parity is the HIL harness, Cartpole only).
 The compiled stage judges by the `acados-c-host` rows (`1e-14` absolute
 plus the solve's equality residual), set from what the compiled C achieves
 over the tests' controllers, so a source with a 25 % stiffness error fails
@@ -476,8 +481,9 @@ of initial states is the spec's and one either side of it along each state,
 the others warm from the spec's solve, not a covering of the state space.
 `jaxility build` writes the report as `validation.json` beside the manifest,
 which names its hash and verdict; a Cortex-A build's compiled stage is the
-same generated C compiled for the host (the host-side solver), not the
-cross-compiled binary. The build compares the first half of the state
+same generated C compiled for the host (the host-side solver), and its
+cross-compiled shared object is judged by the cross stage only when the
+image is named. The build compares the first half of the state
 (rounded up) as positions and the rest as velocities; the rows of both are
 the same, so the split labels the report and does not change its verdict.
 The compiled stage needs solves that converge: each is iterated to acados' own

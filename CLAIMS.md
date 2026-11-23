@@ -515,8 +515,8 @@ and unknown fields are an error.
   each solved to convergence. The report records the initial states, controls and step,
   per-quantity max errors against the tolerance rows used, the toolchain
   versions, and the source-model, attestation, manifest and artifact
-  hashes; it lists cross-compilation and on-target execution as not
-  covered. The compiled stage is judged on a converged solve: the solve is
+  hashes; it lists on-target execution as not covered, and the
+  cross-compiled C too unless a toolchain image is named. The compiled stage is judged on a converged solve: the solve is
   iterated until acados' residuals are within the solver's own tolerances,
   and the report states the iterations and residuals (`report.solve`); a
   solve that does not converge leaves that stage unjudged and the report
@@ -533,6 +533,23 @@ and unknown fields are an error.
   `test/unit/test_build_writes_validation.py` (the cart-pole built for the
   host; a changed report fails verify, exit 40; CasADi-generated dynamics
   judged with the translation stage not covered).
+- **A Cortex-A build's cross-compiled C judged in its toolchain image**
+  (`validate_translation(..., cross_deps=)`, the `c_cross_compile_target`
+  stage, `StageResult.where`, `StageResult.sweep`; report schema v2). With
+  `JAXILITY_TOOLCHAIN_IMAGE` named, the C cross-compiled for the target (the
+  build's own shared object, checked against the manifest's artifact hash)
+  solves the host stage's sweep in that image's container, each start
+  iterated to convergence as on the host, and each step of each solved
+  trajectory is compared with one step of the source by the target family's
+  rows (`cortex-a76` × `float64` for the Pi 5) plus its solves' equality
+  residual. The stage says it is the container's on the build host, not a
+  Cortex-A76's; with no image named it is not covered, with why. `jaxility
+  build --target pi5` writes it into `validation.json`. Evidence:
+  `test/hil/test_translation_validation_in_image.py` (slow tier: the
+  mass-spring-damper LQR built for the Pi 5 in the image passes, the
+  container's controls within 7e-16 of the host's with the same iterations;
+  a 25 % stiffness error fails the stage; with no image named it is not
+  covered and the report stays v1).
 
 ## Hardware-in-the-loop on real silicon (T-033 / T-034 / T-035)
 
