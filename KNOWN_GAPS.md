@@ -612,9 +612,13 @@ missed 40 to 46 of 500 and overran 8 to 17. The tick's own work is 18 us at
 the median; the tails are the scheduler's, the plant process descheduled for
 tens of milliseconds though it runs at macOS's user-interactive QoS (a
 real-time class needs privilege). The timing tier (`pytest -m timing`)
-judges both rates on a quiet host. A board's I/O (a bus, a serial line, GPIO)
-is not wired: the plant and the step server meet in shared memory and pipes
-on this machine.
+judges both rates on a quiet host. The clock starts after the step server's
+first answer (`RealTimeRecord.server_ready_ns`), which no tick counts: a
+freshly linked server's first start, which macOS checks, took 2.2 s while
+other fresh binaries were being linked and run (a load of 22), against 7 to
+24 ms on later starts. A board's I/O (a bus, a serial line, GPIO) is not
+wired: the plant and the step server meet in shared memory and pipes on this
+machine.
 
 A Pi 5 build's step server (`build_tunable(step, target="pi5")`) runs off the
 board only in the toolchain image's container (`ContainerRunner.open`, the

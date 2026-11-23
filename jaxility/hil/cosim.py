@@ -60,13 +60,15 @@ class StepConnection:
 
     The protocol (written by :func:`jaxility.build_tunable`'s server):
     ``step <u...>`` -> ``ok <y...> <ns>``; ``set <name> <v...>`` -> ``ok``;
-    ``get <name>`` -> ``ok <v...>``; ``quit`` -> ``bye <peak_rss_kib>``.
+    ``get <name>`` -> ``ok <v...>``; ``ping`` -> ``ok``; ``quit`` ->
+    ``bye <peak_rss_kib>``.
     """
 
     def __init__(self, argv: list[str], *, label: str, timeout_s: float) -> None:
         self.label = label
         self.timeout_s = timeout_s
         self.peak_rss_kib: int | None = None
+        self._started_ns = time.perf_counter_ns()
         try:
             self._proc = subprocess.Popen(
                 argv,
@@ -124,6 +126,21 @@ class StepConnection:
         """One controller cycle: the outputs and the measured time (ns)."""
         words = self._ask("step " + " ".join(repr(float(v)) for v in inputs))
         return np.asarray([float(w) for w in words[:-1]]), int(words[-1])
+
+    def ping(self) -> int:
+        """Wait for the server's answer to ``ping`` and return the time from
+        this connection's start to it, in nanoseconds: how long the server
+        took to start answering (a freshly linked binary's first start,
+        checked by the system, or a container's start).
+
+        A server built before ``ping`` answers ``err unknown command``, which
+        is an answer too.
+        """
+        self._send("ping")
+        reply = self._readline().split()
+        if reply[:1] not in (["ok"], ["err"]):
+            raise HILError(f"{self.label}: 'ping' answered {' '.join(reply)!r}")
+        return time.perf_counter_ns() - self._started_ns
 
     def set_parameter(self, name: str, value: Sequence[float]) -> None:
         self._ask(f"set {name} " + " ".join(repr(float(v)) for v in value))
@@ -528,8 +545,13 @@ def run_with_plant(
     raised: AbstractContextManager[Any] = nullcontext()
     if paced is not None:
         raised = priority_raised()
+    ready_ns: int | None = None
     with raised, runner.open() as conn:
         if paced is not None:
+            # The clock starts once the server answers: its start (a freshly
+            # linked binary's first, a container's) takes milliseconds to
+            # seconds, and none of it is the loop's.
+            ready_ns = conn.ping()
             paced.start(n_steps)
         for k in range(n_steps):
             if paced is not None:
@@ -563,7 +585,11 @@ def run_with_plant(
                 round_trip.append(time.perf_counter_ns() - received)
             else:
                 plant_out = stepped.step(sent, dt)
-    realtime = paced.finish(round_trip) if paced is not None else None
+    realtime = (
+        paced.finish(round_trip, server_ready_ns=ready_ns)
+        if paced is not None
+        else None
+    )
     # The server reports its peak memory when it quits.
     conn_rss = conn.peak_rss_kib
     after = _digest(artifact)

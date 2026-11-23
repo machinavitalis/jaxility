@@ -244,6 +244,7 @@ def _server_c(name: str, params: tuple[TunableParameter, ...]) -> str:
  *   step <u...>          -> ok <y...> <elapsed_ns>
  *   set <name> <v...>    -> ok | err <why>
  *   get <name>           -> ok <v...> | err <why>
+ *   ping                 -> ok
  *   quit                 -> bye <peak_rss_kib>
  */
 #define _POSIX_C_SOURCE 200809L
@@ -347,6 +348,8 @@ int main(void) {{
                 }}
                 printf("\\n");
             }}
+        }} else if (strcmp(cmd, "ping") == 0) {{
+            printf("ok\\n");
         }} else if (strcmp(cmd, "quit") == 0) {{
             struct rusage usage;
             long kib = 0;

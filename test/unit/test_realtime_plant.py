@@ -31,7 +31,7 @@ import pytest
 from cosim_plants import DT, cartpole_plant, dc_motor_plant
 
 from jaxility import build_tunable
-from jaxility.hil import RealTimePlant, run_with_plant
+from jaxility.hil import RealTimePlant, StepConnection, run_with_plant
 from jaxility.lowering import discrete_step, integrated_step
 
 jaxonomy = pytest.importorskip("jaxonomy")
@@ -141,6 +141,48 @@ def test_the_motor_runs_in_real_time_against_its_step_server(speed_pi) -> None:
         speed, _replay(dc_motor_plant, applied, DT)[:, 0], rtol=0, atol=1e-12
     )
     assert rec.signals["speed"][-1, 0] > 0.5 * SET_POINT  # the loop closed
+
+
+class _SlowToAnswer:
+    """A runner whose step server answers its first line only after
+    ``delay_s``: a freshly linked binary's first start, checked by the system,
+    took 2.2 s on a laptop linking and running other fresh binaries (load 22)."""
+
+    def __init__(self, runner, delay_s: float) -> None:
+        self._runner = runner
+        self._delay_s = delay_s
+        self.label = runner.label
+        self.parameter_changes: list = []
+
+    def open(self) -> StepConnection:
+        exe = str(self._runner.executable)
+        argv = ["/bin/sh", "-c", f'sleep {self._delay_s}; exec "$0"', exe]
+        return StepConnection(argv, label=self.label, timeout_s=30.0)
+
+
+@pytest.mark.unit
+def test_the_plant_clock_starts_after_the_step_servers_first_answer(speed_pi) -> None:
+    """A step server slow to give its first answer is waited for before the
+    plant's first tick, so the run measures the loop, not the server's start:
+    with a start longer than the whole run, the loop still closes, and the
+    record says how long the server took to answer."""
+    n = 400
+    delay_s = 0.6  # past the run's end: its first tick 0.1 s out, then 0.4 s
+    with RealTimePlant(dc_motor_plant, period_s=DT) as plant:
+        rec = run_with_plant(
+            _SlowToAnswer(speed_pi.runner(), delay_s),
+            plant,
+            n_steps=n,
+            dt=DT,
+            inputs=speed_pi.input_names,
+            outputs=speed_pi.output_names,
+            sources={"reference": lambda t: SET_POINT},
+        )
+    rt = rec.realtime
+    assert rt is not None and rt.ticks == n
+    assert rec.signals["speed"][-1, 0] > 0.5 * SET_POINT  # the loop closed
+    assert rt.server_ready_ns >= delay_s * 1e9
+    assert rt.summary()["server_ready_ns"] == rt.server_ready_ns
 
 
 @pytest.mark.unit

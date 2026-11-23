@@ -15,6 +15,12 @@ microseconds. Measured on an Apple-silicon laptop under a load near 40: one
 jitted step 3.5 to 3.9 us median, 13 to 15 us at the 99th percentile; the same
 step lowered to C by ``build_function`` and called from Python 15 to 19 us.
 
+Its clock starts once the controller's step server has answered a first
+``ping`` (:attr:`RealTimeRecord.server_ready_ns`): a freshly linked binary's
+first start, which the system checks, took 2.2 s on a laptop linking and
+running other fresh binaries, longer than a short run, and a container's
+start takes about a second; none of it is the loop's.
+
 It is paced by the wall clock: tick ``k`` is due at ``t0 + k * period``. At each tick
 it takes the controller's latest command, advances one period and publishes
 its outputs, so command ``k`` (computed from the outputs of tick ``k``) has
@@ -139,6 +145,9 @@ class RealTimeRecord:
     round_trip_ns: np.ndarray
     """Per controller step: from the plant's outputs received to the command
     sent (the controller's step and its transport)."""
+    server_ready_ns: int | None = None
+    """From the step server's start to its first answer; the plant's clock
+    started after it, so no tick counts it."""
 
     def summary(self) -> dict[str, float]:
         """The counts and the distributions as numbers."""
@@ -162,6 +171,11 @@ class RealTimeRecord:
             else 0.0,
             "round_trip_p50_ns": pct(self.round_trip_ns, 50),
             "round_trip_p99_ns": pct(self.round_trip_ns, 99),
+            **(
+                {"server_ready_ns": float(self.server_ready_ns)}
+                if self.server_ready_ns is not None
+                else {}
+            ),
         }
 
 
@@ -460,7 +474,9 @@ class RealTimePlant:
         )
         _publish(self._in_count, seq + 1)
 
-    def finish(self, round_trip_ns: Sequence[int]) -> RealTimeRecord:
+    def finish(
+        self, round_trip_ns: Sequence[int], *, server_ready_ns: int | None = None
+    ) -> RealTimeRecord:
         """Wait for the run's end and return what the plant measured."""
         while True:
             if not self._conn.poll(self.timeout_s):
@@ -485,6 +501,7 @@ class RealTimePlant:
             overruns=tuple(int(k) for k in overruns),
             missed=missed,
             round_trip_ns=np.asarray(round_trip_ns, dtype=np.int64),
+            server_ready_ns=server_ready_ns,
         )
 
     def close(self) -> None:

@@ -161,7 +161,10 @@ live in commits, not here.
   process and paced by the wall clock; `run_with_plant` against it records
   each tick's lateness, its step's time, the command it applied and every
   overrun and missed deadline, and the plant's outputs are its compiled
-  step's under those commands.
+  step's under those commands. The clock starts once the step server has
+  answered a first `ping` (`StepConnection.ping`,
+  `RealTimeRecord.server_ready_ns`), so a slow server start is not counted as
+  missed deadlines.
 
 ### Lowering
 
