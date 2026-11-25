@@ -403,6 +403,14 @@ acados / blasfeo / hpipm (the cross-built static archives now exist via
 `jaxility.builder_deps` / ADR-018 — see the "Linker gap" entry above;
 what remains is threading the runtime `.a` into the same link).
 
+**XCP in the loop, behind a build option.** Built with `xcp=True`, the
+runtime archive (`libjaxility_runtime_<family>_xcp.a`) and the launcher
+(`jx_deploy_<family>_xcp`) carry an XCP on TCP slave (`xcp_tcp.c`,
+`jaxility_runtime/xcp.h`) that the loop answers between steps; the controller
+exports `jx_controller_xcp_segments`. `deploy_tunable` builds a tunable
+build's controller against the deploy ABI, its inputs held. Run on this host
+and in the toolchain image's container (not on a Pi 5).
+
 **Tracked in:** T-032 follow-up PRs; PI5 quirks
 `gicv2-irq-priority-needs-tuning` and `preempt-rt-soft-not-hard`;
 the `extra_link_args` seam in `plan_cross_compile`.
@@ -629,7 +637,7 @@ and i686 Linux only), though its FMI 3.0 loader opens
 FMU with both Linux binaries has not been built, and asking for one is refused
 naming the compiler before anything is compiled.
 
-### Live tuning: an XCP subset on the step server, not the deployed runtime
+### Live tuning: an XCP subset on the step server and, built with it, the deployed loop
 
 `build_tunable` puts a `discrete_step` controller's named parameters
 (`params=`, as `double`) in one struct; its A2L addresses each member at its
@@ -647,8 +655,20 @@ RAM), SHORT_DOWNLOAD, MODIFY_BITS, BUILD_CHECKSUM, the block modes
 list or ODT, timestamps, prescalers (accepted, not applied), STIM, GET_DAQ_CLOCK
 and every PROGRAM_* command; XCP on CAN, UDP and SxI. It listens on 127.0.0.1
 only, one master at a time, and its A2L carries no `IF_DATA XCP` (the port is
-the server's to say). The slave is the SIL/HIL step server's, not part of the
-deployable runtime: a board's XCP on its network has not been run. Proved on
+the server's to say). The same subset is in the deployed runtime only when
+it is built with XCP (`xcp=True`: `build_runtime_archive`,
+`plan_deploy_launcher`, `deploy_tunable`; off by default, and the default
+archive and launcher carry no XCP code): the launcher's `--xcp-tcp <port>`
+then serves the controller's segments (the tunable build's A2L addresses,
+and the loop's step count at `0x40000`), answering in the loop's own thread
+before each step and sampling the DAQ list after it, so a value downloaded
+reaches the next step whole and never one running. Commands queued behind a
+step wait for the next tick, so a master's answer can take up to a period.
+The deployed controller's inputs are held at the build's values
+(`hold_inputs`): a board's I/O is not wired. A board's XCP on its network has
+not been run: the deployed loop has run on this host and in the toolchain
+image's linux/arm64 container, its master over the container's loopback,
+not on a Cortex-A76. Proved on
 the host's server and on the Pi 5's in the toolchain image's container, its
 master in the image's Python over the container's loopback. A run against a
 plant (`run_with_plant`) takes its changes over XCP on a host build only: a

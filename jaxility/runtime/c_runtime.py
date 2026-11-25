@@ -119,17 +119,35 @@ def _family_group(family: str) -> str:
     )
 
 
-def runtime_sources_for_family(family: str) -> tuple[Path, ...]:
-    """Return the absolute paths of the runtime ``.c`` sources for ``family``.
+XCP_SOURCE = "xcp_tcp.c"
+"""The XCP on TCP slave (``jaxility_runtime/xcp.h``), built into a POSIX
+runtime only with ``xcp=True``."""
+
+XCP_DEFINE = "-DJX_RUNTIME_XCP=1"
+"""The define that turns the deploy loop's XCP on; absent by default."""
+
+
+def runtime_sources_for_family(family: str, *, xcp: bool = False) -> tuple[Path, ...]:
+    """Return the absolute paths of the runtime ``.c`` sources for ``family``;
+    with ``xcp``, the XCP slave's too (a POSIX family's only).
 
     Raises
     ------
     TargetError
-        Family is unknown — there is no silent default (invariant 7).
+        Family is unknown — there is no silent default (invariant 7) — or
+        ``xcp`` for a bare-metal family, whose loop has no socket.
     """
     group = _family_group(family)
+    names = _GROUP_SOURCES[group]
+    if xcp:
+        if group != "cortex-a":
+            raise TargetError(
+                f"XCP on TCP in the runtime is the POSIX deploy loop's; the "
+                f"{family!r} runtime is bare metal, with no socket to serve it"
+            )
+        names = (*names, XCP_SOURCE)
     src_dir = runtime_root() / "src"
-    paths = tuple((src_dir / name).resolve() for name in _GROUP_SOURCES[group])
+    paths = tuple((src_dir / name).resolve() for name in names)
     missing = [p for p in paths if not p.exists()]
     if missing:
         raise TargetError(
@@ -178,7 +196,10 @@ class RuntimeBuildPlan:
 
     archive_path: Path
     """Where the produced ``.a`` lands. Conventionally
-    ``work_dir / 'libjaxility_runtime_<family>.a'``."""
+    ``work_dir / 'libjaxility_runtime_<family>.a'`` (``_xcp.a`` with XCP)."""
+
+    xcp: bool = False
+    """Whether the archive carries the deploy loop's XCP slave."""
 
 
 def _ar_tool_name(target: Target) -> str:
@@ -199,15 +220,21 @@ def _ar_tool_name(target: Target) -> str:
 
 
 def plan_runtime_build(
-    *, target: Target, work_dir: Path, archive_path: Path | None = None
+    *,
+    target: Target,
+    work_dir: Path,
+    archive_path: Path | None = None,
+    xcp: bool = False,
 ) -> RuntimeBuildPlan:
     """Compose a :class:`RuntimeBuildPlan` for ``target``.
 
     The plan is deterministic — same inputs → byte-identical argv
     tuples. That property travels into the manifest content hash.
+    ``xcp`` adds the XCP slave and :data:`XCP_DEFINE` to every compile
+    (off by default: the default plan is the one it always was).
     """
     family = target.family
-    sources = runtime_sources_for_family(family)
+    sources = runtime_sources_for_family(family, xcp=xcp)
     work_dir = work_dir.resolve()
 
     # Borrow the per-family flag composition from the cross-compile
@@ -230,6 +257,7 @@ def plan_runtime_build(
         argv = [
             cc,
             *family_flags,
+            *((XCP_DEFINE,) if xcp else ()),
             f"-I{include_dir}",
             "-o",
             str(obj),
@@ -238,7 +266,8 @@ def plan_runtime_build(
         compile_argvs.append(tuple(argv))
 
     if archive_path is None:
-        archive_path = work_dir / f"libjaxility_runtime_{family}.a"
+        suffix = "_xcp" if xcp else ""
+        archive_path = work_dir / f"libjaxility_runtime_{family}{suffix}.a"
 
     ar = _ar_tool_name(target)
     # Audit M-4: ``D`` (deterministic) zeroes mtime / uid / gid / mode
@@ -253,6 +282,7 @@ def plan_runtime_build(
         compile_argvs=tuple(compile_argvs),
         ar_argv=ar_argv,
         archive_path=archive_path,
+        xcp=xcp,
     )
 
 
@@ -282,7 +312,18 @@ class RuntimeArchive:
 # ---------------------------------------------------------------------------
 
 
-def _run_or_raise(argv: tuple[str, ...], *, stage: str, timeout_s: float) -> None:
+def _run_or_raise(
+    argv: tuple[str, ...],
+    *,
+    stage: str,
+    timeout_s: float,
+    image: str | None = None,
+    cwd: Path | None = None,
+) -> None:
+    if image is not None:
+        from ..toolchain_image import in_image
+
+        argv = tuple(in_image(image, argv, cwd=cwd))
     try:
         completed = subprocess.run(
             list(argv),
@@ -313,12 +354,16 @@ def build_runtime_archive(
     work_dir: Path,
     archive_path: Path | None = None,
     timeout_s: float = 120.0,
+    xcp: bool = False,
 ) -> RuntimeArchive:
     """Cross-compile the runtime sources for ``target`` and pack as ``.a``.
 
     The work directory is created if it doesn't exist. Existing
     ``.o`` / ``.a`` files are clobbered (the build is idempotent;
-    we don't carry a Make-style mtime cache).
+    we don't carry a Make-style mtime cache). ``xcp`` builds the deploy
+    loop's XCP slave in (:func:`plan_runtime_build`). When the compiler is
+    not on ``PATH`` and ``JAXILITY_TOOLCHAIN_IMAGE`` names a local image,
+    the compiles and ``ar`` run in that image's container.
 
     Raises
     ------
@@ -327,10 +372,13 @@ def build_runtime_archive(
     TargetError
         Unknown family or runtime sources missing.
     """
+    from ..toolchain_image import image_for
+
     work_dir.mkdir(parents=True, exist_ok=True)
 
     cc = target.toolchain.name
-    if shutil.which(cc) is None:
+    image = image_for(cc)
+    if shutil.which(cc) is None and image is None:
         raise ToolchainError(
             f"runtime build for target {target.name!r} requires {cc!r} on "
             f"PATH (not found). Install Arm GNU Toolchain "
@@ -338,11 +386,11 @@ def build_runtime_archive(
         )
 
     plan = plan_runtime_build(
-        target=target, work_dir=work_dir, archive_path=archive_path
+        target=target, work_dir=work_dir, archive_path=archive_path, xcp=xcp
     )
 
     ar = plan.ar_argv[0]
-    if shutil.which(ar) is None:
+    if image is None and shutil.which(ar) is None:
         raise ToolchainError(
             f"runtime build for target {target.name!r} requires {ar!r} on "
             "PATH (sibling of the gcc binary; ships with the same Arm GNU "
@@ -356,9 +404,10 @@ def build_runtime_archive(
     if plan.archive_path.exists():
         plan.archive_path.unlink()
 
+    cwd = work_dir.resolve()
     for argv in plan.compile_argvs:
-        _run_or_raise(argv, stage="compile", timeout_s=timeout_s)
-    _run_or_raise(plan.ar_argv, stage="ar", timeout_s=timeout_s)
+        _run_or_raise(argv, stage="compile", timeout_s=timeout_s, image=image, cwd=cwd)
+    _run_or_raise(plan.ar_argv, stage="ar", timeout_s=timeout_s, image=image, cwd=cwd)
 
     if not plan.archive_path.exists():
         raise ToolchainError(

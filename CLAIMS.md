@@ -666,6 +666,22 @@ and unknown fields are an error.
   in the toolchain image's container, the master run by the image's own
   Python over the container's loopback (no network). Evidence:
   `test/unit/test_xcp.py` (the container's: slow tier).
+- **XCP in the deployed loop, built with it** (`deploy_tunable(...,
+  xcp=True)`, `build_runtime_archive(..., xcp=True)`,
+  `plan_deploy_launcher(..., xcp=True)`, `jaxility.xcp.deployed_session`).
+  The runtime's deploy loop, built with XCP, runs the DC motor PI's tunable
+  controller through the deploy ABI (its inputs held) and answers the same
+  subset between steps: `kp` downloaded while it runs reaches the next step,
+  every DAQ sample before the download's answer showing the old gain and
+  every one after it the new, and each sample's voltage the step's own for
+  the gain it shows (the host build's step server replaying the run): bit for
+  bit on this host; for the Pi 5's runtime archive and launcher, built with
+  the pinned aarch64 compiler in the toolchain image and run in its
+  linux/arm64 container (not on a board), error 0. Off by default: the
+  default plans name no XCP source or define, the default Pi 5 archive holds
+  no XCP symbol, and a launcher built without it refuses `--xcp-tcp`.
+  Evidence: `test/unit/test_runtime_xcp.py`,
+  `test/hil/test_runtime_xcp_in_image.py` (slow tier).
 - **A plant in a separate process** (`jaxility.hil.run_with_plant`,
   `PlantProcess`, `JaxonomyPlant`, `Fault`). A controller's step server
   against a jaxonomy DC-motor simulation in another process matches the same

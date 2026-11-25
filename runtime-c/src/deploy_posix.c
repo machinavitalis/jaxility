@@ -38,12 +38,33 @@
  * object-pointer separation clean. */
 typedef struct {
     jx_controller_step_fn step;
+#ifdef JX_RUNTIME_XCP
+    int xcp;
+#endif
 } jx_deploy_tick_ctx_t;
 
+#ifdef JX_RUNTIME_XCP
+/* With XCP: answer the master before the step (a value downloaded is in
+ * memory before the step reads it, never while it runs), then step, then
+ * sample the DAQ list, all in this thread. */
+static int jx_deploy_tick(void *user_ctx) {
+    jx_deploy_tick_ctx_t *ctx = (jx_deploy_tick_ctx_t *)user_ctx;
+    int rc;
+    if (ctx->xcp) {
+        jx_xcp_poll();
+    }
+    rc = ctx->step();
+    if (ctx->xcp) {
+        jx_xcp_event();
+    }
+    return rc;
+}
+#else
 static int jx_deploy_tick(void *user_ctx) {
     jx_deploy_tick_ctx_t *ctx = (jx_deploy_tick_ctx_t *)user_ctx;
     return ctx->step();
 }
+#endif
 
 /* Best-effort RT placement. A bad argument is a programmer error and
  * is fatal; a privilege / unsupported denial is tolerated (the loop
@@ -137,6 +158,30 @@ int jx_deploy_run(const jx_deploy_config_t *cfg) {
         return JX_DEPLOY_ERR_CYCLE;
     }
     tick_ctx->step = step_fn;
+#ifdef JX_RUNTIME_XCP
+    tick_ctx->xcp = 0;
+    if (cfg->xcp_port >= 0) {
+        jx_controller_xcp_segments_fn segments_fn =
+            (jx_controller_xcp_segments_fn)dlsym(handle, JX_CONTROLLER_XCP_SYMBOL);
+        const jx_xcp_segment_t *segments = NULL;
+        int n_segments;
+        if (segments_fn == NULL) {
+            fprintf(stderr,
+                    "jx_deploy: --xcp-tcp needs the controller to export %s\n",
+                    JX_CONTROLLER_XCP_SYMBOL);
+            dlclose(handle);
+            return JX_DEPLOY_ERR_DLSYM;
+        }
+        n_segments = segments_fn(&segments);
+        if (jx_xcp_open(cfg->xcp_port, segments, n_segments) != 0) {
+            fprintf(stderr, "jx_deploy: XCP cannot listen on 127.0.0.1:%d\n",
+                    cfg->xcp_port);
+            dlclose(handle);
+            return JX_DEPLOY_ERR_XCP;
+        }
+        tick_ctx->xcp = 1;
+    }
+#endif
 
     if (jx_cycle_init(cycle, period_ns, jx_deploy_tick, tick_ctx) != 0) {
         dlclose(handle);
@@ -149,6 +194,11 @@ int jx_deploy_run(const jx_deploy_config_t *cfg) {
      * return means the scheduler itself faulted (NULL / uninitialised,
      * which we've already guarded). Collapse to JX_DEPLOY_OK. */
     int run_rc = jx_cycle_run(cycle);
+#ifdef JX_RUNTIME_XCP
+    if (tick_ctx->xcp) {
+        jx_xcp_close();
+    }
+#endif
     dlclose(handle);
     return (run_rc < 0) ? JX_DEPLOY_ERR_CYCLE : JX_DEPLOY_OK;
 }

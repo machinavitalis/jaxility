@@ -303,6 +303,15 @@ scripted session beside the stdio channel and records both channels'
 answers, on the host or, for a Pi 5 build, in the toolchain image's
 container.
 
+In the deployed loop: `jaxility.tunable.deploy_tunable(build, out_dir,
+xcp=True, hold_inputs=(...))` builds the controller for the runtime's deploy
+loop (inputs held, as a board's I/O is not wired) and a runtime and launcher
+with XCP (off by default); `dep.argv(xcp_port=0)` runs it, answering XCP
+between steps at the build's A2L addresses (`dep.a2l_path`, with the loop's
+step count). `jaxility.xcp.deployed_session(dep, change=("kp", (0.075,)))`
+downloads a gain while it runs and records the DAQ list before and after,
+on the host or, for a Pi 5 build, in the toolchain image's container.
+
 ### MCP tools (when running under MCP)
 
 The `jaxility.mcp` server (`jaxility mcp serve`, stdio) exposes `ping` and

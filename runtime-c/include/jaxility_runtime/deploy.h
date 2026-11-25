@@ -37,6 +37,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef JX_RUNTIME_XCP
+#include "jaxility_runtime/xcp.h"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -61,6 +65,14 @@ typedef uint64_t (*jx_controller_period_ns_fn)(void);
 #define JX_CONTROLLER_STEP_SYMBOL "jx_controller_step"
 #define JX_CONTROLLER_PERIOD_SYMBOL "jx_controller_period_ns"
 
+#ifdef JX_RUNTIME_XCP
+/* Built with XCP (JX_RUNTIME_XCP) and run with an XCP port, the launcher
+ * also resolves this one: the controller's memory as XCP segments
+ * (xcp.h), segment 0 its writable parameters. Returns their count. */
+typedef int (*jx_controller_xcp_segments_fn)(const jx_xcp_segment_t **segments);
+#define JX_CONTROLLER_XCP_SYMBOL "jx_controller_xcp_segments"
+#endif
+
 /* Launcher configuration. */
 typedef struct {
     const char *so_path; /* path to the controller shared object */
@@ -68,6 +80,9 @@ typedef struct {
     int priority;        /* SCHED_FIFO priority; < 0 => do not raise */
     void *arena_base;    /* caller-owned slab backing the arena */
     size_t arena_capacity;
+#ifdef JX_RUNTIME_XCP
+    int xcp_port;        /* XCP on TCP on 127.0.0.1 (0: any free); < 0 => off */
+#endif
 } jx_deploy_config_t;
 
 /* Return codes. 0 on a clean stop; negative on a setup failure, each
@@ -86,6 +101,7 @@ typedef struct {
 #define JX_DEPLOY_ERR_PERIOD (-6)   /* controller declared a zero period */
 #define JX_DEPLOY_ERR_CYCLE (-7)    /* scheduler init failed */
 #define JX_DEPLOY_ERR_UNSUPPORTED (-8) /* dlopen unavailable on this build */
+#define JX_DEPLOY_ERR_XCP (-9)      /* the XCP slave could not listen */
 
 /* Load + run the controller per ``cfg``. Blocks in the control loop
  * until the controller's step returns non-zero or jx_cycle_stop is

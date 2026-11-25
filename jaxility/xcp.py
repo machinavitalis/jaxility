@@ -49,7 +49,15 @@ try:
 except ImportError:  # run as a script by a toolchain image's Python: no package
     _Base = Exception  # type: ignore[misc,assignment]
 
-__all__ = ["XcpError", "XcpMaster", "XcpSession", "parameter_map", "session"]
+__all__ = [
+    "DeployedSession",
+    "XcpError",
+    "XcpMaster",
+    "XcpSession",
+    "deployed_session",
+    "parameter_map",
+    "session",
+]
 
 TRANSPORT = "XCP on TCP, 127.0.0.1"
 
@@ -191,6 +199,10 @@ class XcpMaster:
 
     def stop_daq(self) -> None:
         self.command(0xDD, 0)
+
+    def pending(self) -> int:
+        """DAQ packets received (while waiting for responses) and not read."""
+        return len(self._dtos)
 
     def read_dto(self) -> bytes:
         """The next DAQ packet's data (after its PID)."""
@@ -437,11 +449,218 @@ def session(
     )
 
 
+_LOOP_STEPS = 0x40000
+"""The deployed loop's step count (a ``uint64``), as its A2L addresses it."""
+
+
+def run_deployed(
+    argv: list[str],
+    a2l: str,
+    *,
+    change: list[Any],
+    after: int,
+    read_after: int,
+    limit: int,
+) -> dict[str, Any]:
+    """Run a deploy launcher built with XCP (``argv`` without the port) for at
+    most ``limit`` steps, and over XCP: CONNECT, GET_STATUS, a DAQ list on the
+    loop's step count, the changed parameter and every output; ``after``
+    samples, then ``change`` (``[name, values]``) downloaded by address, then
+    ``read_after`` more. ``ack_after`` counts the samples received before the
+    download's answer. Returns the session as JSON-ready data."""
+    import os
+
+    pmap = parameter_map(a2l)
+    name, values = change[0], [float(v) for v in change[1]]
+    p_addr, p_count, _ = pmap[name]
+    outputs = [
+        (a, c) for _, (a, c, k) in pmap.items() if k == "measurement" and a >> 16 == 1
+    ]
+    proc = subprocess.Popen(
+        [argv[0], "--xcp-tcp", "0", *argv[1:]],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "JX_DEPLOY_STEPS": str(limit)},
+    )
+    try:
+        assert proc.stderr is not None
+        ready, _, _ = select.select([proc.stderr], [], [], 30.0)
+        said = proc.stderr.readline().split() if ready else []
+        if said[:1] != ["xcp"]:
+            raise XcpError(f"the deployed loop did not listen for XCP: {said}")
+        rec: dict[str, Any] = {"after": after, "read_after": read_after}
+        with XcpMaster("127.0.0.1", int(said[1])) as m:
+            rec["connect"] = m.connect()
+            entries = [(_LOOP_STEPS, 8)]
+            entries += [(p_addr + 8 * i, 8) for i in range(p_count)]
+            entries += [(a + 8 * i, 8) for a, c in outputs for i in range(c)]
+            m.start_daq(entries)
+            rec["status"] = m.get_status()
+            blobs = [m.read_dto() for _ in range(after)]
+            m.write_doubles(p_addr, values)
+            rec["ack_after"] = len(blobs) + m.pending()
+            blobs += [m.read_dto() for _ in range(read_after)]
+            m.stop_daq()
+            m.disconnect()
+        n_out = sum(c for _, c in outputs)
+        rec["samples"] = []
+        for blob in blobs:
+            (step,) = struct.unpack_from("<Q", blob)
+            doubles = struct.unpack_from(f"<{p_count + n_out}d", blob, 8)
+            rec["samples"].append(
+                {
+                    "step": step,
+                    name: list(doubles[:p_count]),
+                    "outputs": list(doubles[p_count:]),
+                }
+            )
+        return rec
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
+
+
+@dataclass(frozen=True)
+class DeployedSession:
+    """What :func:`deployed_session` recorded from the deployed loop."""
+
+    where: str
+    """Where the loop (and the master) ran."""
+    transport: str
+    connect: dict[str, Any]
+    status: dict[str, Any]
+    samples: list[dict[str, Any]]
+    """One DAQ sample per step: ``step`` (the loop's count of steps done),
+    the changed parameter's values (under its name) and ``outputs``."""
+    after: int
+    read_after: int
+    ack_after: int
+    """How many samples arrived before the download's answer: each has the
+    old value; every later one the new."""
+    change: tuple[str, tuple[float, ...]]
+
+
+def deployed_session(
+    deployment: Any,
+    *,
+    change: tuple[str, tuple[float, ...]],
+    after: int = 100,
+    read_after: int = 200,
+    timeout_s: float = 300.0,
+) -> DeployedSession:
+    """Tune the deployed loop of ``deployment`` (a
+    :class:`~jaxility.tunable.TunableDeployment` built with ``xcp=True``)
+    over XCP while it runs: see :func:`run_deployed`. A host build's loop runs
+    here; a Cortex-A one in its toolchain image's container, with this module
+    run by the image's own Python over the container's loopback
+    (``--network=none``): not on a board.
+
+    Raises
+    ------
+    XcpError
+        The deployment was built without XCP, the loop does not listen, or
+        a command is refused.
+    """
+    if not deployment.xcp:
+        raise XcpError(
+            "the deployment was built without XCP: deploy_tunable(..., xcp=True)"
+        )
+    a2l = Path(deployment.a2l_path).read_text()
+    limit = after + read_after + round(4.0 / deployment.period_s)
+    argv = deployment.argv()
+    target = deployment.build.target
+    from .targets import is_host
+
+    spec_change = [change[0], [float(v) for v in change[1]]]
+    if target is None or is_host(target):
+        rec = run_deployed(
+            argv,
+            a2l,
+            change=spec_change,
+            after=after,
+            read_after=read_after,
+            limit=limit,
+        )
+        where = "the deployed loop and the master on this host"
+    else:
+        from .toolchain_image import ENV, image_for, image_platform, in_image
+
+        image = image_for(target.toolchain.name)
+        if image is None:
+            raise XcpError(
+                f"a {target.name} deployment runs on its board, which is not wired "
+                f"here; off the board, {ENV} names the image it runs in"
+            )
+        here = Path(__file__).resolve()
+        docker = in_image(
+            image,
+            ["python3", str(here), "deployed"],
+            mounts=(Path(deployment.out_dir),),
+            read_only=(here.parent,),
+            interactive=True,
+        )
+        spec = {
+            "argv": argv,
+            "a2l": a2l,
+            "change": spec_change,
+            "after": after,
+            "read_after": read_after,
+            "limit": limit,
+        }
+        done = subprocess.run(
+            docker,
+            input=json.dumps(spec),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if done.returncode != 0:
+            raise XcpError(
+                f"the deployed loop's XCP session in {image} exited "
+                f"{done.returncode}: {done.stderr.strip()[-1500:]}"
+            )
+        rec = json.loads(done.stdout)
+        where = (
+            f"the deployed loop and the master in the {image} image's "
+            f"{image_platform(image)} container on this build host, not a "
+            f"{target.family} (over the container's loopback, no network)"
+        )
+    return DeployedSession(
+        where=where,
+        transport=TRANSPORT,
+        connect=rec["connect"],
+        status=rec["status"],
+        samples=rec["samples"],
+        after=rec["after"],
+        read_after=rec["read_after"],
+        ack_after=rec["ack_after"],
+        change=(change[0], tuple(float(v) for v in change[1])),
+    )
+
+
 def _main(argv: list[str]) -> int:
-    """``python3 xcp.py session``: a session spec as JSON on stdin, the record
-    as JSON on stdout (how :func:`session` runs in a toolchain image)."""
+    """``python3 xcp.py session`` (or ``deployed``): a session spec as JSON on
+    stdin, the record as JSON on stdout (how :func:`session` and
+    :func:`deployed_session` run in a toolchain image)."""
+    if argv[1:] == ["deployed"]:
+        spec = json.loads(sys.stdin.read())
+        print(
+            json.dumps(
+                run_deployed(
+                    spec["argv"],
+                    spec["a2l"],
+                    change=spec["change"],
+                    after=int(spec["after"]),
+                    read_after=int(spec["read_after"]),
+                    limit=int(spec["limit"]),
+                )
+            )
+        )
+        return 0
     if argv[1:] != ["session"]:
-        print("usage: xcp.py session  (a JSON spec on stdin)", file=sys.stderr)
+        print("usage: xcp.py session|deployed  (a JSON spec on stdin)", file=sys.stderr)
         return 2
     spec = json.loads(sys.stdin.read())
     rec = run_session(

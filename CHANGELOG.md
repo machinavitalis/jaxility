@@ -184,6 +184,14 @@ live in commits, not here.
   toolchain image's container. `TunableBuild.runner(xcp=True)`
   (`LocalRunner.xcp_a2l`) makes `run_with_plant` set and read the gains over
   XCP, and `ParameterChange.transport` says which channel carried a change.
+- **XCP in the deployed loop, behind a build option**
+  (`jaxility.tunable.deploy_tunable`, `TunableDeployment`,
+  `build_runtime_archive(..., xcp=True)`, `plan_deploy_launcher(...,
+  xcp=True)`, `jaxility.xcp.deployed_session`). Built with `xcp=True`, the
+  runtime's deploy loop is also an XCP on TCP slave (`--xcp-tcp <port>`)
+  over the controller's memory, answering between steps, so a gain changed
+  while it runs reaches the next step; off by default. `deploy_tunable`
+  builds a tunable build's controller for the deploy loop (inputs held).
 - **Live tuning** (`jaxility.build_tunable`, `LocalRunner.set_parameter`,
   `SshRunner.set_parameter`). A controller's parameters live in one C struct,
   an A2L file describing it is written beside the manifest, and a change made

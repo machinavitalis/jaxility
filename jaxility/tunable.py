@@ -25,11 +25,18 @@ and writes, beside its manifest:
 A parameter set while the controller runs changes the struct in memory, not
 the binary: the artifact hash does not move, and the run records the change
 (:class:`~jaxility.hil.CosimRecord.parameter_changes`).
+
+:func:`deploy_tunable` builds the same controller for the runtime's deploy
+loop (``runtime-c``): a controller ``.so`` on the deploy ABI, its inputs held,
+and the launcher; with ``xcp=True`` (off by default) the loop is also an XCP
+on TCP slave over the struct, answering between steps
+(:func:`jaxility.xcp.deployed_session`).
 """
 
 from __future__ import annotations
 
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,6 +93,8 @@ class TunableBuild:
     output_sizes: tuple[int, ...]
     target: Target | None = None
     """The target the step server was built for; ``None`` the host."""
+    period_s: float | None = None
+    """The step's sample period, when the system has one."""
 
     @property
     def struct_name(self) -> str:
@@ -1058,7 +1067,292 @@ def build_tunable(
         input_sizes=input_sizes,
         output_sizes=output_sizes,
         target=resolved,
+        period_s=step.period,
     )
 
 
-__all__ = ["TunableBuild", "TunableParameter", "build_tunable"]
+XCP_LOOP = 0x40000
+"""The XCP address of the deployed loop's step count (segment 4: a ``uint64``)."""
+
+_DEPLOY_C = r"""/* The deploy ABI over a tunable build (jaxility_runtime/deploy.h): the
+ * launcher's loop calls @NAME@_step each period with the inputs held at the
+ * build's values (a board's I/O, not wired here, would write them).
+ * JX_DEPLOY_STEPS, when set, stops the loop after that many steps.
+ * Built with JX_RUNTIME_XCP it also exports its memory as XCP segments, as
+ * @NAME@_deploy.a2l addresses them: 0 the parameter struct (writable),
+ * 1 the outputs, 2 the state, 3 the inputs, 4 the loop's step count.
+ */
+#include "@NAME@_params.h"
+#include "jaxility_runtime/arena.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef JX_RUNTIME_XCP
+#include "jaxility_runtime/xcp.h"
+#endif
+
+static double jx_state[@UPPER@_NX + 1];
+static double jx_in[@UPPER@_NU + 1];
+static double jx_out[@UPPER@_NY + 1];
+static const double jx_hold[@UPPER@_NU + 1] = {@HOLD@};
+static uint64_t jx_steps = 0;
+static uint64_t jx_limit = 0;
+
+int jx_controller_init(jx_arena_t *arena) {
+    const char *limit = getenv("JX_DEPLOY_STEPS");
+    (void)arena;
+    @NAME@_reset(jx_state);
+    memcpy(jx_in, jx_hold, sizeof jx_in);
+    jx_limit = limit != NULL ? strtoull(limit, NULL, 10) : 0;
+    return 0;
+}
+
+int jx_controller_step(void) {
+    if (@NAME@_step(jx_state, jx_in, jx_out) != 0) {
+        return 2;
+    }
+    jx_steps++;
+    return (jx_limit != 0 && jx_steps >= jx_limit) ? 1 : 0;
+}
+
+uint64_t jx_controller_period_ns(void) { return @PERIOD_NS@ULL; }
+
+#ifdef JX_RUNTIME_XCP
+static jx_xcp_segment_t jx_segments[5];
+
+int jx_controller_xcp_segments(const jx_xcp_segment_t **segments) {
+    jx_segments[0].base = (unsigned char *)&@NAME@_params;
+    jx_segments[0].size = sizeof @NAME@_params;
+    jx_segments[0].writable = 1;
+    jx_segments[1].base = (unsigned char *)jx_out;
+    jx_segments[1].size = sizeof(double) * @UPPER@_NY;
+    jx_segments[1].writable = 0;
+    jx_segments[2].base = (unsigned char *)jx_state;
+    jx_segments[2].size = sizeof(double) * @UPPER@_NX;
+    jx_segments[2].writable = 0;
+    jx_segments[3].base = (unsigned char *)jx_in;
+    jx_segments[3].size = sizeof(double) * @UPPER@_NU;
+    jx_segments[3].writable = 0;
+    jx_segments[4].base = (unsigned char *)&jx_steps;
+    jx_segments[4].size = sizeof jx_steps;
+    jx_segments[4].writable = 0;
+    *segments = jx_segments;
+    return 5;
+}
+#endif
+"""
+
+
+@dataclass(frozen=True)
+class TunableDeployment:
+    """A tunable build as the runtime deploys it (:func:`deploy_tunable`)."""
+
+    build: TunableBuild
+    out_dir: Path
+    launcher_path: Path
+    """The deploy launcher (``jx_deploy_<family>``, ``_xcp`` with XCP)."""
+    controller_path: Path
+    """The controller ``.so`` the launcher loads (the deploy ABI)."""
+    a2l_path: Path
+    """The build's A2L with the loop's step count (``steps``, at
+    :data:`XCP_LOOP`)."""
+    xcp: bool
+    hold_inputs: tuple[float, ...]
+    period_s: float
+    runtime_archive: Path | None = None
+    """The runtime archive the launcher links (a Cortex-A target's)."""
+
+    def argv(self, *, xcp_port: int | None = None) -> list[str]:
+        """The launcher's command line (with ``--xcp-tcp <port>`` when given)."""
+        head = [str(self.launcher_path)]
+        if xcp_port is not None:
+            head += ["--xcp-tcp", str(xcp_port)]
+        return [*head, str(self.controller_path)]
+
+
+def deploy_tunable(
+    build: TunableBuild,
+    out_dir: Path | str,
+    *,
+    xcp: bool = False,
+    hold_inputs: tuple[float, ...] | None = None,
+    period_s: float | None = None,
+    timeout_s: float = 300.0,
+) -> TunableDeployment:
+    """Build ``build``'s controller as the deployed runtime runs it.
+
+    The controller ``.so`` implements the deploy ABI
+    (``jaxility_runtime/deploy.h``) over the build's own C and parameter
+    struct, its inputs held at ``hold_inputs`` (default zeros: a board's I/O
+    is not wired here); the launcher is the runtime's ``deploy_main.c`` and
+    loop. For a Cortex-A target both are built with the target's pinned
+    compiler and flags, the runtime as its archive
+    (:func:`~jaxility.runtime.build_runtime_archive`), in the toolchain image
+    when the compiler runs from one; for the host, with ``cc``.
+
+    ``xcp`` builds the runtime, the launcher and the controller with the
+    deploy loop's XCP on TCP slave (off by default): ``--xcp-tcp <port>``
+    then serves the build's A2L addresses, answering between steps.
+
+    Raises
+    ------
+    TargetError
+        The step has no period and ``period_s`` is not given, or a hold
+        value count does not match the inputs.
+    ToolchainError
+        A compile fails, or the target's compiler is missing.
+    """
+    from .runtime.c_runtime import XCP_DEFINE, runtime_root
+    from .targets import is_host
+
+    period = period_s if period_s is not None else build.period_s
+    if period is None or period <= 0:
+        raise TargetError(
+            "the deployed loop runs at the step's period: the step has none, so "
+            "give period_s"
+        )
+    n_in = sum(build.input_sizes)
+    hold = tuple(float(v) for v in (hold_inputs or (0.0,) * n_in))
+    if len(hold) != n_in:
+        raise TargetError(f"hold_inputs has {len(hold)} values for {n_in} inputs")
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    name = build.name
+    src = out / f"{name}_deploy.c"
+    src.write_text(
+        _C_HEADER
+        + _DEPLOY_C.replace("@HOLD@", ", ".join(repr(v) for v in hold) or "0.0")
+        .replace("@PERIOD_NS@", str(round(period * 1e9)))
+        .replace("@UPPER@", name.upper())
+        .replace("@NAME@", name)
+    )
+    a2l = out / f"{name}_deploy.a2l"
+    base = Path(build.a2l_path).read_text()
+    a2l.write_text(
+        base.replace(
+            "  /end MODULE",
+            '    /begin MEASUREMENT steps "steps done by the loop" A_UINT64 '
+            "CM_IDENTICAL 0 0 0 1.8e19\n"
+            f"      ECU_ADDRESS 0x{XCP_LOOP:X}\n"
+            "    /end MEASUREMENT\n  /end MODULE",
+            1,
+        )
+    )
+    root = runtime_root()
+    include = (root / "include").resolve()
+    build_dir = Path(build.out_dir).resolve()
+    units = [
+        str(src),
+        str(Path(build.params_c_path).resolve()),
+        str(Path(build.c_path).resolve()),
+    ]
+    define = [XCP_DEFINE] if xcp else []
+    controller = out / f"lib{name}_deploy.so"
+    target = build.target
+    archive = None
+    if target is None or is_host(target):
+        posix = ["arena.c", "cycle_posix.c", "rt_posix.c", "deploy_posix.c"]
+        posix += ["xcp_tcp.c"] if xcp else []
+        launcher = out / f"jx_deploy_host{'_xcp' if xcp else ''}"
+        rdynamic = [] if sys.platform == "darwin" else ["-rdynamic"]
+        _run(
+            [
+                "cc",
+                "-O2",
+                "-std=c99",
+                *define,
+                *rdynamic,
+                f"-I{include}",
+                str(root / "src" / "deploy_main.c"),
+                *(str(root / "src" / s) for s in posix),
+                "-o",
+                str(launcher),
+                "-ldl",
+                "-pthread",
+            ],
+            "the deploy launcher",
+            timeout_s,
+        )
+        _run(
+            [
+                "cc",
+                "-O2",
+                "-std=c99",
+                "-shared",
+                "-fPIC",
+                *define,
+                f"-I{include}",
+                f"-I{build_dir}",
+                *units,
+                "-o",
+                str(controller),
+                "-lm",
+            ],
+            "the controller",
+            timeout_s,
+        )
+    else:
+        from .builder_cross import cflags_for_family
+        from .runtime import (
+            build_runtime_archive,
+            execute_deploy_launcher,
+            plan_deploy_launcher,
+        )
+        from .toolchain_image import image_for, in_image
+
+        built = build_runtime_archive(
+            target=target, work_dir=out / "runtime", xcp=xcp, timeout_s=timeout_s
+        )
+        archive = built.archive_path
+        launcher = execute_deploy_launcher(
+            plan_deploy_launcher(
+                target=target, runtime_archive=archive, work_dir=out, xcp=xcp
+            ),
+            timeout_s=timeout_s,
+        ).launcher_path
+        cc = target.toolchain.name
+        argv = [
+            cc,
+            *cflags_for_family(target.family),
+            "-std=c99",
+            *define,
+            f"-I{include}",
+            f"-I{build_dir}",
+            *units,
+            "-o",
+            str(controller),
+            "-lm",
+        ]
+        image = image_for(cc)
+        if image is not None:
+            argv = in_image(image, argv, cwd=out)
+        _run(argv, "the controller", timeout_s)
+    return TunableDeployment(
+        build=build,
+        out_dir=out,
+        launcher_path=launcher,
+        controller_path=controller,
+        a2l_path=a2l,
+        xcp=xcp,
+        hold_inputs=hold,
+        period_s=float(period),
+        runtime_archive=archive,
+    )
+
+
+def _run(argv: list[str], what: str, timeout_s: float) -> None:
+    done = subprocess.run(
+        argv, capture_output=True, text=True, timeout=timeout_s, check=False
+    )
+    if done.returncode != 0:
+        raise ToolchainError(f"building {what} failed:\n{done.stderr[-2000:]}")
+
+
+__all__ = [
+    "XCP_LOOP",
+    "TunableBuild",
+    "TunableDeployment",
+    "TunableParameter",
+    "build_tunable",
+    "deploy_tunable",
+]

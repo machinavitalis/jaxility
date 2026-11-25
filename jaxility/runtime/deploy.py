@@ -34,7 +34,7 @@ import blake3
 from ..builder_cross import cflags_for_family
 from ..errors import TargetError, ToolchainError
 from ..targets import Target
-from .c_runtime import runtime_root, runtime_sources_for_family
+from .c_runtime import XCP_DEFINE, runtime_root, runtime_sources_for_family
 
 # The launcher entry-point source. Lives under runtime-c/src/ but is NOT
 # part of any runtime-archive source group (it carries ``main``).
@@ -68,6 +68,8 @@ class DeployLauncherPlan:
     include_dir: Path
     output_path: Path
     compile_argv: tuple[str, ...]
+    xcp: bool = False
+    """Whether the launcher takes ``--xcp-tcp`` (built with XCP)."""
 
 
 def plan_deploy_launcher(
@@ -76,6 +78,7 @@ def plan_deploy_launcher(
     runtime_archive: Path,
     work_dir: Path,
     output_path: Path | None = None,
+    xcp: bool = False,
 ) -> DeployLauncherPlan:
     """Compose a :class:`DeployLauncherPlan` for ``target``.
 
@@ -93,7 +96,12 @@ def plan_deploy_launcher(
         Where the launcher binary lands (unless ``output_path`` given).
     output_path : Path | None
         Override for the launcher binary path. Defaults to
-        ``work_dir / f"jx_deploy_{family}"``.
+        ``work_dir / f"jx_deploy_{family}"`` (``_xcp`` appended with XCP).
+    xcp : bool
+        Build the launcher with the deploy loop's XCP slave
+        (:data:`~jaxility.runtime.c_runtime.XCP_DEFINE`; the archive must be
+        built with ``xcp=True`` too): it then takes ``--xcp-tcp <port>``.
+        Off by default; a launcher built without it refuses the option.
 
     Raises
     ------
@@ -124,12 +132,15 @@ def plan_deploy_launcher(
     flags = tuple(f for f in cflags_for_family(family) if f != "-shared")
 
     if output_path is None:
-        output_path = (work_dir.resolve() / f"jx_deploy_{family}").resolve()
+        name = f"jx_deploy_{family}{'_xcp' if xcp else ''}"
+        output_path = (work_dir.resolve() / name).resolve()
     else:
         output_path = output_path.resolve()
 
     cc = target.toolchain.name
     argv: list[str] = [cc, *flags]
+    if xcp:
+        argv.append(XCP_DEFINE)
     # -rdynamic exports the launcher's symbols so the dlopen()ed
     # controller can resolve runtime functions (jx_arena_alloc, ...).
     argv.append("-rdynamic")
@@ -148,6 +159,7 @@ def plan_deploy_launcher(
         include_dir=include_dir,
         output_path=output_path,
         compile_argv=tuple(argv),
+        xcp=xcp,
     )
 
 
@@ -171,8 +183,11 @@ def execute_deploy_launcher(
         Toolchain missing, runtime archive absent, compile failed, or
         the compiler reported success but wrote no binary.
     """
+    from ..toolchain_image import image_for, in_image
+
     cc = plan.target.toolchain.name
-    if shutil.which(cc) is None:
+    image = image_for(cc)
+    if shutil.which(cc) is None and image is None:
         raise ToolchainError(
             f"deployment launcher build for target {plan.target.name!r} "
             f"requires {cc!r} on PATH (not found). Install Arm GNU "
@@ -189,9 +204,12 @@ def execute_deploy_launcher(
     if plan.output_path.exists():
         plan.output_path.unlink()
 
+    argv = list(plan.compile_argv)
+    if image is not None:
+        argv = in_image(image, argv, cwd=plan.output_path.parent)
     try:
         completed = subprocess.run(
-            list(plan.compile_argv),
+            argv,
             capture_output=True,
             text=True,
             check=False,
