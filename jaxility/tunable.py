@@ -231,45 +231,54 @@ int {name}_step(double *state, const double *in, double *out) {{
 """
 
 
-def _server_c(name: str, params: tuple[TunableParameter, ...]) -> str:
-    table = "\n".join(
-        f'    {{"{p.name}", {name}_params.{p.name}, {p.size}}},'
-        if p.shape
-        else f'    {{"{p.name}", &{name}_params.{p.name}, 1}},'
-        for p in params
-    )
-    n_params = len(params)
-    upper = name.upper()
-    return f"""{_C_HEADER}/* Step server for SIL and HIL runs (stdio).
+_SERVER_C = r"""/* Step server for SIL and HIL runs (stdio), and an XCP on TCP slave.
  *   step <u...>          -> ok <y...> <elapsed_ns>
  *   set <name> <v...>    -> ok | err <why>
  *   get <name>           -> ok <v...> | err <why>
  *   ping                 -> ok
  *   quit                 -> bye <peak_rss_kib>
+ * With --xcp-tcp <port> (0: any free one) it is also an ASAM XCP slave on
+ * 127.0.0.1:<port> (stderr says "xcp <port>"): CONNECT, DISCONNECT,
+ * GET_STATUS, SYNCH, SET_MTA, UPLOAD, SHORT_UPLOAD, DOWNLOAD and one dynamic
+ * DAQ list sampled after each step (event channel 0). Its memory, address
+ * extension 0: segment (address >> 16) 0 the parameter struct (writable),
+ * 1 the outputs, 2 the state, 3 the inputs, each at a byte offset, as
+ * @NAME@.a2l addresses them.
  */
 #define _POSIX_C_SOURCE 200809L
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
-#include "{name}_params.h"
+#include "@NAME@_params.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
 
-typedef struct {{
+typedef struct {
     const char *name;
     double *value;
     int size;
-}} jx_entry_t;
+} jx_entry_t;
 
-static jx_entry_t jx_table[{max(n_params, 1)}] = {{
-{table if params else '    {"", 0, 0},'}
-}};
+static jx_entry_t jx_table[@TABLE_LEN@] = {
+@TABLE@
+};
+
+static double state[@UPPER@_NX + 1];
+static double in[@UPPER@_NU + 1];
+static double out[@UPPER@_NY + 1];
 
 /* Nanosecond monotonic clock (macOS' CLOCK_MONOTONIC ticks in microseconds). */
-static unsigned long long jx_now_ns(void) {{
+static unsigned long long jx_now_ns(void) {
 #ifdef __APPLE__
     return (unsigned long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #else
@@ -278,102 +287,525 @@ static unsigned long long jx_now_ns(void) {{
     return (unsigned long long)t.tv_sec * 1000000000ULL
         + (unsigned long long)t.tv_nsec;
 #endif
-}}
+}
 
-static jx_entry_t *jx_find(const char *key) {{
+static jx_entry_t *jx_find(const char *key) {
     int i;
-    for (i = 0; i < {n_params}; ++i) {{
-        if (strcmp(jx_table[i].name, key) == 0) {{
+    for (i = 0; i < @N_PARAMS@; ++i) {
+        if (strcmp(jx_table[i].name, key) == 0) {
             return &jx_table[i];
-        }}
-    }}
+        }
+    }
     return NULL;
-}}
+}
 
-int main(void) {{
-    static char line[65536];
-    double state[{upper}_NX + 1];
-    double in[{upper}_NU + 1];
-    double out[{upper}_NY + 1];
-    {name}_reset(state);
-    while (fgets(line, sizeof line, stdin) != NULL) {{
-        char *rest = NULL;
-        char *cmd = strtok_r(line, " \\t\\r\\n", &rest);
-        if (cmd == NULL) {{
-            continue;
-        }}
-        if (strcmp(cmd, "step") == 0) {{
-            int i;
-            unsigned long long t0;
-            long long ns;
-            for (i = 0; i < {upper}_NU; ++i) {{
-                char *tok = strtok_r(NULL, " \\t\\r\\n", &rest);
-                in[i] = tok != NULL ? strtod(tok, NULL) : 0.0;
-            }}
-            t0 = jx_now_ns();
-            if ({name}_step(state, in, out) != 0) {{
-                printf("err step failed\\n");
-                fflush(stdout);
-                continue;
-            }}
-            ns = (long long)(jx_now_ns() - t0);
-            printf("ok");
-            for (i = 0; i < {upper}_NY; ++i) {{
-                printf(" %.17g", out[i]);
-            }}
-            printf(" %lld\\n", ns);
-        }} else if (strcmp(cmd, "set") == 0 || strcmp(cmd, "get") == 0) {{
-            char *key = strtok_r(NULL, " \\t\\r\\n", &rest);
-            jx_entry_t *e = key != NULL ? jx_find(key) : NULL;
-            int i;
-            if (e == NULL) {{
-                printf("err no parameter %s\\n", key != NULL ? key : "");
-            }} else if (cmd[0] == 's') {{
-                for (i = 0; i < e->size; ++i) {{
-                    char *tok = strtok_r(NULL, " \\t\\r\\n", &rest);
-                    if (tok == NULL) {{
-                        break;
-                    }}
-                    e->value[i] = strtod(tok, NULL);
-                }}
-                if (i == e->size) {{
-                    printf("ok\\n");
-                }} else {{
-                    printf("err %s takes %d values\\n", key, e->size);
-                }}
-            }} else {{
-                printf("ok");
-                for (i = 0; i < e->size; ++i) {{
-                    printf(" %.17g", e->value[i]);
-                }}
-                printf("\\n");
-            }}
-        }} else if (strcmp(cmd, "ping") == 0) {{
-            printf("ok\\n");
-        }} else if (strcmp(cmd, "quit") == 0) {{
-            struct rusage usage;
-            long kib = 0;
-            if (getrusage(RUSAGE_SELF, &usage) == 0) {{
-#ifdef __APPLE__
-                kib = (long)(usage.ru_maxrss / 1024);
-#else
-                kib = (long)usage.ru_maxrss;
-#endif
-            }}
-            printf("bye %ld\\n", kib);
+/* ---- XCP on TCP: the slave ------------------------------------------- */
+
+#define JX_MAX_CTO 255
+#define JX_MAX_DTO 1024
+#define JX_MAX_ENTRIES 64
+
+static int jx_listen_fd = -1;
+static int jx_xcp_fd = -1;
+static unsigned char jx_rx[4 + 65536];
+static size_t jx_rx_have = 0;
+static unsigned short jx_ctr = 0;
+static unsigned int jx_mta_ext = 0, jx_mta = 0;
+static int jx_daq = 0, jx_odt = 0, jx_n_entries = 0, jx_daq_ptr = 0;
+static int jx_selected = 0, jx_running = 0;
+static unsigned int jx_entry_addr[JX_MAX_ENTRIES];
+static unsigned int jx_entry_ext[JX_MAX_ENTRIES];
+static unsigned int jx_entry_size[JX_MAX_ENTRIES];
+
+static unsigned char *jx_memory(unsigned int ext, unsigned int addr,
+                                unsigned int n, int write) {
+    unsigned int seg = addr >> 16, off = addr & 0xFFFFu;
+    unsigned char *base;
+    size_t size;
+    if (ext != 0) {
+        return NULL;
+    }
+    switch (seg) {
+    case 0: base = (unsigned char *)&@NAME@_params; size = sizeof @NAME@_params; break;
+    case 1: base = (unsigned char *)out; size = sizeof(double) * @UPPER@_NY; break;
+    case 2: base = (unsigned char *)state; size = sizeof(double) * @UPPER@_NX; break;
+    case 3: base = (unsigned char *)in; size = sizeof(double) * @UPPER@_NU; break;
+    default: return NULL;
+    }
+    if (write && seg != 0) {
+        return NULL;
+    }
+    if ((size_t)off + n > size) {
+        return NULL;
+    }
+    return base + off;
+}
+
+static void jx_send(const unsigned char *pkt, unsigned int len) {
+    unsigned char frame[4 + JX_MAX_DTO];
+    size_t done = 0;
+    if (jx_xcp_fd < 0) {
+        return;
+    }
+    frame[0] = (unsigned char)(len & 0xFFu);
+    frame[1] = (unsigned char)(len >> 8);
+    frame[2] = (unsigned char)(jx_ctr & 0xFFu);
+    frame[3] = (unsigned char)(jx_ctr >> 8);
+    jx_ctr++;
+    memcpy(frame + 4, pkt, len);
+    while (done < (size_t)len + 4) {
+        ssize_t n = send(jx_xcp_fd, frame + done, (size_t)len + 4 - done, 0);
+        if (n <= 0) {
+            close(jx_xcp_fd);
+            jx_xcp_fd = -1;
+            return;
+        }
+        done += (size_t)n;
+    }
+}
+
+static void jx_err(unsigned char code) {
+    unsigned char p[2];
+    p[0] = 0xFE;
+    p[1] = code;
+    jx_send(p, 2);
+}
+
+static unsigned int jx_u16(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
+}
+
+static unsigned int jx_u32(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8)
+        | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+/* XCP's error codes: CMD_SYNCH 0x00, CMD_UNKNOWN 0x20, CMD_SYNTAX 0x21,
+ * OUT_OF_RANGE 0x22, WRITE_PROTECTED 0x23, SEQUENCE 0x29, DAQ_CONFIG 0x2A,
+ * MEMORY_OVERFLOW 0x30. */
+static void jx_xcp_command(const unsigned char *c, unsigned int len) {
+    unsigned char r[JX_MAX_CTO];
+    unsigned char *mem;
+    unsigned int n;
+    if (len < 1) {
+        return;
+    }
+    r[0] = 0xFF;
+    switch (c[0]) {
+    case 0xFF: /* CONNECT */
+        r[1] = 0x05; /* CAL/PAG and DAQ */
+        r[2] = 0x00; /* Intel byte order, byte granularity */
+        r[3] = JX_MAX_CTO;
+        r[4] = (unsigned char)(JX_MAX_DTO & 0xFF);
+        r[5] = (unsigned char)(JX_MAX_DTO >> 8);
+        r[6] = 1; /* protocol layer version */
+        r[7] = 1; /* transport layer version */
+        jx_send(r, 8);
+        return;
+    case 0xFE: /* DISCONNECT */
+        jx_running = 0;
+        jx_send(r, 1);
+        return;
+    case 0xFD: /* GET_STATUS */
+        r[1] = (unsigned char)(jx_running ? 0x40 : 0x00); /* DAQ_RUNNING */
+        r[2] = 0; /* no resource is protected */
+        r[3] = 0;
+        r[4] = 0;
+        r[5] = 0;
+        jx_send(r, 6);
+        return;
+    case 0xFC: /* SYNCH */
+        jx_err(0x00);
+        return;
+    case 0xF6: /* SET_MTA */
+        if (len < 8) { jx_err(0x21); return; }
+        jx_mta_ext = c[3];
+        jx_mta = jx_u32(c + 4);
+        jx_send(r, 1);
+        return;
+    case 0xF5: /* UPLOAD */
+        if (len < 2 || c[1] > JX_MAX_CTO - 1) { jx_err(0x22); return; }
+        n = c[1];
+        mem = jx_memory(jx_mta_ext, jx_mta, n, 0);
+        if (mem == NULL) { jx_err(0x22); return; }
+        memcpy(r + 1, mem, n);
+        jx_mta += n;
+        jx_send(r, 1 + n);
+        return;
+    case 0xF4: /* SHORT_UPLOAD */
+        if (len < 8 || c[1] > JX_MAX_CTO - 1) { jx_err(0x22); return; }
+        n = c[1];
+        mem = jx_memory(c[3], jx_u32(c + 4), n, 0);
+        if (mem == NULL) { jx_err(0x22); return; }
+        memcpy(r + 1, mem, n);
+        jx_send(r, 1 + n);
+        return;
+    case 0xF0: /* DOWNLOAD */
+        if (len < 2 || len < 2 + (unsigned int)c[1]) { jx_err(0x21); return; }
+        n = c[1];
+        if (jx_memory(jx_mta_ext, jx_mta, n, 0) != NULL
+            && jx_memory(jx_mta_ext, jx_mta, n, 1) == NULL) {
+            jx_err(0x23);
+            return;
+        }
+        mem = jx_memory(jx_mta_ext, jx_mta, n, 1);
+        if (mem == NULL) { jx_err(0x22); return; }
+        memcpy(mem, c + 2, n);
+        jx_mta += n;
+        jx_send(r, 1);
+        return;
+    case 0xDA: /* GET_DAQ_PROCESSOR_INFO */
+        r[1] = 0x01; /* dynamic DAQ configuration */
+        r[2] = 1; /* MAX_DAQ */
+        r[3] = 0;
+        r[4] = 1; /* MAX_EVENT_CHANNEL: the step */
+        r[5] = 0;
+        r[6] = 0; /* MIN_DAQ */
+        r[7] = 0; /* identification field: absolute ODT number */
+        jx_send(r, 8);
+        return;
+    case 0xD6: /* FREE_DAQ */
+        jx_daq = jx_odt = jx_n_entries = jx_daq_ptr = 0;
+        jx_selected = jx_running = 0;
+        jx_send(r, 1);
+        return;
+    case 0xD5: /* ALLOC_DAQ */
+        if (len < 4) { jx_err(0x21); return; }
+        if (jx_u16(c + 2) != 1) { jx_err(0x30); return; }
+        jx_daq = 1;
+        jx_send(r, 1);
+        return;
+    case 0xD4: /* ALLOC_ODT */
+        if (len < 5) { jx_err(0x21); return; }
+        if (!jx_daq) { jx_err(0x29); return; }
+        if (jx_u16(c + 2) != 0 || c[4] != 1) { jx_err(0x30); return; }
+        jx_odt = 1;
+        jx_send(r, 1);
+        return;
+    case 0xD3: /* ALLOC_ODT_ENTRY */
+        if (len < 6) { jx_err(0x21); return; }
+        if (!jx_odt) { jx_err(0x29); return; }
+        if (jx_u16(c + 2) != 0 || c[4] != 0 || c[5] > JX_MAX_ENTRIES) {
+            jx_err(0x30);
+            return;
+        }
+        jx_n_entries = c[5];
+        jx_send(r, 1);
+        return;
+    case 0xE2: /* SET_DAQ_PTR */
+        if (len < 6) { jx_err(0x21); return; }
+        if (jx_u16(c + 2) != 0 || c[4] != 0 || c[5] >= jx_n_entries) {
+            jx_err(0x22);
+            return;
+        }
+        jx_daq_ptr = c[5];
+        jx_send(r, 1);
+        return;
+    case 0xE1: /* WRITE_DAQ */
+        if (len < 8) { jx_err(0x21); return; }
+        if (jx_daq_ptr >= jx_n_entries || c[1] != 0xFF
+            || jx_memory(c[3], jx_u32(c + 4), c[2], 0) == NULL) {
+            jx_err(0x22);
+            return;
+        }
+        jx_entry_size[jx_daq_ptr] = c[2];
+        jx_entry_ext[jx_daq_ptr] = c[3];
+        jx_entry_addr[jx_daq_ptr] = jx_u32(c + 4);
+        jx_daq_ptr++;
+        jx_send(r, 1);
+        return;
+    case 0xE0: /* SET_DAQ_LIST_MODE */
+        if (len < 8) { jx_err(0x21); return; }
+        if (jx_u16(c + 2) != 0 || jx_u16(c + 4) != 0) { jx_err(0x22); return; }
+        jx_send(r, 1);
+        return;
+    case 0xDE: /* START_STOP_DAQ_LIST */
+        if (len < 4) { jx_err(0x21); return; }
+        if (jx_u16(c + 2) != 0 || jx_n_entries == 0) { jx_err(0x2A); return; }
+        if (c[1] == 0) {
+            jx_running = 0;
+        } else if (c[1] == 1) {
+            jx_running = 1;
+        } else {
+            jx_selected = 1;
+        }
+        r[1] = 0; /* FIRST_PID */
+        jx_send(r, 2);
+        return;
+    case 0xDD: /* START_STOP_SYNCH */
+        if (len < 2) { jx_err(0x21); return; }
+        if (c[1] == 0) {
+            jx_running = 0;
+        } else if (c[1] == 1) {
+            jx_running = jx_selected;
+        } else {
+            jx_running = 0;
+        }
+        jx_send(r, 1);
+        return;
+    default:
+        jx_err(0x20);
+        return;
+    }
+}
+
+/* The DAQ list's one ODT after each step (event channel 0): its entries'
+ * bytes as they are then, behind PID 0. */
+static void jx_daq_event(void) {
+    unsigned char dto[JX_MAX_DTO];
+    unsigned int n = 1;
+    int i;
+    if (!jx_running || jx_xcp_fd < 0) {
+        return;
+    }
+    dto[0] = 0;
+    for (i = 0; i < jx_n_entries; ++i) {
+        unsigned char *m = jx_memory(jx_entry_ext[i], jx_entry_addr[i],
+                                     jx_entry_size[i], 0);
+        if (m == NULL || n + jx_entry_size[i] > JX_MAX_DTO) {
+            break;
+        }
+        memcpy(dto + n, m, jx_entry_size[i]);
+        n += jx_entry_size[i];
+    }
+    jx_send(dto, n);
+}
+
+static void jx_xcp_readable(void) {
+    ssize_t got = recv(jx_xcp_fd, jx_rx + jx_rx_have, sizeof jx_rx - jx_rx_have, 0);
+    if (got <= 0) {
+        close(jx_xcp_fd);
+        jx_xcp_fd = -1;
+        jx_rx_have = 0;
+        jx_running = 0;
+        return;
+    }
+    jx_rx_have += (size_t)got;
+    while (jx_rx_have >= 4) {
+        unsigned int len = jx_u16(jx_rx);
+        if (jx_rx_have < 4 + (size_t)len) {
+            break;
+        }
+        jx_xcp_command(jx_rx + 4, len);
+        memmove(jx_rx, jx_rx + 4 + len, jx_rx_have - 4 - len);
+        jx_rx_have -= 4 + (size_t)len;
+    }
+}
+
+static int jx_xcp_listen(int port) {
+    struct sockaddr_in a;
+    socklen_t alen = sizeof a;
+    int one = 1;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    jx_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (jx_listen_fd < 0) {
+        return -1;
+    }
+    setsockopt(jx_listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(jx_listen_fd, (struct sockaddr *)&a, sizeof a) != 0
+        || listen(jx_listen_fd, 1) != 0
+        || getsockname(jx_listen_fd, (struct sockaddr *)&a, &alen) != 0) {
+        return -1;
+    }
+    fprintf(stderr, "xcp %d\n", (int)ntohs(a.sin_port));
+    fflush(stderr);
+    return 0;
+}
+
+/* ---- the stdio channel ----------------------------------------------- */
+
+static char jx_buf[65536];
+static size_t jx_have = 0;
+
+/* One command line; returns 1 on quit. */
+static int jx_command(char *line) {
+    char *rest = NULL;
+    char *cmd = strtok_r(line, " \t\r\n", &rest);
+    if (cmd == NULL) {
+        return 0;
+    }
+    if (strcmp(cmd, "step") == 0) {
+        int i;
+        unsigned long long t0;
+        long long ns;
+        for (i = 0; i < @UPPER@_NU; ++i) {
+            char *tok = strtok_r(NULL, " \t\r\n", &rest);
+            in[i] = tok != NULL ? strtod(tok, NULL) : 0.0;
+        }
+        t0 = jx_now_ns();
+        if (@NAME@_step(state, in, out) != 0) {
+            printf("err step failed\n");
             fflush(stdout);
             return 0;
-        }} else {{
-            printf("err unknown command %s\\n", cmd);
-        }}
+        }
+        ns = (long long)(jx_now_ns() - t0);
+        printf("ok");
+        for (i = 0; i < @UPPER@_NY; ++i) {
+            printf(" %.17g", out[i]);
+        }
+        printf(" %lld\n", ns);
         fflush(stdout);
-    }}
+        jx_daq_event();
+        return 0;
+    } else if (strcmp(cmd, "set") == 0 || strcmp(cmd, "get") == 0) {
+        char *key = strtok_r(NULL, " \t\r\n", &rest);
+        jx_entry_t *e = key != NULL ? jx_find(key) : NULL;
+        int i;
+        if (e == NULL) {
+            printf("err no parameter %s\n", key != NULL ? key : "");
+        } else if (cmd[0] == 's') {
+            for (i = 0; i < e->size; ++i) {
+                char *tok = strtok_r(NULL, " \t\r\n", &rest);
+                if (tok == NULL) {
+                    break;
+                }
+                e->value[i] = strtod(tok, NULL);
+            }
+            if (i == e->size) {
+                printf("ok\n");
+            } else {
+                printf("err %s takes %d values\n", key, e->size);
+            }
+        } else {
+            printf("ok");
+            for (i = 0; i < e->size; ++i) {
+                printf(" %.17g", e->value[i]);
+            }
+            printf("\n");
+        }
+    } else if (strcmp(cmd, "ping") == 0) {
+        printf("ok\n");
+    } else if (strcmp(cmd, "quit") == 0) {
+        struct rusage usage;
+        long kib = 0;
+        if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#ifdef __APPLE__
+            kib = (long)(usage.ru_maxrss / 1024);
+#else
+            kib = (long)usage.ru_maxrss;
+#endif
+        }
+        printf("bye %ld\n", kib);
+        fflush(stdout);
+        return 1;
+    } else {
+        printf("err unknown command %s\n", cmd);
+    }
+    fflush(stdout);
     return 0;
-}}
+}
+
+/* Run each whole line in the buffer; returns 1 on quit. */
+static int jx_lines(void) {
+    char *nl;
+    while ((nl = memchr(jx_buf, '\n', jx_have)) != NULL) {
+        size_t len = (size_t)(nl - jx_buf) + 1;
+        char line[65536];
+        int quit;
+        memcpy(line, jx_buf, len);
+        line[len] = '\0';
+        memmove(jx_buf, jx_buf + len, jx_have - len);
+        jx_have -= len;
+        quit = jx_command(line);
+        if (quit) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--xcp-tcp") == 0) {
+        if (jx_xcp_listen(atoi(argv[2])) != 0) {
+            fprintf(stderr, "xcp: cannot listen on 127.0.0.1:%s\n", argv[2]);
+            return 3;
+        }
+    } else if (argc != 1) {
+        fprintf(stderr, "usage: %s [--xcp-tcp <port>]\n", argv[0]);
+        return 2;
+    }
+    @NAME@_reset(state);
+    for (;;) {
+        fd_set ready;
+        int top = 0;
+        ssize_t got;
+        FD_ZERO(&ready);
+        FD_SET(0, &ready);
+        if (jx_listen_fd >= 0 && jx_xcp_fd < 0) {
+            FD_SET(jx_listen_fd, &ready);
+            top = jx_listen_fd;
+        }
+        if (jx_xcp_fd >= 0) {
+            FD_SET(jx_xcp_fd, &ready);
+            top = jx_xcp_fd > top ? jx_xcp_fd : top;
+        }
+        if (select(top + 1, &ready, NULL, NULL, NULL) < 0) {
+            continue;
+        }
+        if (jx_xcp_fd >= 0 && FD_ISSET(jx_xcp_fd, &ready)) {
+            jx_xcp_readable();
+        }
+        if (jx_listen_fd >= 0 && jx_xcp_fd < 0 && FD_ISSET(jx_listen_fd, &ready)) {
+            int one = 1;
+            jx_xcp_fd = accept(jx_listen_fd, NULL, NULL);
+            if (jx_xcp_fd >= 0) {
+                setsockopt(jx_xcp_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                jx_ctr = 0;
+            }
+        }
+        if (FD_ISSET(0, &ready)) {
+            got = read(0, jx_buf + jx_have, sizeof jx_buf - 1 - jx_have);
+            if (got <= 0) {
+                if (jx_have > 0) {
+                    jx_buf[jx_have++] = '\n';
+                    jx_lines();
+                }
+                return 0;
+            }
+            jx_have += (size_t)got;
+            if (jx_lines()) {
+                return 0;
+            }
+        }
+    }
+}
 """
 
 
-def _a2l(name: str, params: tuple[TunableParameter, ...]) -> str:
+XCP_OUTPUTS = 0x10000
+"""The XCP address of the outputs' segment (the struct's is 0)."""
+XCP_STATE = 0x20000
+XCP_INPUTS = 0x30000
+
+
+def _server_c(name: str, params: tuple[TunableParameter, ...]) -> str:
+    table = "\n".join(
+        f'    {{"{p.name}", {name}_params.{p.name}, {p.size}}},'
+        if p.shape
+        else f'    {{"{p.name}", &{name}_params.{p.name}, 1}},'
+        for p in params
+    )
+    return _C_HEADER + _SERVER_C.replace(
+        "@TABLE_LEN@", str(max(len(params), 1))
+    ).replace("@TABLE@", table if params else '    {"", 0, 0},').replace(
+        "@N_PARAMS@", str(len(params))
+    ).replace("@UPPER@", name.upper()).replace("@NAME@", name)
+
+
+def _a2l(
+    name: str,
+    params: tuple[TunableParameter, ...],
+    outputs: tuple[tuple[str, int], ...] = (),
+    inputs: tuple[tuple[str, int], ...] = (),
+    nx: int = 0,
+) -> str:
+    """The struct's A2L: each parameter a ``CHARACTERISTIC`` at its XCP address
+    (segment 0: its offset in the struct, and its ``SYMBOL_LINK``), each
+    output, state element and input a ``MEASUREMENT`` (segments 1, 2, 3), as
+    the step server's XCP slave addresses them."""
     lines = [
         "ASAP2_VERSION 1 71",
         f'/begin PROJECT {name} "Generated by Jaxility"',
@@ -389,13 +821,27 @@ def _a2l(name: str, params: tuple[TunableParameter, ...]) -> str:
     for p in params:
         kind = "VAL_BLK" if p.shape else "VALUE"
         lines.append(
-            f'    /begin CHARACTERISTIC {p.name} "{name}_params.{p.name}" {kind} 0x0 '
-            "RL_FLOAT64 0 CM_IDENTICAL -1.0e308 1.0e308"
+            f'    /begin CHARACTERISTIC {p.name} "{name}_params.{p.name}" {kind} '
+            f"0x{p.offset:X} RL_FLOAT64 0 CM_IDENTICAL -1.0e308 1.0e308"
         )
         if p.shape:
             lines.append(f"      MATRIX_DIM {' '.join(str(d) for d in p.shape)}")
         lines.append(f'      SYMBOL_LINK "{name}_params" {p.offset}')
         lines.append("    /end CHARACTERISTIC")
+    signals = [(n, size, XCP_OUTPUTS, "output") for n, size in outputs]
+    signals += [(f"state_{i}", 1, XCP_STATE, "state") for i in range(nx)]
+    signals += [(n, size, XCP_INPUTS, "input") for n, size in inputs]
+    at = {XCP_OUTPUTS: 0, XCP_STATE: 0, XCP_INPUTS: 0}
+    for sig, size, base, what in signals:
+        lines.append(
+            f'    /begin MEASUREMENT {sig} "{what} {sig}" FLOAT64_IEEE CM_IDENTICAL '
+            "0 0 -1.0e308 1.0e308"
+        )
+        lines.append(f"      ECU_ADDRESS 0x{base + at[base]:X}")
+        if size > 1:
+            lines.append(f"      MATRIX_DIM {size}")
+        lines.append("    /end MEASUREMENT")
+        at[base] += 8 * size
     lines += ["  /end MODULE", "/end PROJECT", ""]
     return "\n".join(lines)
 
@@ -520,7 +966,15 @@ def build_tunable(
         _params_c(name, parameters, x0, input_sizes, output_sizes, work)
     )
     server_c.write_text(_server_c(name, parameters))
-    a2l.write_text(_a2l(name, parameters))
+    a2l.write_text(
+        _a2l(
+            name,
+            parameters,
+            outputs=tuple(zip(output_names, output_sizes)),
+            inputs=tuple(zip(input_names, input_sizes)),
+            nx=int(x0.size),
+        )
+    )
 
     server = out / f"{name}_server"
     image = None

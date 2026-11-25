@@ -623,6 +623,20 @@ and unknown fields are an error.
   stated cycle takes effect in the next output, is recorded in the run, and
   leaves the artifact hash as the manifest states. Evidence:
   `test/unit/test_live_tuning.py`.
+- **Live tuning over XCP on TCP** (`--xcp-tcp`, `jaxility.xcp.XcpMaster`,
+  `session`, `parameter_map`). The step server is also an ASAM XCP slave
+  for the subset a calibration tool needs (CONNECT, GET_STATUS, SET_MTA,
+  UPLOAD, SHORT_UPLOAD, DOWNLOAD and one dynamic DAQ list sampled at each
+  step), its addresses the build's own A2L's. Driven by jaxility's master
+  beside the harness's stdio channel on the DC motor's PI over 300 steps,
+  every answer is that channel's: each gain read by address equals its
+  `get`, each DAQ sample the step's own reply (bit for bit), and `ki`
+  downloaded by address at a step gives the run a `set` at that step gives;
+  a write outside the struct, an address out of range and a command left out
+  are refused with XCP's codes. On the host's step server, and on the Pi 5's
+  in the toolchain image's container, the master run by the image's own
+  Python over the container's loopback (no network). Evidence:
+  `test/unit/test_xcp.py` (the container's: slow tier).
 - **A plant in a separate process** (`jaxility.hil.run_with_plant`,
   `PlantProcess`, `JaxonomyPlant`, `Fault`). A controller's step server
   against a jaxonomy DC-motor simulation in another process matches the same

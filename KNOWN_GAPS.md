@@ -597,15 +597,28 @@ absolute distance it cannot keep). A step that holds it is searched among
 divisors of the refused step, down to a thousandth, by the step's JAX run
 rather than its C.
 
-### Live tuning: a harness channel, not XCP
+### Live tuning: an XCP subset on the step server, not the deployed runtime
 
 `build_tunable` puts a `discrete_step` controller's named parameters
-(`params=`, as `double`) in one struct; its A2L file addresses each member by
-`SYMBOL_LINK` to the struct plus an offset with ECU address 0, for a
-calibration tool to resolve from the final link's map. There is no XCP slave:
-at run time a parameter changes through the step server's `set` command over
-the runner's pipe or SSH, a SIL/HIL harness rather than the deployable
-runtime.
+(`params=`, as `double`) in one struct; its A2L addresses each member at its
+offset (XCP's segment 0, and by `SYMBOL_LINK`) and each output, state element
+and input as a `MEASUREMENT`. The step server with `--xcp-tcp` is an XCP slave
+for: CONNECT, DISCONNECT, GET_STATUS, SYNCH, SET_MTA, UPLOAD, SHORT_UPLOAD,
+DOWNLOAD, GET_DAQ_PROCESSOR_INFO and one dynamic DAQ list (FREE_DAQ,
+ALLOC_DAQ, ALLOC_ODT, ALLOC_ODT_ENTRY, SET_DAQ_PTR, WRITE_DAQ,
+SET_DAQ_LIST_MODE, START_STOP_DAQ_LIST, START_STOP_SYNCH), one ODT sampled
+after each step. Left out, refused as `ERR_CMD_UNKNOWN`: GET_COMM_MODE_INFO,
+GET_ID, SET_REQUEST, GET_SEED and UNLOCK (nothing is protected), the
+calibration pages (SET_CAL_PAGE, GET_CAL_PAGE, COPY_CAL_PAGE: one page, the
+RAM), SHORT_DOWNLOAD, MODIFY_BITS, BUILD_CHECKSUM, the block modes
+(DOWNLOAD_NEXT, DOWNLOAD_MAX, UPLOAD in blocks), static DAQ, more than one DAQ
+list or ODT, timestamps, prescalers (accepted, not applied), STIM, GET_DAQ_CLOCK
+and every PROGRAM_* command; XCP on CAN, UDP and SxI. It listens on 127.0.0.1
+only, one master at a time, and its A2L carries no `IF_DATA XCP` (the port is
+the server's to say). The slave is the SIL/HIL step server's, not part of the
+deployable runtime: a board's XCP on its network has not been run. Proved on
+the host's server and on the Pi 5's in the toolchain image's container, its
+master in the image's Python over the container's loopback.
 
 ### Plant in a separate process: host-tested
 

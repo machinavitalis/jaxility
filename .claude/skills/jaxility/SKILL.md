@@ -281,6 +281,17 @@ names it; its `runner()` runs the server in that image's container
 (`ContainerRunner.open`, over the container's stdin), and `record.where` says
 so: the container's numbers, not a Cortex-A76's.
 
+Over XCP: the step server started with `--xcp-tcp <port>` (0 for any) is
+also an XCP slave on 127.0.0.1 (it says `xcp <port>` on stderr), addressed by
+the build's A2L (`jaxility.xcp.parameter_map(a2l)`: each parameter at its
+offset, the outputs from `0x10000`). `XcpMaster("127.0.0.1", port)` connects,
+reads and writes a parameter by address (`read_doubles`, `write_doubles`)
+and samples the outputs after each step (`start_daq`, `read_dto`).
+`jaxility.xcp.session(build, inputs, change=("ki", 120, (3.0,)))` runs a
+scripted session beside the stdio channel and records both channels'
+answers, on the host or, for a Pi 5 build, in the toolchain image's
+container.
+
 ### MCP tools (when running under MCP)
 
 The `jaxility.mcp` server (`jaxility mcp serve`) exposes one tool today,

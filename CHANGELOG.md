@@ -160,6 +160,14 @@ live in commits, not here.
 - **`jaxility hil cartpole --target host|pi5`** runs step-locked HIL parity
   and prints the `HILReport`; the host reference is a library call,
   `jaxility.hil.ocp_closed_loop_reference`.
+- **Live tuning over XCP on TCP** (`<server> --xcp-tcp <port>`,
+  `jaxility.xcp.XcpMaster`, `jaxility.xcp.session`, `parameter_map`). A
+  tunable build's step server is also an XCP slave on 127.0.0.1: connect,
+  status, a parameter's upload and download by address, and one DAQ list
+  sampled at each step, addressed by the build's A2L (each parameter a
+  `CHARACTERISTIC` at its offset, each output, state element and input a
+  `MEASUREMENT`); jaxility's master drives it, on the host or in the
+  toolchain image's container.
 - **Live tuning** (`jaxility.build_tunable`, `LocalRunner.set_parameter`,
   `SshRunner.set_parameter`). A controller's parameters live in one C struct,
   an A2L file describing it is written beside the manifest, and a change made
