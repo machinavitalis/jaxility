@@ -91,9 +91,10 @@ class TunableBuild:
     def struct_name(self) -> str:
         return f"{self.name}_params"
 
-    def runner(self) -> Any:
+    def runner(self, *, xcp: bool = False) -> Any:
         """The step server's runner: a :class:`~jaxility.hil.LocalRunner` for
-        a host build; for a Cortex-A build whose compiler runs from a local
+        a host build (with ``xcp``, its parameters set and read over XCP on
+        TCP by the A2L's address); for a Cortex-A build whose compiler runs from a local
         toolchain image (``JAXILITY_TOOLCHAIN_IMAGE``), a
         :class:`~jaxility.hil.ContainerRunner` in that image, whose ``where``
         says it is the container's and not the target's.
@@ -102,14 +103,24 @@ class TunableBuild:
         ------
         HILError
             A Cortex-A build with no image named: its server runs on the
-            board, which is not wired here.
+            board, which is not wired here. ``xcp`` for a build whose server
+            runs in a container: its loopback is reached from inside it only
+            (:func:`jaxility.xcp.session` runs the master there).
         """
         from .hil import ContainerRunner, LocalRunner
         from .targets import is_host
         from .toolchain_image import image_for
 
         if self.target is None or is_host(self.target):
-            return LocalRunner(self.server_path)
+            return LocalRunner(self.server_path, xcp_a2l=self.a2l_path if xcp else None)
+        if xcp:
+            from .errors import HILError
+
+            raise HILError(
+                f"over XCP a {self.target.name} step server in its container is "
+                "reached from inside that container only: jaxility.xcp.session runs "
+                "the master there"
+            )
         image = image_for(self.target.toolchain.name)
         if image is None:
             from .errors import HILError

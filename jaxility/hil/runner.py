@@ -103,6 +103,9 @@ class LocalRunner:
 
     executable: Path
     timeout_s: float = DEFAULT_TIMEOUT_S
+    xcp_a2l: Path | None = None
+    """The build's A2L: a parameter set while it runs then goes over XCP on
+    TCP, by the A2L's address, rather than the stdio channel's ``set``."""
     parameter_changes: list[ScheduledChange] = field(
         default_factory=list, compare=False, repr=False
     )
@@ -124,13 +127,19 @@ class LocalRunner:
         _schedule(self.parameter_changes, name, value, at_step)
 
     def open(self) -> StepConnection:
-        """Start the executable as a step server; see :class:`StepConnection`."""
+        """Start the executable as a step server; see :class:`StepConnection`
+        (over XCP for its parameters when :attr:`xcp_a2l` names the A2L)."""
         from .cosim import StepConnection
 
         exe = Path(self.executable)
         if not exe.exists():
             raise HILError(f"HIL executable not found: {exe}")
-        return StepConnection([str(exe)], label=self.label, timeout_s=self.timeout_s)
+        return StepConnection(
+            [str(exe)],
+            label=self.label,
+            timeout_s=self.timeout_s,
+            xcp_a2l=self.xcp_a2l,
+        )
 
     def run(self, *, n_steps: int, seed: int) -> str:
         _no_parameter_channel(self.parameter_changes, self.label)

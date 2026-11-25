@@ -287,6 +287,9 @@ the build's A2L (`jaxility.xcp.parameter_map(a2l)`: each parameter at its
 offset, the outputs from `0x10000`). `XcpMaster("127.0.0.1", port)` connects,
 reads and writes a parameter by address (`read_doubles`, `write_doubles`)
 and samples the outputs after each step (`start_daq`, `read_dto`).
+`build.runner(xcp=True)` gives `run_with_plant` a runner whose
+`set_parameter(..., at_step=)` changes go over XCP (a host build's; the
+record's `parameter_changes[i].transport` says so).
 `jaxility.xcp.session(build, inputs, change=("ki", 120, (3.0,)))` runs a
 scripted session beside the stdio channel and records both channels'
 answers, on the host or, for a Pi 5 build, in the toolchain image's

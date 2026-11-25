@@ -622,7 +622,10 @@ only, one master at a time, and its A2L carries no `IF_DATA XCP` (the port is
 the server's to say). The slave is the SIL/HIL step server's, not part of the
 deployable runtime: a board's XCP on its network has not been run. Proved on
 the host's server and on the Pi 5's in the toolchain image's container, its
-master in the image's Python over the container's loopback.
+master in the image's Python over the container's loopback. A run against a
+plant (`run_with_plant`) takes its changes over XCP on a host build only: a
+container's loopback is reached from inside it (the image runs with no
+network), so a Pi 5 build's is the scripted `jaxility.xcp.session`.
 
 ### Plant in a separate process: host-tested
 

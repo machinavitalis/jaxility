@@ -642,7 +642,10 @@ and unknown fields are an error.
   `get`, each DAQ sample the step's own reply (bit for bit), and `ki`
   downloaded by address at a step gives the run a `set` at that step gives;
   a write outside the struct, an address out of range and a command left out
-  are refused with XCP's codes. On the host's step server, and on the Pi 5's
+  are refused with XCP's codes. `build.runner(xcp=True)` makes a run against
+  the plant process take its scheduled gain changes over XCP: the run is the
+  stdio channel's to the bit, and `ParameterChange.transport` says which
+  carried it. On the host's step server, and on the Pi 5's
   in the toolchain image's container, the master run by the image's own
   Python over the container's loopback (no network). Evidence:
   `test/unit/test_xcp.py` (the container's: slow tier).

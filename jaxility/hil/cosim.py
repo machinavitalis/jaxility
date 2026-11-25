@@ -62,12 +62,30 @@ class StepConnection:
     ``step <u...>`` -> ``ok <y...> <ns>``; ``set <name> <v...>`` -> ``ok``;
     ``get <name>`` -> ``ok <v...>``; ``ping`` -> ``ok``; ``quit`` ->
     ``bye <peak_rss_kib>``.
+
+    With ``xcp_a2l`` (the build's A2L) the server is started with
+    ``--xcp-tcp 0`` and :meth:`set_parameter` / :meth:`get_parameter` go over
+    XCP on TCP instead, a download or an upload by the A2L's address
+    (:mod:`jaxility.xcp`); steps stay on the stdio channel.
     """
 
-    def __init__(self, argv: list[str], *, label: str, timeout_s: float) -> None:
+    def __init__(
+        self,
+        argv: list[str],
+        *,
+        label: str,
+        timeout_s: float,
+        xcp_a2l: Path | None = None,
+    ) -> None:
         self.label = label
         self.timeout_s = timeout_s
         self.peak_rss_kib: int | None = None
+        self.transport = "the step server's stdio"
+        """How a parameter reaches the server."""
+        self._xcp: Any = None
+        self._xcp_map: dict[str, tuple[int, int, str]] = {}
+        if xcp_a2l is not None:
+            argv = [*argv, "--xcp-tcp", "0"]
         self._started_ns = time.perf_counter_ns()
         try:
             self._proc = subprocess.Popen(
@@ -80,6 +98,29 @@ class StepConnection:
         except OSError as exc:
             raise HILError(f"{label}: cannot start the step server: {exc}") from exc
         self._buffer = b""
+        if xcp_a2l is not None:
+            self._open_xcp(Path(xcp_a2l))
+
+    def _open_xcp(self, a2l: Path) -> None:
+        """Read the port the server says on stderr, connect XCP's master."""
+        from ..xcp import TRANSPORT, XcpMaster, parameter_map
+
+        assert self._proc.stderr is not None
+        ready, _, _ = select.select([self._proc.stderr], [], [], self.timeout_s)
+        said = self._proc.stderr.readline().decode().split() if ready else []
+        if said[:1] != ["xcp"] or len(said) < 2:
+            self.close()
+            raise HILError(f"{self.label}: the step server did not listen for XCP")
+        self._xcp = XcpMaster("127.0.0.1", int(said[1]), timeout_s=self.timeout_s)
+        self._xcp.connect()
+        self._xcp_map = parameter_map(a2l.read_text())
+        self.transport = TRANSPORT
+
+    def _address(self, name: str) -> tuple[int, int]:
+        entry = self._xcp_map.get(name)
+        if entry is None or entry[2] != "characteristic":
+            raise HILError(f"{self.label}: no parameter {name!r} in the build's A2L")
+        return entry[0], entry[1]
 
     def _send(self, line: str) -> None:
         assert self._proc.stdin is not None
@@ -143,13 +184,29 @@ class StepConnection:
         return time.perf_counter_ns() - self._started_ns
 
     def set_parameter(self, name: str, value: Sequence[float]) -> None:
+        if self._xcp is not None:
+            address, count = self._address(name)
+            if len(value) != count:
+                raise HILError(f"{self.label}: {name} takes {count} values")
+            self._xcp.write_doubles(address, [float(v) for v in value])
+            return
         self._ask(f"set {name} " + " ".join(repr(float(v)) for v in value))
 
     def get_parameter(self, name: str) -> tuple[float, ...]:
+        if self._xcp is not None:
+            address, count = self._address(name)
+            return tuple(self._xcp.read_doubles(address, count))
         return tuple(float(w) for w in self._ask(f"get {name}"))
 
     def close(self) -> None:
         """Ask the server to quit (recording its peak memory), then reap it."""
+        if self._xcp is not None:
+            try:
+                self._xcp.disconnect()
+            except Exception:  # noqa: BLE001 - the session is ending either way
+                pass
+            self._xcp.close()
+            self._xcp = None
         if self._proc.poll() is None:
             try:
                 self._send("quit")
@@ -198,6 +255,9 @@ class ParameterChange:
     name: str
     value: tuple[float, ...]
     previous: tuple[float, ...]
+    transport: str = "the step server's stdio"
+    """How the change reached the server: its stdio channel's ``set``, or
+    an XCP download by address (:data:`jaxility.xcp.TRANSPORT`)."""
 
 
 @dataclass(frozen=True)
@@ -561,7 +621,15 @@ def run_with_plant(
             for change in [c for c in pending if c[0] == k]:
                 previous = conn.get_parameter(change[1])
                 conn.set_parameter(change[1], change[2])
-                applied.append(ParameterChange(k, change[1], change[2], previous))
+                applied.append(
+                    ParameterChange(
+                        k,
+                        change[1],
+                        change[2],
+                        previous,
+                        getattr(conn, "transport", "the step server's stdio"),
+                    )
+                )
             seen = dict(plant_out)
             for name, source in sources.items():
                 seen[name] = np.atleast_1d(np.asarray(source(t), dtype=np.float64))

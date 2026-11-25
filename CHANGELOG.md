@@ -171,7 +171,9 @@ live in commits, not here.
   sampled at each step, addressed by the build's A2L (each parameter a
   `CHARACTERISTIC` at its offset, each output, state element and input a
   `MEASUREMENT`); jaxility's master drives it, on the host or in the
-  toolchain image's container.
+  toolchain image's container. `TunableBuild.runner(xcp=True)`
+  (`LocalRunner.xcp_a2l`) makes `run_with_plant` set and read the gains over
+  XCP, and `ParameterChange.transport` says which channel carried a change.
 - **Live tuning** (`jaxility.build_tunable`, `LocalRunner.set_parameter`,
   `SshRunner.set_parameter`). A controller's parameters live in one C struct,
   an A2L file describing it is written beside the manifest, and a change made

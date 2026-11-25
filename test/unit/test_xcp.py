@@ -138,6 +138,42 @@ def test_the_slave_refuses_what_it_does_not_do(host_pi) -> None:
         server.wait(timeout=30)
 
 
+def test_a_run_against_its_plant_takes_a_gain_over_xcp_as_over_stdio(host_pi) -> None:
+    """``runner(xcp=True)``: the run against the plant process changes ki at
+    its step by an XCP download, and the run is the one the stdio channel's
+    ``set`` gives; the record says which transport carried the change."""
+    import sys as _sys
+
+    _sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent))
+    from cosim_plants import dc_motor_plant
+
+    from jaxility.hil import PlantProcess, run_with_plant
+    from jaxility.xcp import TRANSPORT
+
+    runs = {}
+    for xcp in (True, False):
+        runner = host_pi.runner(xcp=xcp)
+        runner.set_parameter("ki", 3.0, at_step=AT)
+        with PlantProcess(dc_motor_plant) as plant:
+            runs[xcp] = run_with_plant(
+                runner,
+                plant,
+                n_steps=N // 2 + AT // 2,
+                dt=DT,
+                inputs=host_pi.input_names,
+                outputs=host_pi.output_names,
+                sources={"reference": lambda t: 50.0},
+            )
+    over_xcp, over_stdio = runs[True], runs[False]
+    np.testing.assert_array_equal(
+        over_xcp.signals["voltage"], over_stdio.signals["voltage"]
+    )
+    (change,) = over_xcp.parameter_changes
+    assert change.transport == TRANSPORT and change.previous == (2.0,)
+    assert change.value == (3.0,) and change.step == AT
+    assert over_stdio.parameter_changes[0].transport == "the step server's stdio"
+
+
 def test_the_stdio_channel_alone_is_unchanged(host_pi) -> None:
     """Without --xcp-tcp the server is the step server it was."""
     from jaxility.hil import LocalRunner
