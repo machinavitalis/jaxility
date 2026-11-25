@@ -2233,6 +2233,9 @@ def export_fmu(
     folder, suffix = _platform()
     host = _host_tuple() if three else folder
     wanted = _tuples(platforms, host) if three else _platforms(platforms, folder)
+    # Every other platform's compiler before anything is built or written: a
+    # missing one is refused by name first.
+    resolved = [(other, _platform_compiler(other)) for other in wanted[1:]]
     build = _step_build(source, out, input_shapes, name, (step_s, period_s, method))
     step = build.source
     if step is None:
@@ -2290,9 +2293,6 @@ def export_fmu(
     version = _host_compiler_version(build.target)
     from .toolchain_image import manifest_entries
 
-    # Every platform's compiler before any compile: a missing one is refused
-    # by name before anything is built.
-    resolved = [(other, _platform_compiler(other)) for other in wanted[1:]]
     binary = _compile(compiler, compiled, ctl.name, suffix, timeout_s)
     listed = sorted(rel for rel in compiled if rel.endswith(".c")) if sources else []
     host_member = f"binaries/{host}/{ctl.name}{suffix}"

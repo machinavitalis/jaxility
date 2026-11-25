@@ -290,6 +290,25 @@ def test_x86_64_linux_without_its_compiler_is_refused_by_name(
         )
 
 
+@pytest.mark.skipif(
+    shutil.which("x86_64-linux-gnu-gcc") is not None,
+    reason="an x86_64 Linux compiler is on PATH",
+)
+def test_a_platform_with_no_compiler_is_refused_before_the_step_is_built(
+    tmp_path: Path,
+) -> None:
+    """From a step (not a build), the export would build it first: a platform
+    with no compiler here is refused before that, and nothing is written."""
+    with pytest.raises(ToolchainError, match="x86_64-linux-gnu-gcc"):
+        export_fmu(
+            _speed_step(),
+            tmp_path / "x",
+            fmi_version="3.0",
+            platforms=("x86_64-linux",),
+        )
+    assert not (tmp_path / "x").exists()
+
+
 def test_an_fmi_version_jaxility_does_not_write_is_refused(
     speed, tmp_path: Path
 ) -> None:
