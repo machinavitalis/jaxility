@@ -264,8 +264,9 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   (`export_fmu(..., platforms=("aarch64-linux",))`, `FmuExport.platforms`,
   `run_fmu_in_image`, `platform_parity`). The same generated C compiled with
   the pinned aarch64 Linux compiler in the toolchain image, under
-  `binaries/aarch64-linux/`, the manifest naming the compiler and the image;
-  FMPy validates the FMU. Stepped in the image's linux/arm64 container by an
+  `binaries/linux64/` (FMI 2.0's folder for 64-bit Linux, where FMPy on
+  aarch64 Linux loads it; FMPy lists the FMU as runnable there), the manifest
+  naming the compiler and the image; FMPy validates the FMU. Stepped in the image's linux/arm64 container by an
   FMI 2.0 master in C (not on a board): the DC motor's speed PI, over its
   600-step closed loop's inputs, matches the build's own step exactly (within
   the host `float64` row, as the host binary); the mass-spring-damper plant's

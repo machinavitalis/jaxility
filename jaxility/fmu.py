@@ -52,9 +52,12 @@ do is in ``KNOWN_GAPS.md`` ("FMU export").
 ``platforms=`` adds binaries for other platforms to the same FMU, the same C
 compiled with a compiler for each: ``aarch64-linux`` with the pinned aarch64
 Linux compiler (the Pi 5's), in the toolchain image when it is not on
-``PATH`` (``JAXILITY_TOOLCHAIN_IMAGE``), under ``binaries/aarch64-linux/``
-(FMI 2.0 names no aarch64 platform: FMI 3.0's tuple); ``linux64`` with an
-x86_64 Linux compiler (``x86_64-linux-gnu-gcc``) on ``PATH``.
+``PATH`` (``JAXILITY_TOOLCHAIN_IMAGE``); ``linux64`` with an x86_64 Linux
+compiler (``x86_64-linux-gnu-gcc``) on ``PATH``. Either sits under
+``binaries/linux64/``: FMI 2.0 names 64-bit Linux ``linux64`` whatever its
+instruction set, and an FMI 2.0 master on aarch64 Linux (FMPy's) loads its
+binary from there, so an FMU carries one of the two, not both
+(:data:`FOLDERS`).
 :func:`run_fmu_in_image` steps an ``aarch64-linux`` binary in the image's
 container through a small FMI 2.0 master in C, and :func:`platform_parity`
 holds a plant's to the engine's run as the export holds the host's.
@@ -187,9 +190,10 @@ class FmuBinary:
     """One platform's binary inside an FMU."""
 
     platform: str
-    """FMI's folder name: ``darwin64``, ``linux64`` or ``aarch64-linux``."""
+    """``darwin64``, ``linux64`` (x86_64) or ``aarch64-linux``."""
     member: str
-    """``binaries/<platform>/<name>.<ext>``."""
+    """``binaries/<folder>/<name>.<ext>``, the folder FMI 2.0 gives the
+    platform (:data:`FOLDERS`)."""
     binary_hash: str
     """BLAKE3 hex of the binary."""
     compiler: str
@@ -200,6 +204,12 @@ class FmuBinary:
 
 PLATFORMS = ("darwin64", "linux64", "aarch64-linux")
 """The platforms an FMU from jaxility carries binaries for."""
+
+FOLDERS = {"darwin64": "darwin64", "linux64": "linux64", "aarch64-linux": "linux64"}
+"""The folder under ``binaries/`` FMI 2.0 gives each platform's binary. FMI 2.0
+names 64-bit Linux ``linux64`` whatever the instruction set, and an FMI 2.0
+master on aarch64 Linux (FMPy's) loads its binary from ``binaries/linux64``;
+so x86_64 and aarch64 Linux share one folder, and an FMU carries one of them."""
 
 _LINUX64_CC = "x86_64-linux-gnu-gcc"
 
@@ -1252,7 +1262,8 @@ def _platform_compiler(platform: str) -> tuple[str, str | None, str, str]:
 
 
 def _platforms(asked: Sequence[str] | None, host: str) -> list[str]:
-    """The host's platform first, then the others asked, each once."""
+    """The host's platform first, then the others asked, each once; two that
+    FMI 2.0 puts in one folder are refused."""
     out = [host]
     for p in asked or ():
         if p not in PLATFORMS:
@@ -1260,8 +1271,16 @@ def _platforms(asked: Sequence[str] | None, host: str) -> list[str]:
                 f"an FMU from jaxility carries binaries for {', '.join(PLATFORMS)}; "
                 f"{p!r} is not one of them"
             )
-        if p not in out:
-            out.append(p)
+        if p in out:
+            continue
+        taken = next((q for q in out if FOLDERS[q] == FOLDERS[p]), None)
+        if taken is not None:
+            raise TargetError(
+                f"FMI 2.0 has one folder for 64-bit Linux, binaries/"
+                f"{FOLDERS[p]}, whatever the instruction set: {taken!r} has it, "
+                f"so this FMU cannot also carry {p!r}"
+            )
+        out.append(p)
     return out
 
 
@@ -1342,7 +1361,10 @@ def export_fmu(
         Other platforms to carry a binary for, beside the host's (always
         built): ``"aarch64-linux"`` (the pinned aarch64 Linux compiler, in the
         toolchain image when it is not on ``PATH``) or ``"linux64"`` (an
-        x86_64 Linux compiler on ``PATH``). Any other is refused by name.
+        x86_64 Linux compiler on ``PATH``), either under ``binaries/linux64``
+        (FMI 2.0's one 64-bit Linux folder: one of the two, and neither on a
+        Linux build host, whose own binary is there). Any other is refused by
+        name.
 
     Returns
     -------
@@ -1447,7 +1469,7 @@ def export_fmu(
 
         cc, image, cc_version, where = _platform_compiler(other)
         blob = _compile(cc, compiled, ctl.name, ".so", timeout_s, image=image)
-        member = f"binaries/{other}/{ctl.name}.so"
+        member = f"binaries/{FOLDERS[other]}/{ctl.name}.so"
         members[member] = blob
         binaries.append(
             FmuBinary(
@@ -1672,7 +1694,8 @@ def run_fmu_in_image(
     """Step an FMU's ``platform`` binary in the toolchain image's container.
 
     A small FMI 2.0 co-simulation master (C, compiled there with the pinned
-    aarch64 compiler) loads ``binaries/<platform>/<id>.so``, and for each row
+    aarch64 compiler) loads ``binaries/linux64/<id>.so``, where an FMI 2.0
+    master on aarch64 Linux looks (:data:`FOLDERS`), and for each row
     of ``inputs`` (``(steps, n_inputs)``: the FMU's Real inputs in their
     order) sets the inputs, reads every Real output and does one
     communication step of ``step_s`` (default the FMU's ``stepSize``); no
@@ -1709,7 +1732,7 @@ def run_fmu_in_image(
     rows = rows.reshape(rows.shape[0], -1) if rows.ndim else rows.reshape(1, 1)
     with zipfile.ZipFile(fmu) as z:
         ident, guid, vr_in, vr_out, default_step = _description(z)
-        member = f"binaries/{platform}/{ident}.so"
+        member = f"binaries/{FOLDERS[platform]}/{ident}.so"
         if member not in z.namelist():
             raise TargetError(f"{fmu} has no {member}")
         blob = z.read(member)
@@ -1831,6 +1854,7 @@ def platform_parity(
 
 
 __all__ = [
+    "FOLDERS",
     "PLATFORMS",
     "FmuBinary",
     "FmuExport",

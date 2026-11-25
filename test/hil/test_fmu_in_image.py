@@ -6,16 +6,19 @@
 :func:`jaxility.fmu.export_fmu` built for the build host only. With
 ``platforms=("aarch64-linux",)`` it also compiles the same generated C with
 the pinned aarch64 compiler, in the toolchain image when the compiler is not
-on ``PATH``, so one FMU carries a ``binaries/aarch64-linux/<name>.so`` beside
-the host's binary. :func:`jaxility.fmu.run_fmu_in_image` steps that binary in
-the image's container through a small FMI 2.0 master written in C, and each
-is held to the parity the host's binary is: a controller step-locked against
-the build's own step, a plant against the engine's run within the export's
-bound. A platform jaxility does not build for is refused by name, and one with
-no compiler on this machine says which it needs.
+on ``PATH``, so one FMU carries a ``binaries/linux64/<name>.so`` beside the
+host's binary: FMI 2.0's folder for 64-bit Linux, whatever its instruction
+set, where an FMI 2.0 master on aarch64 Linux (FMPy's) loads it.
+:func:`jaxility.fmu.run_fmu_in_image` steps that binary in the image's
+container through a small FMI 2.0 master written in C, and each is held to the
+parity the host's binary is: a controller step-locked against the build's own
+step, a plant against the engine's run within the export's bound. A platform
+jaxility does not build for is refused by name, and one with no compiler on
+this machine says which it needs.
 
-Skips without Docker and the local ``jaxility-cross-aarch64`` image, or with
-the Pi 5's compiler on ``PATH`` (the image is not used then).
+Skips without Docker and the local ``jaxility-cross-aarch64`` image, with
+the Pi 5's compiler on ``PATH`` (the image is not used then), or on a Linux
+build host (its own binary has FMI 2.0's one 64-bit Linux folder).
 """
 
 from __future__ import annotations
@@ -70,10 +73,11 @@ pytestmark = [
     pytest.mark.skipif(
         shutil.which("aarch64-none-linux-gnu-gcc") is not None
         or not _have_image(_IMAGE)
-        or shutil.which("cc") is None,
+        or shutil.which("cc") is None
+        or HOST == "linux64",
         reason=(
             f"needs the local {_IMAGE!r} image with the Pi 5's compiler not on "
-            "PATH, and a host cc"
+            "PATH, a host cc, and a build host that is not Linux"
         ),
     ),
 ]
@@ -162,8 +166,8 @@ def test_one_fmu_carries_the_hosts_binary_and_an_aarch64_linux_one(built) -> Non
     each listed with its compiler and where it was built."""
     fmu = built.fmu
     assert fmu.members == (
-        "binaries/aarch64-linux/speed_pi.so",
         f"binaries/{HOST}/speed_pi{'.dylib' if HOST == 'darwin64' else '.so'}",
+        "binaries/linux64/speed_pi.so",
         "modelDescription.xml",
     )
     assert [b.platform for b in fmu.platforms] == [HOST, "aarch64-linux"]
@@ -178,6 +182,22 @@ def test_one_fmu_carries_the_hosts_binary_and_an_aarch64_linux_one(built) -> Non
     from fmpy.validation import validate_fmu
 
     assert validate_fmu(str(fmu.path)) == []
+
+
+def test_an_fmi_2_master_on_aarch64_linux_finds_the_binary_where_it_looks(
+    built,
+) -> None:
+    """FMI 2.0 names 64-bit Linux ``linux64`` whatever its instruction set,
+    and FMPy on aarch64 Linux (its platform ``linux64`` there) loads an FMI 2.0
+    binary from ``binaries/linux64``: the aarch64 binary is there, and FMPy
+    lists the FMU as runnable on 64-bit Linux beside this host."""
+    from fmpy import supported_platforms
+
+    arm = built.fmu.platforms[1]
+    assert arm.platform == "aarch64-linux"
+    assert arm.member == "binaries/linux64/speed_pi.so"
+    assert set(supported_platforms(str(built.fmu.path))) == {HOST, "linux64"}
+    assert [b.member for b in built.plant.platforms][1] == "binaries/linux64/msd.so"
 
 
 def test_the_aarch64_binary_runs_in_its_container_step_locked_to_the_build(

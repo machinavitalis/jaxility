@@ -572,9 +572,12 @@ image's linux/arm64 container through jaxility's own FMI 2.0 master in C (not
 FMPy, not a board). The `linux64` binary has not been built: this machine has
 no x86_64 Linux compiler (the toolchain image builds for aarch64 only, and
 nothing is downloaded), so a `linux64` FMU from jaxility is untested. FMI 2.0
-names no aarch64 platform: the binary sits under FMI 3.0's
-`binaries/aarch64-linux/`, where FMPy on an aarch64 Linux host does not look
-(it reads `binaries/linux64/`; pass its `libraryPath`). It takes `build_function` builds of a
+names 64-bit Linux `linux64` whatever its instruction set, and an FMI 2.0
+master on aarch64 Linux (FMPy's) loads its binary from `binaries/linux64/`,
+so the aarch64 binary sits there: an FMU carries an x86_64 or an aarch64
+Linux binary, not both (asking for both is refused by name, and a Linux
+build host's own binary already has the folder, so it adds neither), and an
+x86_64 Linux master finds an aarch64 binary there and cannot load it. It takes `build_function` builds of a
 `discrete_step` or an `integrated_step` (Real scalars and vectors; a
 fixed-point or an OCP controller is not exported). The
 communication step is a whole number of the step's period (the inputs held

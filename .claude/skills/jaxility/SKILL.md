@@ -193,7 +193,9 @@ does not hold the plant within `tolerance` plus `rel_tolerance` of each
 output's peak (`1e-6` each by default) is refused naming one that does. Each port's unit comes from the model.
 `platforms=("aarch64-linux",)` adds a binary for aarch64 Linux beside the
 host's (the pinned aarch64 compiler, in the toolchain image when it is not on
-`PATH`), under `binaries/aarch64-linux/`; `fmu.platforms` lists each binary
+`PATH`), under `binaries/linux64/` (FMI 2.0's folder for 64-bit Linux on
+any instruction set, where FMPy on aarch64 Linux loads it; so not beside a
+`"linux64"` x86_64 one); `fmu.platforms` lists each binary
 with its compiler and where it was built. `jaxility.fmu.run_fmu_in_image(path,
 inputs)` steps that binary in the image's container (set the inputs, read the
 outputs, `doStep`, each row), and `platform_parity(fmu, "aarch64-linux")`

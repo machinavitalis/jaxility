@@ -75,8 +75,10 @@ live in commits, not here.
   `jaxility.fmu.run_fmu_in_image`, `platform_parity`). One FMU carries a
   binary per platform, the same C compiled with each platform's compiler:
   `aarch64-linux` with the pinned aarch64 Linux compiler, in the toolchain
-  image when it is not on `PATH`; `linux64` with `x86_64-linux-gnu-gcc`. An
-  aarch64 Linux binary runs in the image's container through an FMI 2.0
+  image when it is not on `PATH`; `linux64` with `x86_64-linux-gnu-gcc`.
+  Either goes under `binaries/linux64/` (`jaxility.fmu.FOLDERS`), FMI 2.0's
+  one 64-bit Linux folder, where an FMI 2.0 master on aarch64 Linux loads it.
+  An aarch64 Linux binary runs in the image's container through an FMI 2.0
   master in C, a plant's held to the engine's run by the export's bound.
 - **A continuous plant as an FMU** (`export_fmu(plant, step_s=,
   method=)`, `jaxility.lowering.integrated_step`, `IntegratedStep`,

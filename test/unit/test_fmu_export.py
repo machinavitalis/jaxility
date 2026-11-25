@@ -428,3 +428,16 @@ def test_fmu_refuses_a_build_for_another_target_and_a_used_directory(
     other = dataclasses.replace(speed.build, target=PI5)
     with pytest.raises(TargetError, match="target='host'"):
         export_fmu(other, tmp_path / "pi5")
+
+
+def test_two_binaries_for_64_bit_linux_are_refused_by_name(
+    speed, tmp_path: Path
+) -> None:
+    """FMI 2.0 has one folder for 64-bit Linux, ``binaries/linux64``, for any
+    instruction set: an FMU cannot carry both an x86_64 and an aarch64 Linux
+    binary, and asking for both is refused before anything is compiled."""
+    with pytest.raises(TargetError, match="binaries/linux64"):
+        export_fmu(
+            speed.build, tmp_path / "both", platforms=("linux64", "aarch64-linux")
+        )
+    assert not (tmp_path / "both").exists() or not any((tmp_path / "both").iterdir())
