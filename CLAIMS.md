@@ -623,6 +623,15 @@ and unknown fields are an error.
   stated cycle takes effect in the next output, is recorded in the run, and
   leaves the artifact hash as the manifest states. Evidence:
   `test/unit/test_live_tuning.py`.
+- **An agent drives build, verify, bench and HIL over MCP**
+  (`jaxility mcp serve`, `jaxility.mcp.server.build_server`). FastMCP's own
+  client lists the five tools and calls them: `verify` answers as the
+  command line (the same report), a refusal is the command line's with its
+  exit code (a tampered manifest 40, a robot not in the zoo 2, the Pi 5's HIL
+  with neither board nor image 60), `hil` and `bench` run a build's
+  directory (the DC motor's PI, its parity passed), and the cartpole built
+  through `build` is verified through `verify`. Evidence:
+  `test/unit/test_mcp_tools.py`.
 - **Live tuning over XCP on TCP** (`--xcp-tcp`, `jaxility.xcp.XcpMaster`,
   `session`, `parameter_map`). The step server is also an ASAM XCP slave
   for the subset a calibration tool needs (CONNECT, GET_STATUS, SET_MTA,

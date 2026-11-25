@@ -160,6 +160,10 @@ live in commits, not here.
 - **`jaxility hil cartpole --target host|pi5`** runs step-locked HIL parity
   and prints the `HILReport`; the host reference is a library call,
   `jaxility.hil.ocp_closed_loop_reference`.
+- **MCP tools for build, verify, bench and HIL** (`jaxility mcp serve`,
+  `jaxility.mcp.server.build`, `verify`, `bench`, `hil`). Each is the
+  command line of its name, run in a process of its own: its JSON result,
+  its exit code, and its reason when it refuses.
 - **Live tuning over XCP on TCP** (`<server> --xcp-tcp <port>`,
   `jaxility.xcp.XcpMaster`, `jaxility.xcp.session`, `parameter_map`). A
   tunable build's step server is also an XCP slave on 127.0.0.1: connect,

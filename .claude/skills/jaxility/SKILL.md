@@ -294,9 +294,17 @@ container.
 
 ### MCP tools (when running under MCP)
 
-The `jaxility.mcp` server (`jaxility mcp serve`) exposes one tool today,
-`ping`. Build, verify, bench and HIL are reached through the command line and
-the Python API above; do not call MCP tools for them.
+The `jaxility.mcp` server (`jaxility mcp serve`, stdio) exposes `ping` and
+four tools that are the command line of the same name: `build(robot,
+target="host", template=None, work_dir=None, project=None)`,
+`verify(manifest, artifact=None, expected_hash=None)`, `bench(robot,
+target="host", cycles=1000, warmup=100, seed=0)` and `hil(robot,
+target="host", steps=40, seed=0)` (`robot` a zoo name, or a build's
+directory for `bench` and `hil`). Each runs the command line in a process of
+its own and answers `{"ok", "exit_code", "result", "notes", "reason"}`:
+`result` is the command line's JSON, and a refusal is its reason with its
+exit code (2, 10, 20, 30, 40, 50, 60, 70 as above). The Pi 5's environment
+(`JAXILITY_TOOLCHAIN_IMAGE`, `JAXILITY_HIL_SSH_HOST`) is the server's.
 
 ## Three-package chain
 

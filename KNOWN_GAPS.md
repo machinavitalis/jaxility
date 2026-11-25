@@ -522,11 +522,15 @@ comparison names the first half of the state (rounded up) positions, the rest
 velocities, under the `cortex-a76` × `float64` rows; a fixed law's state and
 outputs are compared under that family's `joint_position` row.
 
-### MCP server: `ping` only
+### MCP server: the command line's four, not the Python API
 
-`jaxility mcp serve` starts a FastMCP server with one tool, `ping`. The build,
-verify, bench, HIL and targets operations are command-line and Python calls;
-no MCP tool wraps them yet.
+`jaxility mcp serve` starts a FastMCP server (stdio) with `ping`, `build`,
+`verify`, `bench` and `hil`, each running the command line of its name in a
+process of its own and answering with its JSON and exit code. `targets`,
+`coverage`, `build-urdf` and the Python API (`build_function`,
+`build_tunable`, `export_fmu`, `jaxility.xcp`, `run_with_plant`) have no
+tool; a tool's environment is the server's (an agent cannot set it per
+call), and a call runs to the end or for an hour, with no progress reported.
 
 ### Self-contained project: host libraries not rebuilt
 
