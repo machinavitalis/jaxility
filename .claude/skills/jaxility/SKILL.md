@@ -201,6 +201,12 @@ inputs)` steps that binary in the image's container (set the inputs, read the
 outputs, `doStep`, each row), and `platform_parity(fmu, "aarch64-linux")`
 holds a plant's to the engine's run as the export held the host's.
 `"linux64"` needs `x86_64-linux-gnu-gcc` on `PATH`.
+`fmi_version="3.0"` writes an FMI 3.0 co-simulation FMU instead (FMI 2.0 is
+the default): each binary under its platform tuple (`"aarch64-linux"`,
+`"x86_64-linux"`, the host's `"aarch64-darwin"`; `jaxility.fmu.TUPLES`), so
+one FMU carries both Linux binaries; FMI 2.0's names (`"linux64"`) are refused
+there. `jaxility.fmu.run_fmu(path, inputs)` steps the host's binary through
+jaxility's own FMI master in C, either version.
 
 For a host build, `jaxility.testing.validate_translation(bundle, f, cf,
 source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`

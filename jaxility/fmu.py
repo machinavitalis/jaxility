@@ -61,6 +61,18 @@ binary from there, so an FMU carries one of the two, not both
 :func:`run_fmu_in_image` steps an ``aarch64-linux`` binary in the image's
 container through a small FMI 2.0 master in C, and :func:`platform_parity`
 holds a plant's to the engine's run as the export holds the host's.
+
+``fmi_version="3.0"`` writes the same binary behind the FMI 3.0 co-simulation
+functions (every one exported; those of the interfaces it does not have
+refuse, saying why), the description to FMI 3.0's schema (``Float64``
+variables with 2.0's value references, an instantiation token, the
+independent ``time`` after them), and each binary under its platform tuple
+(:data:`TUPLES`): ``binaries/aarch64-darwin/``, ``binaries/aarch64-linux/``,
+``binaries/x86_64-linux/``. A tuple names the instruction set, so one FMI 3.0
+FMU carries both 64-bit Linux binaries. FMI 2.0 stays the default, its bytes
+unchanged, because more tools read it. :func:`run_fmu` steps the host's binary
+through jaxility's own FMI master in C (2.0's or 3.0's, as the FMU is), and
+:func:`run_fmu_in_image` the aarch64 Linux one in the image's container.
 """
 
 from __future__ import annotations
@@ -86,7 +98,11 @@ import numpy as np
 from .errors import EquivalenceError, TargetError, ToolchainError
 
 FMI_VERSION = "2.0"
+"""The FMI version :func:`export_fmu` writes by default."""
+FMI_VERSIONS = ("2.0", "3.0")
+"""The FMI versions :func:`export_fmu` writes (``fmi_version=``)."""
 WRAPPER_C = "fmi2_wrapper.c"
+WRAPPER3_C = "fmi3_wrapper.c"
 _ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 """Every member's timestamp, so the same build gives the same FMU bytes."""
 
@@ -183,6 +199,9 @@ class FmuExport:
     """For a continuous plant: its integration against the engine's run."""
     platforms: tuple[FmuBinary, ...] = ()
     """Each binary the FMU carries, the host's first."""
+    fmi_version: str = FMI_VERSION
+    """``"2.0"`` or ``"3.0"``: the description's schema and the functions the
+    binary exports."""
 
 
 @dataclass(frozen=True)
@@ -190,10 +209,11 @@ class FmuBinary:
     """One platform's binary inside an FMU."""
 
     platform: str
-    """``darwin64``, ``linux64`` (x86_64) or ``aarch64-linux``."""
+    """FMI 2.0: ``darwin64``, ``linux64`` (x86_64) or ``aarch64-linux``.
+    FMI 3.0: its platform tuple (:data:`TUPLES`)."""
     member: str
-    """``binaries/<folder>/<name>.<ext>``, the folder FMI 2.0 gives the
-    platform (:data:`FOLDERS`)."""
+    """``binaries/<folder>/<name>.<ext>``: FMI 2.0's folder for the platform
+    (:data:`FOLDERS`), or FMI 3.0's, the platform tuple itself."""
     binary_hash: str
     """BLAKE3 hex of the binary."""
     compiler: str
@@ -211,7 +231,32 @@ names 64-bit Linux ``linux64`` whatever the instruction set, and an FMI 2.0
 master on aarch64 Linux (FMPy's) loads its binary from ``binaries/linux64``;
 so x86_64 and aarch64 Linux share one folder, and an FMU carries one of them."""
 
+TUPLES = ("aarch64-darwin", "x86_64-darwin", "aarch64-linux", "x86_64-linux")
+"""The FMI 3.0 platform tuples an FMU from jaxility carries binaries for, each
+under ``binaries/<tuple>/``: unlike FMI 2.0's ``linux64``, a tuple names the
+instruction set, so one FMI 3.0 FMU carries both 64-bit Linux binaries."""
+
 _LINUX64_CC = "x86_64-linux-gnu-gcc"
+_MACHINES = {
+    "arm64": "aarch64",
+    "aarch64": "aarch64",
+    "x86_64": "x86_64",
+    "AMD64": "x86_64",
+}
+
+
+def _host_tuple() -> str:
+    """This host's FMI 3.0 platform tuple."""
+    import platform as _machine
+
+    folder, _ = _platform()
+    arch = _MACHINES.get(_machine.machine())
+    if arch is None:
+        raise TargetError(
+            f"an FMI 3.0 FMU names its binary's instruction set, and "
+            f"{_machine.machine()!r} is not one jaxility builds for (aarch64, x86_64)"
+        )
+    return f"{arch}-{'darwin' if folder == 'darwin64' else 'linux'}"
 
 
 def _platform() -> tuple[str, str]:
@@ -641,12 +686,20 @@ def _integration(step: Any) -> str | None:
     )
 
 
-def _guid(ctl: Any, variables: Sequence[FmuVariable], step: Any = None) -> str:
+def _guid(
+    ctl: Any,
+    variables: Sequence[FmuVariable],
+    step: Any = None,
+    fmi_version: str = FMI_VERSION,
+) -> str:
     """A GUID from what the binary computes and its interface: the same build
-    gives the same GUID, a changed one (or another jaxility) a new GUID."""
+    gives the same GUID, a changed one (or another jaxility) a new GUID. FMI
+    3.0's instantiation token is made the same way, its version in it."""
     from . import __version__
 
     digest = blake3.blake3(__version__.encode())
+    if fmi_version != FMI_VERSION:
+        digest.update(f"fmi {fmi_version}".encode())
     digest.update(ctl.c_source)
     digest.update(repr((ctl.period_s, ctl.initial_state)).encode())
     if _integration(step) is not None:
@@ -729,14 +782,23 @@ def _model_description(
     return "\n".join(lines) + "\n"
 
 
-def _wrapper_source(ctl: Any, variables: Sequence[FmuVariable], guid: str) -> str:
-    """The FMI 2.0 co-simulation functions over ``<name>_init`` / ``_step``."""
-    from .firmware import _banner
+def _step_call(ctl: Any, ctl_ref: str) -> str:
+    """``<name>_step(ctl, u..., y...)`` over the instance's buffers."""
+    args, at = [ctl_ref], 0
+    for _, size in ctl.inputs:
+        args.append(f"&inst->u[{at}]")
+        at += size
+    at = 0
+    for _, size in ctl.outputs:
+        args.append(f"&inst->y[{at}]")
+        at += size
+    return f"{ctl.name}_step({', '.join(args)})"
 
-    n = ctl.name
+
+def _wrapper_slots(ctl: Any, variables: Sequence[FmuVariable]) -> tuple[str, str]:
+    """``(kind list, slot lines)``: each variable's kind (input 0, output 1,
+    parameter 2) and the instance's buffer its value reference reads."""
     kinds = {"input": 0, "output": 1, "parameter": 2}
-    n_in = sum(s for _, s in ctl.inputs)
-    n_out = sum(s for _, s in ctl.outputs)
     slots: list[str] = []
     offset = {"input": 0, "output": 0}
     for v in variables:
@@ -748,20 +810,23 @@ def _wrapper_source(ctl: Any, variables: Sequence[FmuVariable], guid: str) -> st
             offset["output"] += 1
     for p, values in ctl.params:
         slots += [f"&inst->ctl.param_{p}[{k}]" for k in range(len(values))]
-
-    def step_call(ctl_ref: str) -> str:
-        args, at = [ctl_ref], 0
-        for _, size in ctl.inputs:
-            args.append(f"&inst->u[{at}]")
-            at += size
-        at = 0
-        for _, size in ctl.outputs:
-            args.append(f"&inst->y[{at}]")
-            at += size
-        return f"{n}_step({', '.join(args)})"
-
     kind_list = ", ".join(str(kinds[v.causality]) for v in variables) or "0"
     slot_lines = "\n".join(f"  inst->slot[{k}] = {s};" for k, s in enumerate(slots))
+    return kind_list, slot_lines
+
+
+def _wrapper_source(ctl: Any, variables: Sequence[FmuVariable], guid: str) -> str:
+    """The FMI 2.0 co-simulation functions over ``<name>_init`` / ``_step``."""
+    from .firmware import _banner
+
+    n = ctl.name
+    n_in = sum(s for _, s in ctl.inputs)
+    n_out = sum(s for _, s in ctl.outputs)
+
+    def step_call(ctl_ref: str) -> str:
+        return _step_call(ctl, ctl_ref)
+
+    kind_list, slot_lines = _wrapper_slots(ctl, variables)
     return (
         _banner(ctl)
         + f"""/*
@@ -1172,6 +1237,736 @@ FMI2_EXPORT fmi2Status fmi2GetStringStatus(fmi2Component c, const fmi2StatusKind
     )
 
 
+def _model_description3(
+    ctl: Any,
+    variables: Sequence[FmuVariable],
+    token: str,
+    description: str | None = None,
+) -> str:
+    """The FMI 3.0 description: Float64 variables (their value references the
+    FMI 2.0 export's), the independent ``time`` after them, an instantiation
+    token where 2.0 has a GUID."""
+    from . import __version__
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<fmiModelDescription",
+        '  fmiVersion="3.0"',
+        f"  modelName={quoteattr(ctl.name)}",
+        *([f"  description={quoteattr(description)}"] if description else []),
+        f'  instantiationToken="{token}"',
+        f'  generationTool="Jaxility {__version__}"',
+        '  variableNamingConvention="structured">',
+        "  <CoSimulation",
+        f'    modelIdentifier="{ctl.name}"',
+        '    needsExecutionTool="false"',
+        '    canBeInstantiatedOnlyOncePerProcess="false"',
+        '    canGetAndSetFMUState="false"',
+        '    canSerializeFMUState="false"',
+        '    providesDirectionalDerivatives="false"',
+        '    providesAdjointDerivatives="false"',
+        '    providesPerElementDependencies="false"',
+        '    canHandleVariableCommunicationStepSize="false"',
+        f'    fixedInternalStepSize="{ctl.period_s!r}"',
+        '    maxOutputDerivativeOrder="0"',
+        '    providesIntermediateUpdate="false"',
+        '    mightReturnEarlyFromDoStep="false"',
+        '    canReturnEarlyAfterIntermediateUpdate="false"',
+        '    hasEventMode="false"',
+        '    providesEvaluateDiscreteStates="false"/>',
+    ]
+    units = sorted({v.unit for v in variables if v.unit} | {"s"})
+    lines.append("  <UnitDefinitions>")
+    lines += [f"    <Unit name={quoteattr(u)}/>" for u in units]
+    lines.append("  </UnitDefinitions>")
+    lines.append(f'  <DefaultExperiment startTime="0.0" stepSize="{ctl.period_s!r}"/>')
+    lines.append("  <ModelVariables>")
+    for v in variables:
+        attrs = (
+            f'name={quoteattr(v.name)} valueReference="{v.value_reference}" '
+            f'causality="{v.causality}" variability="{v.variability}"'
+        )
+        if v.causality == "output":
+            attrs += ' initial="calculated"'
+        if v.start is not None:
+            attrs += f' start="{v.start!r}"'
+        if v.unit:
+            attrs += f" unit={quoteattr(v.unit)}"
+        lines.append(f"    <Float64 {attrs}/>")
+    lines.append(
+        f'    <Float64 name="time" valueReference="{len(variables)}" '
+        'causality="independent" variability="continuous" unit="s" '
+        'description="Simulation time"/>'
+    )
+    lines.append("  </ModelVariables>")
+    lines.append("  <ModelStructure>")
+    outputs = [v.value_reference for v in variables if v.causality == "output"]
+    lines += [f'    <Output valueReference="{r}"/>' for r in outputs]
+    lines += [f'    <InitialUnknown valueReference="{r}"/>' for r in outputs]
+    lines.append("  </ModelStructure>")
+    lines.append("</fmiModelDescription>")
+    return "\n".join(lines) + "\n"
+
+
+def _build_description3(ctl: Any, files: Sequence[str]) -> str:
+    """``sources/buildDescription.xml``: FMI 3.0 lists the C there, not in
+    the model description."""
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<fmiBuildDescription fmiVersion="3.0">',
+        f'  <BuildConfiguration modelIdentifier="{ctl.name}">',
+        '    <SourceFileSet language="C99">',
+        '      <PreprocessorDefinition name="CASADI_SYMBOL_EXPORT" value=""/>',
+        *[f'      <SourceFile name="{f}"/>' for f in files],
+        "    </SourceFileSet>",
+        "  </BuildConfiguration>",
+        "</fmiBuildDescription>",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _none3(kind: str, getter: bool) -> str:
+    """An FMI 3.0 get or set of a type the FMU has no variable of."""
+    word = "Get" if getter else "Set"
+    const = "" if getter else "const "
+    return (
+        f"FMI3_EXPORT fmi3Status fmi3{word}{kind}(fmi3Instance c,\n"
+        f"    const fmi3ValueReference vr[], size_t nvr, {const}fmi3{kind} values[],\n"
+        "    size_t nValues) {\n"
+        "  (void)vr; (void)values; (void)nValues;\n"
+        f'  return none_of(c, nvr, "this FMU has no {kind} variables");\n'
+        "}\n"
+    )
+
+
+_FMI3_UNSUPPORTED = (
+    (
+        "fmi3Instance fmi3InstantiateModelExchange(fmi3String instanceName,\n"
+        "    fmi3String instantiationToken, fmi3String resourcePath,\n"
+        "    fmi3Boolean visible,\n"
+        "    fmi3Boolean loggingOn, fmi3InstanceEnvironment instanceEnvironment,\n"
+        "    fmi3LogMessageCallback logMessage)",
+        "(void)instantiationToken; (void)resourcePath; (void)visible;\n"
+        "  (void)loggingOn;\n"
+        "  if (logMessage != NULL)\n"
+        '    logMessage(instanceEnvironment, fmi3Error, "logStatusError",\n'
+        '               "@N@ is a co-simulation FMU only");\n'
+        "  (void)instanceName;\n  return NULL;",
+    ),
+    (
+        "fmi3Instance fmi3InstantiateScheduledExecution(fmi3String instanceName,\n"
+        "    fmi3String instantiationToken, fmi3String resourcePath,\n"
+        "    fmi3Boolean visible,\n"
+        "    fmi3Boolean loggingOn, fmi3InstanceEnvironment instanceEnvironment,\n"
+        "    fmi3LogMessageCallback logMessage, fmi3ClockUpdateCallback clockUpdate,\n"
+        "    fmi3LockPreemptionCallback lockPreemption,\n"
+        "    fmi3UnlockPreemptionCallback unlockPreemption)",
+        "(void)instantiationToken; (void)resourcePath; (void)visible;\n"
+        "  (void)loggingOn;\n"
+        "  (void)clockUpdate; (void)lockPreemption; (void)unlockPreemption;\n"
+        "  if (logMessage != NULL)\n"
+        '    logMessage(instanceEnvironment, fmi3Error, "logStatusError",\n'
+        '               "@N@ is a co-simulation FMU only");\n'
+        "  (void)instanceName;\n  return NULL;",
+    ),
+)
+
+_FMI3_REFUSED = (
+    # (signature after "fmi3Status ", the arguments to void, why)
+    ("fmi3EnterEventMode(fmi3Instance c)", "", "hasEventMode is false"),
+    ("fmi3EnterStepMode(fmi3Instance c)", "", "hasEventMode is false"),
+    (
+        "fmi3GetBinary(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr,\n"
+        "    size_t valueSizes[], fmi3Binary values[], size_t nValues)",
+        "(void)vr; (void)nvr; (void)valueSizes; (void)values; (void)nValues;",
+        "this FMU has no Binary variables",
+    ),
+    (
+        "fmi3SetBinary(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr,\n"
+        "    const size_t valueSizes[], const fmi3Binary values[], size_t nValues)",
+        "(void)vr; (void)nvr; (void)valueSizes; (void)values; (void)nValues;",
+        "this FMU has no Binary variables",
+    ),
+    (
+        "fmi3GetClock(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr,\n"
+        "    fmi3Clock values[])",
+        "(void)vr; (void)nvr; (void)values;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3SetClock(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr,\n"
+        "    const fmi3Clock values[])",
+        "(void)vr; (void)nvr; (void)values;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3GetNumberOfVariableDependencies(fmi3Instance c, fmi3ValueReference vr,\n"
+        "    size_t *n)",
+        "(void)vr; (void)n;",
+        "providesPerElementDependencies is false",
+    ),
+    (
+        "fmi3GetVariableDependencies(fmi3Instance c, fmi3ValueReference dependent,\n"
+        "    size_t elementIndicesOfDependent[], fmi3ValueReference independents[],\n"
+        "    size_t elementIndicesOfIndependents[], fmi3DependencyKind kinds[],\n"
+        "    size_t n)",
+        "(void)dependent; (void)elementIndicesOfDependent; (void)independents;\n"
+        "  (void)elementIndicesOfIndependents; (void)kinds; (void)n;",
+        "providesPerElementDependencies is false",
+    ),
+    (
+        "fmi3GetFMUState(fmi3Instance c, fmi3FMUState *s)",
+        "(void)s;",
+        "canGetAndSetFMUState is false",
+    ),
+    (
+        "fmi3SetFMUState(fmi3Instance c, fmi3FMUState s)",
+        "(void)s;",
+        "canGetAndSetFMUState is false",
+    ),
+    (
+        "fmi3FreeFMUState(fmi3Instance c, fmi3FMUState *s)",
+        "(void)s;",
+        "canGetAndSetFMUState is false",
+    ),
+    (
+        "fmi3SerializedFMUStateSize(fmi3Instance c, fmi3FMUState s, size_t *size)",
+        "(void)s; (void)size;",
+        "canSerializeFMUState is false",
+    ),
+    (
+        "fmi3SerializeFMUState(fmi3Instance c, fmi3FMUState s, fmi3Byte bytes[],\n"
+        "    size_t size)",
+        "(void)s; (void)bytes; (void)size;",
+        "canSerializeFMUState is false",
+    ),
+    (
+        "fmi3DeserializeFMUState(fmi3Instance c, const fmi3Byte bytes[], size_t size,\n"
+        "    fmi3FMUState *s)",
+        "(void)bytes; (void)size; (void)s;",
+        "canSerializeFMUState is false",
+    ),
+    (
+        "fmi3GetDirectionalDerivative(fmi3Instance c, const fmi3ValueReference u[],\n"
+        "    size_t nu, const fmi3ValueReference k[], size_t nk,\n"
+        "    const fmi3Float64 seed[],\n"
+        "    size_t ns, fmi3Float64 sensitivity[], size_t nsens)",
+        "(void)u; (void)nu; (void)k; (void)nk; (void)seed; (void)ns;\n"
+        "  (void)sensitivity; (void)nsens;",
+        "providesDirectionalDerivatives is false",
+    ),
+    (
+        "fmi3GetAdjointDerivative(fmi3Instance c, const fmi3ValueReference u[],\n"
+        "    size_t nu, const fmi3ValueReference k[], size_t nk,\n"
+        "    const fmi3Float64 seed[],\n"
+        "    size_t ns, fmi3Float64 sensitivity[], size_t nsens)",
+        "(void)u; (void)nu; (void)k; (void)nk; (void)seed; (void)ns;\n"
+        "  (void)sensitivity; (void)nsens;",
+        "providesAdjointDerivatives is false",
+    ),
+    (
+        "fmi3EnterConfigurationMode(fmi3Instance c)",
+        "",
+        "this FMU has no structural parameters",
+    ),
+    (
+        "fmi3ExitConfigurationMode(fmi3Instance c)",
+        "",
+        "this FMU has no structural parameters",
+    ),
+    (
+        "fmi3GetIntervalDecimal(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr, fmi3Float64 intervals[], fmi3IntervalQualifier q[])",
+        "(void)vr; (void)nvr; (void)intervals; (void)q;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3GetIntervalFraction(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr, fmi3UInt64 counters[], fmi3UInt64 resolutions[],\n"
+        "    fmi3IntervalQualifier q[])",
+        "(void)vr; (void)nvr; (void)counters; (void)resolutions; (void)q;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3GetShiftDecimal(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr,\n"
+        "    fmi3Float64 shifts[])",
+        "(void)vr; (void)nvr; (void)shifts;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3GetShiftFraction(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr,\n"
+        "    fmi3UInt64 counters[], fmi3UInt64 resolutions[])",
+        "(void)vr; (void)nvr; (void)counters; (void)resolutions;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3SetIntervalDecimal(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr, const fmi3Float64 intervals[])",
+        "(void)vr; (void)nvr; (void)intervals;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3SetIntervalFraction(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr, const fmi3UInt64 counters[], const fmi3UInt64 resolutions[])",
+        "(void)vr; (void)nvr; (void)counters; (void)resolutions;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3SetShiftDecimal(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr,\n"
+        "    const fmi3Float64 shifts[])",
+        "(void)vr; (void)nvr; (void)shifts;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3SetShiftFraction(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr,\n"
+        "    const fmi3UInt64 counters[], const fmi3UInt64 resolutions[])",
+        "(void)vr; (void)nvr; (void)counters; (void)resolutions;",
+        "this FMU has no clocks",
+    ),
+    (
+        "fmi3EvaluateDiscreteStates(fmi3Instance c)",
+        "",
+        "providesEvaluateDiscreteStates is false",
+    ),
+    (
+        "fmi3UpdateDiscreteStates(fmi3Instance c, fmi3Boolean *needUpdate,\n"
+        "    fmi3Boolean *terminate, fmi3Boolean *nominalsChanged,\n"
+        "    fmi3Boolean *valuesChanged, fmi3Boolean *nextEventTimeDefined,\n"
+        "    fmi3Float64 *nextEventTime)",
+        "(void)needUpdate; (void)terminate; (void)nominalsChanged;\n"
+        "  (void)valuesChanged;\n"
+        "  (void)nextEventTimeDefined; (void)nextEventTime;",
+        "hasEventMode is false",
+    ),
+    ("fmi3EnterContinuousTimeMode(fmi3Instance c)", "", "a co-simulation FMU only"),
+    (
+        "fmi3CompletedIntegratorStep(fmi3Instance c, fmi3Boolean noSetPrior,\n"
+        "    fmi3Boolean *enterEventMode, fmi3Boolean *terminate)",
+        "(void)noSetPrior; (void)enterEventMode; (void)terminate;",
+        "a co-simulation FMU only",
+    ),
+    (
+        "fmi3SetTime(fmi3Instance c, fmi3Float64 time)",
+        "(void)time;",
+        "a co-simulation FMU only",
+    ),
+    (
+        "fmi3SetContinuousStates(fmi3Instance c, const fmi3Float64 x[], size_t nx)",
+        "(void)x; (void)nx;",
+        "a co-simulation FMU only",
+    ),
+    (
+        "fmi3GetContinuousStateDerivatives(fmi3Instance c, fmi3Float64 dx[],\n"
+        "    size_t nx)",
+        "(void)dx; (void)nx;",
+        "a co-simulation FMU only",
+    ),
+    (
+        "fmi3GetEventIndicators(fmi3Instance c, fmi3Float64 z[], size_t nz)",
+        "(void)z; (void)nz;",
+        "a co-simulation FMU only",
+    ),
+    (
+        "fmi3GetContinuousStates(fmi3Instance c, fmi3Float64 x[], size_t nx)",
+        "(void)x; (void)nx;",
+        "a co-simulation FMU only",
+    ),
+    (
+        "fmi3GetNominalsOfContinuousStates(fmi3Instance c, fmi3Float64 nominals[],\n"
+        "    size_t nx)",
+        "(void)nominals; (void)nx;",
+        "a co-simulation FMU only",
+    ),
+    (
+        "fmi3GetNumberOfEventIndicators(fmi3Instance c, size_t *nz)",
+        "(void)nz;",
+        "a co-simulation FMU only",
+    ),
+    (
+        "fmi3GetNumberOfContinuousStates(fmi3Instance c, size_t *nx)",
+        "(void)nx;",
+        "a co-simulation FMU only",
+    ),
+    (
+        "fmi3GetOutputDerivatives(fmi3Instance c, const fmi3ValueReference vr[],\n"
+        "    size_t nvr, const fmi3Int32 orders[], fmi3Float64 values[],\n"
+        "    size_t nValues)",
+        "(void)vr; (void)nvr; (void)orders; (void)values; (void)nValues;",
+        "maxOutputDerivativeOrder is 0",
+    ),
+    (
+        "fmi3ActivateModelPartition(fmi3Instance c, fmi3ValueReference clock,\n"
+        "    fmi3Float64 activationTime)",
+        "(void)clock; (void)activationTime;",
+        "a co-simulation FMU only",
+    ),
+)
+
+
+def _wrapper3_source(ctl: Any, variables: Sequence[FmuVariable], token: str) -> str:
+    """The FMI 3.0 co-simulation functions over ``<name>_init`` / ``_step``:
+    the 2.0 wrapper's semantics, every FMI 3.0 function exported."""
+    from .firmware import _banner
+
+    n = ctl.name
+    n_in = sum(s for _, s in ctl.inputs)
+    n_out = sum(s for _, s in ctl.outputs)
+    kind_list, slot_lines = _wrapper_slots(ctl, variables)
+    period = f"{n.upper()}_PERIOD_S"
+    none_types = (
+        "Float32",
+        "Int8",
+        "UInt8",
+        "Int16",
+        "UInt16",
+        "Int32",
+        "UInt32",
+        "Int64",
+        "UInt64",
+        "Boolean",
+        "String",
+    )
+    nones = "".join(_none3(k, g) for k in none_types for g in (True, False))
+    unsupported = "".join(
+        f"FMI3_EXPORT {sig} {{\n  {body.replace('@N@', n)}\n}}\n"
+        for sig, body in _FMI3_UNSUPPORTED
+    )
+    refused = "".join(
+        f"FMI3_EXPORT fmi3Status {sig} {{\n"
+        + (f"  {void}\n" if void else "")
+        + f'  return unsupported(c, "{why}");\n}}\n'
+        for sig, void, why in _FMI3_REFUSED
+    )
+    return (
+        _banner(ctl)
+        + f"""/*
+ * FMI 3.0 co-simulation interface of {n}: the outputs are {n}_step's for
+ * the current state and the inputs set (computed on a copy, the state kept);
+ * one doStep of h = k * {period} runs {n}_step k times with the inputs held.
+ * The independent variable time has the value reference after the others.
+ */
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "{n}/{n}.h"
+
+#if defined(_WIN32)
+#define FMI3_EXPORT __declspec(dllexport)
+#else
+#define FMI3_EXPORT __attribute__((visibility("default")))
+#endif
+
+/* The FMI 3.0 types (fmi3PlatformTypes.h, fmi3FunctionTypes.h). */
+typedef void *fmi3Instance;
+typedef void *fmi3InstanceEnvironment;
+typedef void *fmi3FMUState;
+typedef uint32_t fmi3ValueReference;
+typedef float fmi3Float32;
+typedef double fmi3Float64;
+typedef int8_t fmi3Int8;
+typedef uint8_t fmi3UInt8;
+typedef int16_t fmi3Int16;
+typedef uint16_t fmi3UInt16;
+typedef int32_t fmi3Int32;
+typedef uint32_t fmi3UInt32;
+typedef int64_t fmi3Int64;
+typedef uint64_t fmi3UInt64;
+typedef bool fmi3Boolean;
+typedef char fmi3Char;
+typedef const fmi3Char *fmi3String;
+typedef uint8_t fmi3Byte;
+typedef const fmi3Byte *fmi3Binary;
+typedef bool fmi3Clock;
+typedef enum {{ fmi3OK, fmi3Warning, fmi3Discard, fmi3Error, fmi3Fatal }} fmi3Status;
+typedef enum {{
+  fmi3Independent, fmi3Constant, fmi3Fixed, fmi3Tunable, fmi3Discrete, fmi3Dependent
+}} fmi3DependencyKind;
+typedef enum {{
+  fmi3IntervalNotYetKnown, fmi3IntervalUnchanged, fmi3IntervalChanged
+}} fmi3IntervalQualifier;
+typedef void (*fmi3LogMessageCallback)(fmi3InstanceEnvironment, fmi3Status,
+                                       fmi3String, fmi3String);
+typedef void (*fmi3ClockUpdateCallback)(fmi3InstanceEnvironment);
+typedef void (*fmi3IntermediateUpdateCallback)(
+    fmi3InstanceEnvironment, fmi3Float64, fmi3Boolean, fmi3Boolean, fmi3Boolean,
+    fmi3Boolean, fmi3Boolean *, fmi3Float64 *);
+typedef void (*fmi3LockPreemptionCallback)(void);
+typedef void (*fmi3UnlockPreemptionCallback)(void);
+
+#define N_IN {n_in}
+#define N_OUT {n_out}
+#define N_VR {len(variables)}
+#define VR_TIME N_VR
+#define KIND_INPUT 0
+#define KIND_OUTPUT 1
+#define KIND_PARAMETER 2
+
+static const char FMU_TOKEN[] = "{token}";
+static const unsigned char KIND[{max(len(variables), 1)}] = {{{kind_list}}};
+
+enum {{ MODE_INSTANTIATED, MODE_INITIALIZATION, MODE_STEP, MODE_TERMINATED }};
+
+typedef struct {{
+  {n}_t ctl;
+  double u[N_IN > 0 ? N_IN : 1];
+  double y[N_OUT > 0 ? N_OUT : 1];
+  double *slot[N_VR > 0 ? N_VR : 1];
+  long long steps;    /* periods stepped since the start time */
+  double start_time;
+  int mode;
+  fmi3InstanceEnvironment env;
+  fmi3LogMessageCallback log;
+}} instance_t;
+
+static void say(instance_t *inst, fmi3Status status, const char *message) {{
+  if (inst != NULL && inst->log != NULL) {{
+    inst->log(inst->env, status, status == fmi3OK ? "logAll" : "logStatusError",
+              message);
+  }}
+}}
+
+static void start(instance_t *inst) {{
+  (void){n}_init(&inst->ctl);
+  (void)memset(inst->u, 0, sizeof inst->u);
+  (void)memset(inst->y, 0, sizeof inst->y);
+  inst->steps = 0;
+}}
+
+/* The outputs for the current state and inputs: the step of a copy. */
+static int outputs(instance_t *inst) {{
+  {n}_t copy;
+  (void)memcpy(&copy, &inst->ctl, sizeof copy);
+  return {_step_call(ctl, "&copy")};
+}}
+
+static double now(const instance_t *inst) {{
+  return inst->start_time + (double)inst->steps * {period};
+}}
+
+static fmi3Status none_of(fmi3Instance c, size_t nvr, const char *what) {{
+  if (c == NULL) return fmi3Error;
+  if (nvr == 0) return fmi3OK;
+  say((instance_t *)c, fmi3Error, what);
+  return fmi3Error;
+}}
+
+static fmi3Status unsupported(fmi3Instance c, const char *what) {{
+  say((instance_t *)c, fmi3Error, what);
+  return fmi3Error;
+}}
+
+FMI3_EXPORT const char *fmi3GetVersion(void) {{ return "3.0"; }}
+
+FMI3_EXPORT fmi3Status fmi3SetDebugLogging(fmi3Instance c, fmi3Boolean loggingOn,
+                                           size_t nCategories,
+                                           const fmi3String categories[]) {{
+  (void)loggingOn; (void)nCategories; (void)categories;
+  return c == NULL ? fmi3Error : fmi3OK;
+}}
+
+FMI3_EXPORT fmi3Instance fmi3InstantiateCoSimulation(
+    fmi3String instanceName, fmi3String instantiationToken, fmi3String resourcePath,
+    fmi3Boolean visible, fmi3Boolean loggingOn, fmi3Boolean eventModeUsed,
+    fmi3Boolean earlyReturnAllowed,
+    const fmi3ValueReference requiredIntermediateVariables[],
+    size_t nRequiredIntermediateVariables, fmi3InstanceEnvironment instanceEnvironment,
+    fmi3LogMessageCallback logMessage,
+    fmi3IntermediateUpdateCallback intermediateUpdate) {{
+  instance_t *inst;
+  (void)instanceName; (void)resourcePath; (void)visible; (void)loggingOn;
+  (void)earlyReturnAllowed; (void)requiredIntermediateVariables;
+  (void)nRequiredIntermediateVariables; (void)intermediateUpdate;
+  if (eventModeUsed) {{
+    if (logMessage != NULL)
+      logMessage(instanceEnvironment, fmi3Error, "logStatusError",
+                 "{n} has no event mode (hasEventMode is false)");
+    return NULL;
+  }}
+  if (instantiationToken == NULL || strcmp(instantiationToken, FMU_TOKEN) != 0) {{
+    if (logMessage != NULL)
+      logMessage(instanceEnvironment, fmi3Error, "logStatusError",
+                 "the instantiation token does not match this binary");
+    return NULL;
+  }}
+  inst = (instance_t *)calloc(1, sizeof(instance_t));
+  if (inst == NULL) return NULL;
+  inst->env = instanceEnvironment;
+  inst->log = logMessage;
+{slot_lines}
+  start(inst);
+  inst->mode = MODE_INSTANTIATED;
+  return inst;
+}}
+
+{unsupported}
+FMI3_EXPORT void fmi3FreeInstance(fmi3Instance c) {{
+  free(c);
+}}
+
+FMI3_EXPORT fmi3Status fmi3EnterInitializationMode(fmi3Instance c,
+                                                   fmi3Boolean toleranceDefined,
+                                                   fmi3Float64 tolerance,
+                                                   fmi3Float64 startTime,
+                                                   fmi3Boolean stopTimeDefined,
+                                                   fmi3Float64 stopTime) {{
+  instance_t *inst = (instance_t *)c;
+  (void)toleranceDefined; (void)tolerance; (void)stopTimeDefined; (void)stopTime;
+  if (inst == NULL) return fmi3Error;
+  inst->start_time = startTime;
+  inst->mode = MODE_INITIALIZATION;
+  return fmi3OK;
+}}
+
+FMI3_EXPORT fmi3Status fmi3ExitInitializationMode(fmi3Instance c) {{
+  instance_t *inst = (instance_t *)c;
+  if (inst == NULL) return fmi3Error;
+  inst->mode = MODE_STEP;
+  return fmi3OK;
+}}
+
+FMI3_EXPORT fmi3Status fmi3Terminate(fmi3Instance c) {{
+  instance_t *inst = (instance_t *)c;
+  if (inst == NULL) return fmi3Error;
+  inst->mode = MODE_TERMINATED;
+  return fmi3OK;
+}}
+
+FMI3_EXPORT fmi3Status fmi3Reset(fmi3Instance c) {{
+  instance_t *inst = (instance_t *)c;
+  if (inst == NULL) return fmi3Error;
+  start(inst);
+  inst->mode = MODE_INSTANTIATED;
+  return fmi3OK;
+}}
+
+FMI3_EXPORT fmi3Status fmi3GetFloat64(fmi3Instance c, const fmi3ValueReference vr[],
+                                      size_t nvr, fmi3Float64 values[],
+                                      size_t nValues) {{
+  instance_t *inst = (instance_t *)c;
+  size_t k;
+  int computed = 0;
+  if (inst == NULL) return fmi3Error;
+  if (nValues != nvr) {{
+    say(inst, fmi3Error, "fmi3GetFloat64: one value per scalar variable");
+    return fmi3Error;
+  }}
+  for (k = 0; k < nvr; k++) {{
+    if (vr[k] == VR_TIME) {{
+      values[k] = now(inst);
+      continue;
+    }}
+    if (vr[k] >= N_VR) {{
+      say(inst, fmi3Error, "fmi3GetFloat64: no variable has this value reference");
+      return fmi3Error;
+    }}
+    if (KIND[vr[k]] == KIND_OUTPUT && !computed) {{
+      if (outputs(inst) != 0) {{
+        say(inst, fmi3Error, "the step function returned a non-zero status");
+        return fmi3Error;
+      }}
+      computed = 1;
+    }}
+    values[k] = *inst->slot[vr[k]];
+  }}
+  return fmi3OK;
+}}
+
+FMI3_EXPORT fmi3Status fmi3SetFloat64(fmi3Instance c, const fmi3ValueReference vr[],
+                                      size_t nvr, const fmi3Float64 values[],
+                                      size_t nValues) {{
+  instance_t *inst = (instance_t *)c;
+  size_t k;
+  if (inst == NULL) return fmi3Error;
+  if (nValues != nvr) {{
+    say(inst, fmi3Error, "fmi3SetFloat64: one value per scalar variable");
+    return fmi3Error;
+  }}
+  for (k = 0; k < nvr; k++) {{
+    if (vr[k] == VR_TIME) {{
+      say(inst, fmi3Error, "fmi3SetFloat64: time is independent, not set");
+      return fmi3Error;
+    }}
+    if (vr[k] >= N_VR) {{
+      say(inst, fmi3Error, "fmi3SetFloat64: no variable has this value reference");
+      return fmi3Error;
+    }}
+    if (KIND[vr[k]] == KIND_OUTPUT) {{
+      say(inst, fmi3Error, "fmi3SetFloat64: an output cannot be set");
+      return fmi3Error;
+    }}
+    *inst->slot[vr[k]] = values[k];
+  }}
+  return fmi3OK;
+}}
+
+{nones}
+{refused}
+FMI3_EXPORT fmi3Status fmi3DoStep(fmi3Instance c,
+                                  fmi3Float64 currentCommunicationPoint,
+                                  fmi3Float64 communicationStepSize,
+                                  fmi3Boolean noSetFMUStatePriorToCurrentPoint,
+                                  fmi3Boolean *eventHandlingNeeded,
+                                  fmi3Boolean *terminateSimulation,
+                                  fmi3Boolean *earlyReturn,
+                                  fmi3Float64 *lastSuccessfulTime) {{
+  instance_t *inst = (instance_t *)c;
+  double ratio;
+  long long k, n;
+  char message[256];
+  (void)noSetFMUStatePriorToCurrentPoint;
+  if (inst == NULL) return fmi3Error;
+  if (eventHandlingNeeded != NULL) *eventHandlingNeeded = false;
+  if (terminateSimulation != NULL) *terminateSimulation = false;
+  if (earlyReturn != NULL) *earlyReturn = false;
+  if (lastSuccessfulTime != NULL) *lastSuccessfulTime = now(inst);
+  if (inst->mode != MODE_STEP) {{
+    say(inst, fmi3Error, "fmi3DoStep outside step mode");
+    return fmi3Error;
+  }}
+  ratio = communicationStepSize / {period};
+  n = (long long)floor(ratio + 0.5);
+  if (n < 1 || fabs((double)n - ratio) > 1e-9 * ratio) {{
+    (void)snprintf(message, sizeof message,
+                   "the communication step %.17g s is not a whole number of the "
+                   "period %.17g s",
+                   communicationStepSize, {period});
+    say(inst, fmi3Error, message);
+    return fmi3Error;
+  }}
+  if (fabs(currentCommunicationPoint - now(inst)) > 1e-6 * {period}) {{
+    (void)snprintf(message, sizeof message,
+                   "fmi3DoStep at t = %.17g s, but the FMU is at t = %.17g s",
+                   currentCommunicationPoint, now(inst));
+    say(inst, fmi3Error, message);
+    return fmi3Error;
+  }}
+  for (k = 0; k < n; k++) {{
+    if ({_step_call(ctl, "&inst->ctl")} != 0) {{
+      say(inst, fmi3Error, "the step function returned a non-zero status");
+      return fmi3Error;
+    }}
+  }}
+  inst->steps += n;
+  if (lastSuccessfulTime != NULL) *lastSuccessfulTime = now(inst);
+  return fmi3OK;
+}}
+"""
+    )
+
+
 def _link_flags(name: str, suffix: str) -> list[str]:
     """Name the library by itself (not its path) and strip local symbols."""
     if suffix == ".dylib":
@@ -1240,10 +2035,10 @@ def _platform_compiler(platform: str) -> tuple[str, str | None, str, str]:
             else f"the {image} image's {image_platform(image)} container"
         )
         return cc, image, version, where
-    if platform == "linux64":
+    if platform in ("linux64", "x86_64-linux"):
         if shutil.which(_LINUX64_CC) is None:
             raise ToolchainError(
-                f"no compiler for linux64 (x86_64 Linux) on this machine: "
+                f"no compiler for {platform} (x86_64 Linux) on this machine: "
                 f"{_LINUX64_CC} is not on PATH, and the toolchain image ({ENV}) "
                 "builds for aarch64 only; nothing is downloaded"
             )
@@ -1284,6 +2079,28 @@ def _platforms(asked: Sequence[str] | None, host: str) -> list[str]:
     return out
 
 
+def _tuples(asked: Sequence[str] | None, host: str) -> list[str]:
+    """FMI 3.0: the host's platform tuple first, then the others asked, each
+    once; FMI 2.0's platform names are refused, naming the tuples."""
+    out = [host]
+    for p in asked or ():
+        if p in PLATFORMS and p not in TUPLES:
+            raise TargetError(
+                f"{p!r} is FMI 2.0's platform name; an FMI 3.0 FMU names each "
+                "binary by its platform tuple, the instruction set with it: "
+                "x86_64-linux or aarch64-linux for 64-bit Linux, aarch64-darwin "
+                "or x86_64-darwin for macOS"
+            )
+        if p not in TUPLES:
+            raise TargetError(
+                f"an FMI 3.0 FMU from jaxility carries binaries for "
+                f"{', '.join(TUPLES)}; {p!r} is not one of them"
+            )
+        if p not in out:
+            out.append(p)
+    return out
+
+
 def _zip(members: Mapping[str, bytes]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as fmu:
@@ -1314,8 +2131,10 @@ def export_fmu(
     parity_steps: int = 1000,
     parity_inputs: Sequence[Any] | None = None,
     platforms: Sequence[str] | None = None,
+    fmi_version: str = FMI_VERSION,
 ) -> FmuExport:
-    """Write an FMI 2.0 co-simulation FMU of a built step, and its manifest.
+    """Write an FMI 2.0 (or 3.0) co-simulation FMU of a built step, and its
+    manifest.
 
     Args
     ----
@@ -1364,7 +2183,18 @@ def export_fmu(
         x86_64 Linux compiler on ``PATH``), either under ``binaries/linux64``
         (FMI 2.0's one 64-bit Linux folder: one of the two, and neither on a
         Linux build host, whose own binary is there). Any other is refused by
-        name.
+        name. For FMI 3.0, platform tuples (:data:`TUPLES`): ``"aarch64-linux"``
+        and ``"x86_64-linux"`` (the same compilers), each under its own
+        ``binaries/<tuple>/``, so both can be carried; FMI 2.0's names are
+        refused, naming the tuples.
+    fmi_version
+        ``"2.0"`` (the default, which more tools read) or ``"3.0"``: the
+        description to FMI 3.0's schema (``Float64`` variables, an
+        ``instantiationToken``, the independent ``time`` after the other value
+        references, which are 2.0's), every FMI 3.0 function exported over the
+        same step, and each binary under its platform tuple. The C, the step
+        semantics and what the FMU cannot do are 2.0's; ``sources=True`` lists
+        the C in ``sources/buildDescription.xml``, as FMI 3.0 asks.
 
     Returns
     -------
@@ -1374,7 +2204,8 @@ def export_fmu(
     ------
     TargetError
         ``source`` is not a step or a host build of one; ``out_dir`` is not
-        empty; names repeat or are not C identifiers; there is no period.
+        empty; names repeat or are not C identifiers; there is no period; an
+        FMI version or a platform jaxility does not write.
     CoverageError
         A jaxonomy system that does not become a step function, each block
         named: a plant with discrete state, a reset or a mode, or a clock.
@@ -1393,8 +2224,15 @@ def export_fmu(
         raise TargetError(f"{out} is not an empty directory")
     from .lowering import IntegratedStep
 
+    if fmi_version not in FMI_VERSIONS:
+        raise TargetError(
+            f"jaxility writes FMI {' and '.join(FMI_VERSIONS)} co-simulation FMUs, "
+            f"not FMI {fmi_version}"
+        )
+    three = fmi_version == "3.0"
     folder, suffix = _platform()
-    wanted = _platforms(platforms, folder)
+    host = _host_tuple() if three else folder
+    wanted = _tuples(platforms, host) if three else _platforms(platforms, folder)
     build = _step_build(source, out, input_shapes, name, (step_s, period_s, method))
     step = build.source
     if step is None:
@@ -1434,42 +2272,49 @@ def export_fmu(
             tolerance=tolerance,
             rel_tolerance=rel_tolerance,
         )
-    guid = _guid(ctl, variables, step)
+    guid = _guid(ctl, variables, step, fmi_version)
+    wrapper = (
+        (WRAPPER3_C, _wrapper3_source(ctl, variables, guid))
+        if three
+        else (WRAPPER_C, _wrapper_source(ctl, variables, guid))
+    )
     compiled = {
         f"{ctl.kernel}.c": ctl.c_source,
         f"{ctl.name}_api.c": _api_source(ctl).encode(),
         f"{ctl.name}/{ctl.name}.h": _api_header(ctl).encode(),
-        WRAPPER_C: _wrapper_source(ctl, variables, guid).encode(),
+        wrapper[0]: wrapper[1].encode(),
     }
     if ctl.c_header is not None:
         compiled[f"{ctl.kernel}.h"] = ctl.c_header
     compiler = build.target.toolchain.detect_command[0]
     version = _host_compiler_version(build.target)
+    from .toolchain_image import manifest_entries
+
+    # Every platform's compiler before any compile: a missing one is refused
+    # by name before anything is built.
+    resolved = [(other, _platform_compiler(other)) for other in wanted[1:]]
     binary = _compile(compiler, compiled, ctl.name, suffix, timeout_s)
     listed = sorted(rel for rel in compiled if rel.endswith(".c")) if sources else []
-    host_member = f"binaries/{folder}/{ctl.name}{suffix}"
-    members = {
-        "modelDescription.xml": _model_description(
-            ctl, variables, guid, listed, _integration(step)
-        ).encode(),
-        host_member: binary,
-    }
+    host_member = f"binaries/{host}/{ctl.name}{suffix}"
+    description = (
+        _model_description3(ctl, variables, guid, _integration(step))
+        if three
+        else _model_description(ctl, variables, guid, listed, _integration(step))
+    )
+    members = {"modelDescription.xml": description.encode(), host_member: binary}
     binaries = [
         FmuBinary(
-            platform=folder,
+            platform=host,
             member=host_member,
             binary_hash=blake3.blake3(binary).hexdigest(),
             compiler=f"{compiler} {version}",
             built_in="this host",
         )
     ]
-    versions = {build.target.toolchain.name: version, "fmi": FMI_VERSION}
-    for other in wanted[1:]:
-        from .toolchain_image import manifest_entries
-
-        cc, image, cc_version, where = _platform_compiler(other)
+    versions = {build.target.toolchain.name: version, "fmi": fmi_version}
+    for other, (cc, image, cc_version, where) in resolved:
         blob = _compile(cc, compiled, ctl.name, ".so", timeout_s, image=image)
-        member = f"binaries/{FOLDERS[other]}/{ctl.name}.so"
+        member = f"binaries/{other if three else FOLDERS[other]}/{ctl.name}.so"
         members[member] = blob
         binaries.append(
             FmuBinary(
@@ -1484,6 +2329,10 @@ def export_fmu(
         versions.update(manifest_entries(cc))
     if sources:
         members.update({f"sources/{rel}": data for rel, data in compiled.items()})
+        if three:
+            members["sources/buildDescription.xml"] = _build_description3(
+                ctl, listed
+            ).encode()
     payload = _zip(members)
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{ctl.name}.fmu"
@@ -1519,6 +2368,7 @@ def export_fmu(
         build=build,
         parity=parity,
         platforms=tuple(binaries),
+        fmi_version=fmi_version,
     )
 
 
@@ -1660,26 +2510,273 @@ int main(int argc, char **argv) {
 """
 
 
-def _description(fmu: zipfile.ZipFile) -> tuple[str, str, list[int], list[int], float]:
-    """``(model identifier, guid, input value refs, output value refs, step)``
-    of the FMU's ``modelDescription.xml`` (its Real variables, in order)."""
+_MASTER3_C = r"""/* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 The Jaxility Authors
+ *
+ * GENERATED by jaxility.fmu -- a minimal FMI 3.0 co-simulation master: loads
+ * <lib>, instantiates it, and for each step reads the inputs on stdin, sets
+ * them, prints the outputs (%.17g) and does one communication step.
+ *   argv: lib token n_in n_out steps h vr_in... vr_out...
+ */
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef void *fmi3Instance;
+typedef uint32_t fmi3ValueReference;
+typedef void (*fmi3LogMessageCallback)(void *, int, const char *, const char *);
+
+typedef fmi3Instance (*fmi3InstantiateCoSimulationTYPE)(
+    const char *, const char *, const char *, bool, bool, bool, bool,
+    const fmi3ValueReference *, size_t, void *, fmi3LogMessageCallback, void *);
+typedef int (*fmi3EnterInitializationModeTYPE)(fmi3Instance, bool, double, double,
+                                               bool, double);
+typedef int (*fmi3ExitInitializationModeTYPE)(fmi3Instance);
+typedef int (*fmi3SetFloat64TYPE)(fmi3Instance, const fmi3ValueReference *, size_t,
+                                  const double *, size_t);
+typedef int (*fmi3GetFloat64TYPE)(fmi3Instance, const fmi3ValueReference *, size_t,
+                                  double *, size_t);
+typedef int (*fmi3DoStepTYPE)(fmi3Instance, double, double, bool, bool *, bool *,
+                              bool *, double *);
+typedef int (*fmi3TerminateTYPE)(fmi3Instance);
+typedef void (*fmi3FreeInstanceTYPE)(fmi3Instance);
+
+static void jx_log(void *env, int status, const char *cat, const char *msg) {
+    (void)env;
+    fprintf(stderr, "[%s, %d]: %s\n", cat, status, msg);
+}
+
+#define SYM(n) n##TYPE n = (n##TYPE)dlsym(lib, #n); \
+    if (n == NULL) { fprintf(stderr, "no %s in the binary\n", #n); return 3; }
+
+int main(int argc, char **argv) {
+    int n_in, n_out, steps, k, i;
+    double h, t = 0.0, last = 0.0, *u, *y;
+    bool event = false, stop = false, early = false;
+    fmi3ValueReference *vr_in, *vr_out;
+    fmi3Instance c;
+    void *lib;
+    if (argc < 7) {
+        fprintf(stderr, "usage: lib token n_in n_out steps h vr...\n");
+        return 2;
+    }
+    n_in = atoi(argv[3]);
+    n_out = atoi(argv[4]);
+    steps = atoi(argv[5]);
+    h = strtod(argv[6], NULL);
+    if (argc != 7 + n_in + n_out) {
+        fprintf(stderr, "wrong number of value references\n");
+        return 2;
+    }
+    vr_in = calloc((size_t)n_in + 1, sizeof *vr_in);
+    vr_out = calloc((size_t)n_out + 1, sizeof *vr_out);
+    u = calloc((size_t)n_in + 1, sizeof *u);
+    y = calloc((size_t)n_out + 1, sizeof *y);
+    for (i = 0; i < n_in; ++i) {
+        vr_in[i] = (fmi3ValueReference)strtoul(argv[7 + i], NULL, 10);
+    }
+    for (i = 0; i < n_out; ++i) {
+        vr_out[i] = (fmi3ValueReference)strtoul(argv[7 + n_in + i], NULL, 10);
+    }
+    lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (lib == NULL) {
+        fprintf(stderr, "dlopen: %s\n", dlerror());
+        return 3;
+    }
+    {
+        SYM(fmi3InstantiateCoSimulation)
+        SYM(fmi3EnterInitializationMode)
+        SYM(fmi3ExitInitializationMode)
+        SYM(fmi3SetFloat64)
+        SYM(fmi3GetFloat64)
+        SYM(fmi3DoStep)
+        SYM(fmi3Terminate)
+        SYM(fmi3FreeInstance)
+        c = fmi3InstantiateCoSimulation("jaxility", argv[2], NULL, false, false, false,
+                                        false, NULL, 0, NULL, jx_log, NULL);
+        if (c == NULL) {
+            fprintf(stderr, "fmi3InstantiateCoSimulation failed\n");
+            return 4;
+        }
+        if (fmi3EnterInitializationMode(c, false, 0.0, 0.0, false, 0.0) > 1
+            || fmi3ExitInitializationMode(c) > 1) {
+            fprintf(stderr, "initialisation failed\n");
+            return 4;
+        }
+        for (k = 0; k < steps; ++k) {
+            for (i = 0; i < n_in; ++i) {
+                if (scanf("%lf", &u[i]) != 1) {
+                    fprintf(stderr, "step %d: expected %d inputs\n", k, n_in);
+                    return 2;
+                }
+            }
+            if ((n_in > 0
+                 && fmi3SetFloat64(c, vr_in, (size_t)n_in, u, (size_t)n_in) > 1)
+                || fmi3GetFloat64(c, vr_out, (size_t)n_out, y, (size_t)n_out) > 1) {
+                fprintf(stderr, "step %d: set or get failed\n", k);
+                return 5;
+            }
+            for (i = 0; i < n_out; ++i) {
+                printf(i ? " %.17g" : "%.17g", y[i]);
+            }
+            printf("\n");
+            if (fmi3DoStep(c, t, h, true, &event, &stop, &early, &last) > 1
+                || stop) {
+                fprintf(stderr, "step %d: doStep failed\n", k);
+                return 5;
+            }
+            t += h;
+        }
+        fmi3Terminate(c);
+        fmi3FreeInstance(c);
+    }
+    return 0;
+}
+"""
+
+
+@dataclass(frozen=True)
+class _Described:
+    """What a master needs from ``modelDescription.xml``."""
+
+    ident: str
+    token: str
+    """FMI 2.0's GUID, or FMI 3.0's instantiation token."""
+    vr_in: list[int]
+    vr_out: list[int]
+    step: float
+    version: str
+
+
+def _description(fmu: zipfile.ZipFile) -> _Described:
+    """The FMU's model identifier, GUID or token, its real (2.0) or Float64
+    (3.0) inputs' and outputs' value references in order, and its step."""
     from xml.etree import ElementTree
 
     root = ElementTree.fromstring(fmu.read("modelDescription.xml"))
     cs = root.find("CoSimulation")
     if cs is None:
         raise TargetError("the FMU is not a co-simulation FMU")
+    version = root.get("fmiVersion", "")
     ins, outs = [], []
-    for var in root.iter("ScalarVariable"):
-        if var.find("Real") is None:
-            continue
+    if version.startswith("3"):
+        listed = root.find("ModelVariables")
+        found = [] if listed is None else [v for v in listed if v.tag == "Float64"]
+        token = root.get("instantiationToken", "")
+    else:
+        found = [v for v in root.iter("ScalarVariable") if v.find("Real") is not None]
+        token = root.get("guid", "")
+    for var in found:
         if var.get("causality") == "input":
             ins.append(int(var.get("valueReference", "0")))
         elif var.get("causality") == "output":
             outs.append(int(var.get("valueReference", "0")))
     exp = root.find("DefaultExperiment")
     step = float(exp.get("stepSize", "0")) if exp is not None else 0.0
-    return cs.get("modelIdentifier", ""), root.get("guid", ""), ins, outs, step
+    return _Described(cs.get("modelIdentifier", ""), token, ins, outs, step, version)
+
+
+def _master_argv(
+    master: Path, library: Path, d: _Described, steps: int, h: float
+) -> list[str]:
+    return [
+        str(master),
+        str(library),
+        d.token,
+        str(len(d.vr_in)),
+        str(len(d.vr_out)),
+        str(steps),
+        repr(h),
+        *(str(v) for v in d.vr_in),
+        *(str(v) for v in d.vr_out),
+    ]
+
+
+def _master_rows(
+    ran: subprocess.CompletedProcess[str], rows: np.ndarray, n_out: int, what: str
+) -> np.ndarray:
+    lines = [ln for ln in ran.stdout.splitlines() if ln.strip()]
+    if ran.returncode != 0 or len(lines) != rows.shape[0]:
+        raise ToolchainError(
+            f"{what} exited {ran.returncode} after {len(lines)} of {rows.shape[0]} "
+            f"steps: {ran.stderr.strip()[-1500:]}"
+        )
+    return np.asarray([[float(w) for w in ln.split()] for ln in lines]).reshape(
+        rows.shape[0], n_out
+    )
+
+
+def _input_rows(inputs: Any, n_in: int) -> np.ndarray:
+    rows = np.asarray(inputs, dtype=np.float64)
+    rows = rows.reshape(rows.shape[0], -1) if rows.ndim else rows.reshape(1, 1)
+    if rows.shape[1] != n_in:
+        raise TargetError(
+            f"{rows.shape[1]} input columns for the FMU's {n_in} real inputs"
+        )
+    return rows
+
+
+def run_fmu(
+    fmu: Path | str,
+    inputs: Any,
+    *,
+    step_s: float | None = None,
+    timeout_s: float = 300.0,
+) -> np.ndarray:
+    """Step the FMU's binary for this host through jaxility's own FMI master
+    in C (FMI 2.0's or 3.0's, as the FMU is), compiled here with the host's
+    ``cc``: for each row of ``inputs`` (``(steps, n_inputs)``, the FMU's real
+    inputs in order) it sets the inputs, reads every real output and does one
+    communication step of ``step_s`` (default the FMU's ``stepSize``).
+    Returns the outputs, ``(steps, n_outputs)``.
+
+    Raises
+    ------
+    TargetError
+        The FMU has no binary for this host.
+    ToolchainError
+        The master does not build or run.
+    """
+    folder, suffix = _platform()
+    with zipfile.ZipFile(fmu) as z:
+        d = _description(z)
+        where = _host_tuple() if d.version.startswith("3") else folder
+        member = f"binaries/{where}/{d.ident}{suffix}"
+        if member not in z.namelist():
+            raise TargetError(f"{fmu} has no {member}")
+        blob = z.read(member)
+    rows = _input_rows(inputs, len(d.vr_in))
+    h = float(step_s if step_s is not None else d.step)
+    source = _MASTER3_C if d.version.startswith("3") else _MASTER_C
+    with tempfile.TemporaryDirectory(prefix="jaxility-fmu-run-") as tmp:
+        root = Path(tmp).resolve()
+        library = root / f"{d.ident}{suffix}"
+        library.write_bytes(blob)
+        (root / "fmu_master.c").write_text(source)
+        built = subprocess.run(
+            ["cc", "-O2", "-std=c99", "fmu_master.c", "-o", "fmu_master", "-ldl"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if built.returncode != 0:
+            raise ToolchainError(
+                f"the FMI master did not build: {built.stderr[-1500:]}"
+            )
+        ran = subprocess.run(
+            _master_argv(root / "fmu_master", library, d, rows.shape[0], h),
+            input="\n".join(" ".join(repr(float(v)) for v in r) for r in rows) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    return _master_rows(ran, rows, len(d.vr_out), f"the FMU's {where} binary")
 
 
 def run_fmu_in_image(
@@ -1693,9 +2790,11 @@ def run_fmu_in_image(
 ) -> np.ndarray:
     """Step an FMU's ``platform`` binary in the toolchain image's container.
 
-    A small FMI 2.0 co-simulation master (C, compiled there with the pinned
-    aarch64 compiler) loads ``binaries/linux64/<id>.so``, where an FMI 2.0
-    master on aarch64 Linux looks (:data:`FOLDERS`), and for each row
+    A small FMI co-simulation master (C, compiled there with the pinned
+    aarch64 compiler; FMI 2.0's or 3.0's, as the FMU is) loads
+    ``binaries/linux64/<id>.so`` for FMI 2.0, where an FMI 2.0 master on
+    aarch64 Linux looks (:data:`FOLDERS`), or ``binaries/aarch64-linux/<id>.so``
+    for FMI 3.0, and for each row
     of ``inputs`` (``(steps, n_inputs)``: the FMU's Real inputs in their
     order) sets the inputs, reads every Real output and does one
     communication step of ``step_s`` (default the FMU's ``stepSize``); no
@@ -1728,24 +2827,20 @@ def run_fmu_in_image(
             "in that image's container"
         )
     image_id(image)
-    rows = np.asarray(inputs, dtype=np.float64)
-    rows = rows.reshape(rows.shape[0], -1) if rows.ndim else rows.reshape(1, 1)
     with zipfile.ZipFile(fmu) as z:
-        ident, guid, vr_in, vr_out, default_step = _description(z)
-        member = f"binaries/{FOLDERS[platform]}/{ident}.so"
+        d = _description(z)
+        three = d.version.startswith("3")
+        member = f"binaries/{platform if three else FOLDERS[platform]}/{d.ident}.so"
         if member not in z.namelist():
             raise TargetError(f"{fmu} has no {member}")
         blob = z.read(member)
-    if rows.shape[1] != len(vr_in):
-        raise TargetError(
-            f"{rows.shape[1]} input columns for the FMU's {len(vr_in)} Real inputs"
-        )
-    h = float(step_s if step_s is not None else default_step)
+    rows = _input_rows(inputs, len(d.vr_in))
+    h = float(step_s if step_s is not None else d.step)
     cc = PI5.toolchain.name
     with tempfile.TemporaryDirectory(prefix="jaxility-fmu-run-") as tmp:
         root = Path(tmp).resolve()
-        (root / f"{ident}.so").write_bytes(blob)
-        (root / "fmu_master.c").write_text(_MASTER_C)
+        (root / f"{d.ident}.so").write_bytes(blob)
+        (root / "fmu_master.c").write_text(_MASTER3_C if three else _MASTER_C)
         built = subprocess.run(
             in_image(
                 image,
@@ -1761,17 +2856,9 @@ def run_fmu_in_image(
             raise ToolchainError(
                 f"the FMI master did not build in {image}: {built.stderr[-1500:]}"
             )
-        argv = [
-            str(root / "fmu_master"),
-            str(root / f"{ident}.so"),
-            guid,
-            str(len(vr_in)),
-            str(len(vr_out)),
-            str(rows.shape[0]),
-            repr(h),
-            *(str(v) for v in vr_in),
-            *(str(v) for v in vr_out),
-        ]
+        argv = _master_argv(
+            root / "fmu_master", root / f"{d.ident}.so", d, rows.shape[0], h
+        )
         ran = subprocess.run(
             in_image(image, argv, mounts=(root,), interactive=True),
             input="\n".join(" ".join(repr(float(v)) for v in r) for r in rows) + "\n",
@@ -1780,14 +2867,8 @@ def run_fmu_in_image(
             timeout=timeout_s,
             check=False,
         )
-    lines = [ln for ln in ran.stdout.splitlines() if ln.strip()]
-    if ran.returncode != 0 or len(lines) != rows.shape[0]:
-        raise ToolchainError(
-            f"the FMU's {platform} binary in {image} exited {ran.returncode} after "
-            f"{len(lines)} of {rows.shape[0]} steps: {ran.stderr.strip()[-1500:]}"
-        )
-    return np.asarray([[float(w) for w in ln.split()] for ln in lines]).reshape(
-        rows.shape[0], len(vr_out)
+    return _master_rows(
+        ran, rows, len(d.vr_out), f"the FMU's {platform} binary in {image}"
     )
 
 
@@ -1854,8 +2935,10 @@ def platform_parity(
 
 
 __all__ = [
+    "FMI_VERSIONS",
     "FOLDERS",
     "PLATFORMS",
+    "TUPLES",
     "FmuBinary",
     "FmuExport",
     "FmuVariable",
@@ -1863,5 +2946,6 @@ __all__ = [
     "PlantParity",
     "export_fmu",
     "platform_parity",
+    "run_fmu",
     "run_fmu_in_image",
 ]

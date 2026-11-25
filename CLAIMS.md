@@ -274,6 +274,22 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   position as the host binary. A platform jaxility does not build for is
   refused by name; `linux64` without an x86_64 Linux compiler says which it
   needs. Evidence: `test/hil/test_fmu_in_image.py` (slow tier).
+- **An FMI 3.0 FMU, each binary under its platform tuple**
+  (`export_fmu(..., fmi_version="3.0")`, `run_fmu`). The same binary behind
+  the FMI 3.0 co-simulation functions, its description to FMI 3.0's schema
+  (FMPy validates it), the host's binary under `binaries/aarch64-darwin/` and
+  the aarch64 Linux one under `binaries/aarch64-linux/`, where FMPy's FMI 3.0
+  loader on aarch64 Linux looks. The DC motor's speed PI over its 600-step
+  closed loop: through jaxility's own FMI 3.0 master in C on this host, and
+  through FMPy's FMI 3.0 slave, the build's voltages bit for bit; its aarch64
+  Linux binary in the image's linux/arm64 container (not a board), exact (max
+  error 0). The mass-spring-damper's FMI 3.0 binary steps as its FMI 2.0 one,
+  bit for bit, and its aarch64 Linux one is within the export's bound of the
+  engine's run (velocity 5.1e-12, as the host's). FMI 2.0's export is
+  unchanged byte for byte. Asking for both Linux binaries is accepted; the
+  x86_64 one without `x86_64-linux-gnu-gcc` on `PATH` is refused naming it,
+  before anything is compiled. Evidence: `test/unit/test_fmu3_export.py`,
+  `test/hil/test_fmu3_in_image.py` (slow tier).
 - **Fixed point** (`jaxility.lowering.to_fixed_point`,
   `jaxility.build_fixed_point`). A PI with stated ranges and jaxonomy's
   saturated `PIDController2DOF` with recorded ranges run in closed loop at 16

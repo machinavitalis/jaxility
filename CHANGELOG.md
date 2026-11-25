@@ -80,6 +80,14 @@ live in commits, not here.
   one 64-bit Linux folder, where an FMI 2.0 master on aarch64 Linux loads it.
   An aarch64 Linux binary runs in the image's container through an FMI 2.0
   master in C, a plant's held to the engine's run by the export's bound.
+- **An FMI 3.0 co-simulation export** (`export_fmu(..., fmi_version="3.0")`,
+  `jaxility.fmu.TUPLES`, `FMI_VERSIONS`, `FmuExport.fmi_version`,
+  `jaxility.fmu.run_fmu`). Each binary goes under its platform tuple
+  (`binaries/aarch64-darwin/`, `binaries/aarch64-linux/`,
+  `binaries/x86_64-linux/`), so one FMU carries both 64-bit Linux binaries;
+  the description is FMI 3.0's and the binary exports every `fmi3*` function.
+  FMI 2.0 stays the default, unchanged. `run_fmu` steps the host's binary
+  through jaxility's own FMI 2.0 or 3.0 master in C.
 - **A continuous plant as an FMU** (`export_fmu(plant, step_s=,
   method=)`, `jaxility.lowering.integrated_step`, `IntegratedStep`,
   `jaxility.fmu.PlantParity`). A jaxonomy plant is integrated at a fixed

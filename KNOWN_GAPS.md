@@ -559,10 +559,11 @@ API takes scalar and vector signals only (`double`). Only
 `build_function` builds of a `discrete_step` are packaged; a fixed-point or
 an OCP controller is not.
 
-### FMU export: FMI 2.0 co-simulation, for this host and aarch64 Linux
+### FMU export: FMI 2.0 and 3.0 co-simulation, for this host and aarch64 Linux
 
-`jaxility.fmu.export_fmu` writes FMI 2.0 co-simulation only: no FMI 3.0 and
-no model exchange (a step function has no derivatives to expose). The binary
+`jaxility.fmu.export_fmu` writes co-simulation only, FMI 2.0 by default or
+FMI 3.0 (`fmi_version="3.0"`): no model exchange (a step function has no
+derivatives to expose) and no scheduled execution. The binary
 is built for the build host (`darwin64` or `linux64`) with its compiler, and
 `platforms=` adds `aarch64-linux` (the pinned aarch64 Linux compiler, in the
 toolchain image) and `linux64` (`x86_64-linux-gnu-gcc` on `PATH`); any other
@@ -603,6 +604,30 @@ peak over the run (so an unstable plant is held to its digits, not to an
 absolute distance it cannot keep). A step that holds it is searched among
 divisors of the refused step, down to a thousandth, by the step's JAX run
 rather than its C.
+
+FMI 3.0 (`fmi_version="3.0"`) carries over everything above, with these
+differences. Each binary sits under its platform tuple
+(`binaries/aarch64-darwin/`, `binaries/aarch64-linux/`, `binaries/x86_64-linux/`),
+so one FMU can carry both 64-bit Linux binaries; FMI 2.0's names
+(`linux64`, `darwin64`) are refused there. The description has `Float64`
+variables (a vector port still one scalar per element, not an FMI 3.0 array),
+an `instantiationToken` and the independent `time` (its value reference after
+the others, which are FMI 2.0's), and no `SourceFiles`: with `sources=True`
+the C is listed in `sources/buildDescription.xml`. The binary exports every
+FMI 3.0 function; those of model exchange, scheduled execution, event mode,
+clocks, intermediate update, the FMU state and derivatives refuse with the
+reason logged (`hasEventMode`, `providesIntermediateUpdate`,
+`canGetAndSetFMUState`, `providesDirectionalDerivatives` and
+`providesAdjointDerivatives` are false). Run so far: the host's binary
+through jaxility's own FMI 3.0 master in C and through FMPy's FMI 3.0 slave,
+and the aarch64 Linux one through jaxility's master in the toolchain image's
+linux/arm64 container (not FMPy there, not a board). FMPy's
+`supported_platforms()` helper does not list `aarch64-linux` (it knows x86_64
+and i686 Linux only), though its FMI 3.0 loader opens
+`binaries/<its platform tuple>/`. The `x86_64-linux` binary needs
+`x86_64-linux-gnu-gcc` on `PATH`, which this machine does not have: an FMI 3.0
+FMU with both Linux binaries has not been built, and asking for one is refused
+naming the compiler before anything is compiled.
 
 ### Live tuning: an XCP subset on the step server, not the deployed runtime
 
