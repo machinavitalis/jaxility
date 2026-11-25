@@ -555,14 +555,22 @@ API takes scalar and vector signals only (`double`). Only
 `build_function` builds of a `discrete_step` are packaged; a fixed-point or
 an OCP controller is not.
 
-### FMU export: FMI 2.0 co-simulation, for this host
+### FMU export: FMI 2.0 co-simulation, for this host and aarch64 Linux
 
 `jaxility.fmu.export_fmu` writes FMI 2.0 co-simulation only: no FMI 3.0 and
 no model exchange (a step function has no derivatives to expose). The binary
-is built for the build host (`darwin64` or `linux64`) with its compiler; only
-the macOS one has been built and run (the Linux path is not exercised). An
-FMU for another platform or an Arm target is not built, and a build for a
-target other than the host is refused. It takes `build_function` builds of a
+is built for the build host (`darwin64` or `linux64`) with its compiler, and
+`platforms=` adds `aarch64-linux` (the pinned aarch64 Linux compiler, in the
+toolchain image) and `linux64` (`x86_64-linux-gnu-gcc` on `PATH`); any other
+platform, and a build for a target other than the host, is refused. Run so
+far: the macOS binary on this host, and the aarch64 Linux one in the toolchain
+image's linux/arm64 container through jaxility's own FMI 2.0 master in C (not
+FMPy, not a board). The `linux64` binary has not been built: this machine has
+no x86_64 Linux compiler (the toolchain image builds for aarch64 only, and
+nothing is downloaded), so a `linux64` FMU from jaxility is untested. FMI 2.0
+names no aarch64 platform: the binary sits under FMI 3.0's
+`binaries/aarch64-linux/`, where FMPy on an aarch64 Linux host does not look
+(it reads `binaries/linux64/`; pass its `libraryPath`). It takes `build_function` builds of a
 `discrete_step` or an `integrated_step` (Real scalars and vectors; a
 fixed-point or an OCP controller is not exported). The
 communication step is a whole number of the step's period (the inputs held

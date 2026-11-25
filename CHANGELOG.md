@@ -70,6 +70,14 @@ live in commits, not here.
   step and its variables' causality, variability, units and start values; it
   holds no source, model document or Python unless `sources=True`. Its
   `manifest.json` attests the `.fmu` and chains to the build's manifest.
+- **An FMU for Linux** (`export_fmu(..., platforms=("aarch64-linux",
+  "linux64"))`, `FmuExport.platforms`, `FmuBinary`,
+  `jaxility.fmu.run_fmu_in_image`, `platform_parity`). One FMU carries a
+  binary per platform, the same C compiled with each platform's compiler:
+  `aarch64-linux` with the pinned aarch64 Linux compiler, in the toolchain
+  image when it is not on `PATH`; `linux64` with `x86_64-linux-gnu-gcc`. An
+  aarch64 Linux binary runs in the image's container through an FMI 2.0
+  master in C, a plant's held to the engine's run by the export's bound.
 - **A continuous plant as an FMU** (`export_fmu(plant, step_s=,
   method=)`, `jaxility.lowering.integrated_step`, `IntegratedStep`,
   `jaxility.fmu.PlantParity`). A jaxonomy plant is integrated at a fixed

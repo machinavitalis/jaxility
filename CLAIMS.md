@@ -260,6 +260,19 @@ near identity — large-attitude geodesic cost is a documented follow-on).
   plant within its bound is refused naming one that does (`0.0625 s` for a
   refused `0.25 s`); a plant given no step, or with a sampled block, is
   refused by name. Evidence: `test/unit/test_fmu_plant.py`.
+- **One FMU, a binary for aarch64 Linux beside the host's**
+  (`export_fmu(..., platforms=("aarch64-linux",))`, `FmuExport.platforms`,
+  `run_fmu_in_image`, `platform_parity`). The same generated C compiled with
+  the pinned aarch64 Linux compiler in the toolchain image, under
+  `binaries/aarch64-linux/`, the manifest naming the compiler and the image;
+  FMPy validates the FMU. Stepped in the image's linux/arm64 container by an
+  FMI 2.0 master in C (not on a board): the DC motor's speed PI, over its
+  600-step closed loop's inputs, matches the build's own step exactly (within
+  the host `float64` row, as the host binary); the mass-spring-damper plant's
+  binary is within the export's bound of the engine's run, 8.9e-12 on
+  position as the host binary. A platform jaxility does not build for is
+  refused by name; `linux64` without an x86_64 Linux compiler says which it
+  needs. Evidence: `test/hil/test_fmu_in_image.py` (slow tier).
 - **Fixed point** (`jaxility.lowering.to_fixed_point`,
   `jaxility.build_fixed_point`). A PI with stated ranges and jaxonomy's
   saturated `PIDController2DOF` with recorded ranges run in closed loop at 16

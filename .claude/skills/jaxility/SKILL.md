@@ -191,6 +191,14 @@ against the engine's own run over `parity_steps` steps with
 `parity_inputs` held is `fmu.parity` and `fmu/parity.json`; a step that
 does not hold the plant within `tolerance` plus `rel_tolerance` of each
 output's peak (`1e-6` each by default) is refused naming one that does. Each port's unit comes from the model.
+`platforms=("aarch64-linux",)` adds a binary for aarch64 Linux beside the
+host's (the pinned aarch64 compiler, in the toolchain image when it is not on
+`PATH`), under `binaries/aarch64-linux/`; `fmu.platforms` lists each binary
+with its compiler and where it was built. `jaxility.fmu.run_fmu_in_image(path,
+inputs)` steps that binary in the image's container (set the inputs, read the
+outputs, `doStep`, each row), and `platform_parity(fmu, "aarch64-linux")`
+holds a plant's to the engine's run as the export held the host's.
+`"linux64"` needs `x86_64-linux-gnu-gcc` on `PATH`.
 
 For a host build, `jaxility.testing.validate_translation(bundle, f, cf,
 source_model=..., n_steps=..., dt_s=..., quantities=index_quantities(...))`

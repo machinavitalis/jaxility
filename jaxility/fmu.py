@@ -48,6 +48,16 @@ is the ``.fmu`` (its BLAKE3), its source handle the step build's manifest
 hash, so ``jaxility verify manifest.json --artifact <name>.fmu`` checks the
 file and the chain leads back to the build. What an FMU from jaxility does not
 do is in ``KNOWN_GAPS.md`` ("FMU export").
+
+``platforms=`` adds binaries for other platforms to the same FMU, the same C
+compiled with a compiler for each: ``aarch64-linux`` with the pinned aarch64
+Linux compiler (the Pi 5's), in the toolchain image when it is not on
+``PATH`` (``JAXILITY_TOOLCHAIN_IMAGE``), under ``binaries/aarch64-linux/``
+(FMI 2.0 names no aarch64 platform: FMI 3.0's tuple); ``linux64`` with an
+x86_64 Linux compiler (``x86_64-linux-gnu-gcc``) on ``PATH``.
+:func:`run_fmu_in_image` steps an ``aarch64-linux`` binary in the image's
+container through a small FMI 2.0 master in C, and :func:`platform_parity`
+holds a plant's to the engine's run as the export holds the host's.
 """
 
 from __future__ import annotations
@@ -168,6 +178,30 @@ class FmuExport:
     """The :class:`~jaxility.FunctionBuild` whose C the binary is."""
     parity: PlantParity | None = None
     """For a continuous plant: its integration against the engine's run."""
+    platforms: tuple[FmuBinary, ...] = ()
+    """Each binary the FMU carries, the host's first."""
+
+
+@dataclass(frozen=True)
+class FmuBinary:
+    """One platform's binary inside an FMU."""
+
+    platform: str
+    """FMI's folder name: ``darwin64``, ``linux64`` or ``aarch64-linux``."""
+    member: str
+    """``binaries/<platform>/<name>.<ext>``."""
+    binary_hash: str
+    """BLAKE3 hex of the binary."""
+    compiler: str
+    """The compiler and its version (``"aarch64-none-linux-gnu-gcc 15.2.1"``)."""
+    built_in: str
+    """Where it was compiled: this host, or a toolchain image's container."""
+
+
+PLATFORMS = ("darwin64", "linux64", "aarch64-linux")
+"""The platforms an FMU from jaxility carries binaries for."""
+
+_LINUX64_CC = "x86_64-linux-gnu-gcc"
 
 
 def _platform() -> tuple[str, str]:
@@ -1130,7 +1164,7 @@ FMI2_EXPORT fmi2Status fmi2GetStringStatus(fmi2Component c, const fmi2StatusKind
 
 def _link_flags(name: str, suffix: str) -> list[str]:
     """Name the library by itself (not its path) and strip local symbols."""
-    if sys.platform == "darwin":
+    if suffix == ".dylib":
         return [f"-Wl,-install_name,@rpath/{name}{suffix}", "-Wl,-x"]
     return [f"-Wl,-soname,{name}{suffix}", "-s"]
 
@@ -1141,6 +1175,7 @@ def _compile(
     name: str,
     suffix: str,
     timeout_s: float,
+    image: str | None = None,
 ) -> bytes:
     from .builder_function import HOST_CFLAGS
 
@@ -1161,6 +1196,10 @@ def _compile(
             *_link_flags(name, suffix),
             "-lm",
         ]
+        if image is not None:
+            from .toolchain_image import in_image
+
+            argv = in_image(image, argv, cwd=root)
         done = subprocess.run(
             argv, cwd=root, capture_output=True, text=True, timeout=timeout_s
         )
@@ -1170,6 +1209,60 @@ def _compile(
                 f"{done.stderr[-2000:]}"
             )
         return (root / f"{name}{suffix}").read_bytes()
+
+
+def _platform_compiler(platform: str) -> tuple[str, str | None, str, str]:
+    """``(compiler, image or None, version, where)`` for another platform's
+    binary; refused by name when this machine has no compiler for it."""
+    import shutil
+
+    from .builder_cross import verify_toolchain_installed
+    from .targets import PI5
+    from .toolchain_image import ENV, image_for, image_platform
+
+    if platform == "aarch64-linux":
+        cc = PI5.toolchain.name
+        version = verify_toolchain_installed(PI5)  # in the image when it is there
+        image = image_for(cc)
+        where = (
+            "this host"
+            if image is None
+            else f"the {image} image's {image_platform(image)} container"
+        )
+        return cc, image, version, where
+    if platform == "linux64":
+        if shutil.which(_LINUX64_CC) is None:
+            raise ToolchainError(
+                f"no compiler for linux64 (x86_64 Linux) on this machine: "
+                f"{_LINUX64_CC} is not on PATH, and the toolchain image ({ENV}) "
+                "builds for aarch64 only; nothing is downloaded"
+            )
+        done = subprocess.run(
+            [_LINUX64_CC, "-dumpfullversion"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return _LINUX64_CC, None, done.stdout.strip() or "unknown", "this host"
+    raise ToolchainError(
+        f"no compiler for {platform} on this machine: a {platform} binary is built "
+        "on its own host"
+    )
+
+
+def _platforms(asked: Sequence[str] | None, host: str) -> list[str]:
+    """The host's platform first, then the others asked, each once."""
+    out = [host]
+    for p in asked or ():
+        if p not in PLATFORMS:
+            raise TargetError(
+                f"an FMU from jaxility carries binaries for {', '.join(PLATFORMS)}; "
+                f"{p!r} is not one of them"
+            )
+        if p not in out:
+            out.append(p)
+    return out
 
 
 def _zip(members: Mapping[str, bytes]) -> bytes:
@@ -1201,6 +1294,7 @@ def export_fmu(
     rel_tolerance: float = 1e-6,
     parity_steps: int = 1000,
     parity_inputs: Sequence[Any] | None = None,
+    platforms: Sequence[str] | None = None,
 ) -> FmuExport:
     """Write an FMI 2.0 co-simulation FMU of a built step, and its manifest.
 
@@ -1244,6 +1338,11 @@ def export_fmu(
         is bound by ``tolerance + rel_tolerance * peak``, its peak the largest
         magnitude over the run (both ``1e-6`` by default); the steps compared
         (default 1000), and each input port's held value (default zero).
+    platforms
+        Other platforms to carry a binary for, beside the host's (always
+        built): ``"aarch64-linux"`` (the pinned aarch64 Linux compiler, in the
+        toolchain image when it is not on ``PATH``) or ``"linux64"`` (an
+        x86_64 Linux compiler on ``PATH``). Any other is refused by name.
 
     Returns
     -------
@@ -1261,7 +1360,7 @@ def export_fmu(
         A plant that its step does not hold within the bound, naming a step
         that does.
     ToolchainError
-        The host compiler is missing or the compile fails.
+        The host compiler, or a platform's, is missing or the compile fails.
     """
     from .builder_function import _host_compiler_version
     from .firmware import _api_header, _api_source, controller_of
@@ -1273,6 +1372,7 @@ def export_fmu(
     from .lowering import IntegratedStep
 
     folder, suffix = _platform()
+    wanted = _platforms(platforms, folder)
     build = _step_build(source, out, input_shapes, name, (step_s, period_s, method))
     step = build.source
     if step is None:
@@ -1325,12 +1425,41 @@ def export_fmu(
     version = _host_compiler_version(build.target)
     binary = _compile(compiler, compiled, ctl.name, suffix, timeout_s)
     listed = sorted(rel for rel in compiled if rel.endswith(".c")) if sources else []
+    host_member = f"binaries/{folder}/{ctl.name}{suffix}"
     members = {
         "modelDescription.xml": _model_description(
             ctl, variables, guid, listed, _integration(step)
         ).encode(),
-        f"binaries/{folder}/{ctl.name}{suffix}": binary,
+        host_member: binary,
     }
+    binaries = [
+        FmuBinary(
+            platform=folder,
+            member=host_member,
+            binary_hash=blake3.blake3(binary).hexdigest(),
+            compiler=f"{compiler} {version}",
+            built_in="this host",
+        )
+    ]
+    versions = {build.target.toolchain.name: version, "fmi": FMI_VERSION}
+    for other in wanted[1:]:
+        from .toolchain_image import manifest_entries
+
+        cc, image, cc_version, where = _platform_compiler(other)
+        blob = _compile(cc, compiled, ctl.name, ".so", timeout_s, image=image)
+        member = f"binaries/{other}/{ctl.name}.so"
+        members[member] = blob
+        binaries.append(
+            FmuBinary(
+                platform=other,
+                member=member,
+                binary_hash=blake3.blake3(blob).hexdigest(),
+                compiler=f"{cc} {cc_version}",
+                built_in=where,
+            )
+        )
+        versions[cc] = cc_version
+        versions.update(manifest_entries(cc))
     if sources:
         members.update({f"sources/{rel}": data for rel, data in compiled.items()})
     payload = _zip(members)
@@ -1340,7 +1469,7 @@ def export_fmu(
     manifest = Manifest(
         schema_version=SCHEMA_VERSION_V0,
         source_attestation_handle=build.manifest.content_hash(),
-        toolchain_versions={build.target.toolchain.name: version, "fmi": FMI_VERSION},
+        toolchain_versions=versions,
         target_profile_hash=build.target.hash,
         artifact_content_hash=blake3.blake3(payload).digest(),
         build_timestamp_utc=(
@@ -1367,7 +1496,348 @@ def export_fmu(
         manifest_path=manifest_path,
         build=build,
         parity=parity,
+        platforms=tuple(binaries),
     )
 
 
-__all__ = ["FmuExport", "FmuVariable", "OutputParity", "PlantParity", "export_fmu"]
+_MASTER_C = r"""/* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 The Jaxility Authors
+ *
+ * GENERATED by jaxility.fmu -- a minimal FMI 2.0 co-simulation master: loads
+ * <lib>, instantiates it, and for each step reads the inputs on stdin, sets
+ * them, prints the outputs (%.17g) and does one communication step.
+ *   argv: lib guid n_in n_out steps h vr_in... vr_out...
+ */
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef void *fmi2Component;
+typedef unsigned int fmi2ValueReference;
+typedef struct {
+    void (*logger)(void *, const char *, int, const char *, const char *, ...);
+    void *(*allocateMemory)(size_t, size_t);
+    void (*freeMemory)(void *);
+    void (*stepFinished)(void *, int);
+    void *componentEnvironment;
+} fmi2CallbackFunctions;
+
+typedef fmi2Component (*fmi2InstantiateTYPE)(const char *, int, const char *,
+                                              const char *,
+                                              const fmi2CallbackFunctions *, int,
+                                              int);
+typedef int (*fmi2SetupExperimentTYPE)(fmi2Component, int, double, double, int,
+                                       double);
+typedef int (*fmi2EnterInitializationModeTYPE)(fmi2Component);
+typedef int (*fmi2ExitInitializationModeTYPE)(fmi2Component);
+typedef int (*fmi2SetRealTYPE)(fmi2Component, const fmi2ValueReference *,
+                               size_t, const double *);
+typedef int (*fmi2GetRealTYPE)(fmi2Component, const fmi2ValueReference *,
+                               size_t, double *);
+typedef int (*fmi2DoStepTYPE)(fmi2Component, double, double, int);
+typedef int (*fmi2TerminateTYPE)(fmi2Component);
+typedef void (*fmi2FreeInstanceTYPE)(fmi2Component);
+
+static void jx_log(void *env, const char *name, int status, const char *cat,
+                   const char *msg, ...) {
+    va_list ap;
+    (void)env;
+    fprintf(stderr, "%s [%s, %d]: ", name, cat, status);
+    va_start(ap, msg);
+    vfprintf(stderr, msg, ap);
+    va_end(ap);
+    fprintf(stderr, "\n");
+}
+
+#define SYM(n) n##TYPE n = (n##TYPE)dlsym(lib, #n); \
+    if (n == NULL) { fprintf(stderr, "no %s in the binary\n", #n); return 3; }
+
+int main(int argc, char **argv) {
+    int n_in, n_out, steps, k, i;
+    double h, t = 0.0, *u, *y;
+    fmi2ValueReference *vr_in, *vr_out;
+    fmi2CallbackFunctions cb = {jx_log, calloc, free, NULL, NULL};
+    fmi2Component c;
+    void *lib;
+    if (argc < 7) {
+        fprintf(stderr, "usage: lib guid n_in n_out steps h vr...\n");
+        return 2;
+    }
+    n_in = atoi(argv[3]);
+    n_out = atoi(argv[4]);
+    steps = atoi(argv[5]);
+    h = strtod(argv[6], NULL);
+    if (argc != 7 + n_in + n_out) {
+        fprintf(stderr, "wrong number of value references\n");
+        return 2;
+    }
+    vr_in = calloc((size_t)n_in + 1, sizeof *vr_in);
+    vr_out = calloc((size_t)n_out + 1, sizeof *vr_out);
+    u = calloc((size_t)n_in + 1, sizeof *u);
+    y = calloc((size_t)n_out + 1, sizeof *y);
+    for (i = 0; i < n_in; ++i) {
+        vr_in[i] = (fmi2ValueReference)strtoul(argv[7 + i], NULL, 10);
+    }
+    for (i = 0; i < n_out; ++i) {
+        vr_out[i] = (fmi2ValueReference)strtoul(argv[7 + n_in + i], NULL, 10);
+    }
+    lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (lib == NULL) {
+        fprintf(stderr, "dlopen: %s\n", dlerror());
+        return 3;
+    }
+    {
+        SYM(fmi2Instantiate)
+        SYM(fmi2SetupExperiment)
+        SYM(fmi2EnterInitializationMode)
+        SYM(fmi2ExitInitializationMode)
+        SYM(fmi2SetReal)
+        SYM(fmi2GetReal)
+        SYM(fmi2DoStep)
+        SYM(fmi2Terminate)
+        SYM(fmi2FreeInstance)
+        c = fmi2Instantiate("jaxility", 1, argv[2], "file:///", &cb, 0, 0);
+        if (c == NULL) {
+            fprintf(stderr, "fmi2Instantiate failed\n");
+            return 4;
+        }
+        if (fmi2SetupExperiment(c, 0, 0.0, 0.0, 0, 0.0) > 1
+            || fmi2EnterInitializationMode(c) > 1
+            || fmi2ExitInitializationMode(c) > 1) {
+            fprintf(stderr, "initialisation failed\n");
+            return 4;
+        }
+        for (k = 0; k < steps; ++k) {
+            for (i = 0; i < n_in; ++i) {
+                if (scanf("%lf", &u[i]) != 1) {
+                    fprintf(stderr, "step %d: expected %d inputs\n", k, n_in);
+                    return 2;
+                }
+            }
+            if ((n_in > 0 && fmi2SetReal(c, vr_in, (size_t)n_in, u) > 1)
+                || fmi2GetReal(c, vr_out, (size_t)n_out, y) > 1) {
+                fprintf(stderr, "step %d: set or get failed\n", k);
+                return 5;
+            }
+            for (i = 0; i < n_out; ++i) {
+                printf(i ? " %.17g" : "%.17g", y[i]);
+            }
+            printf("\n");
+            if (fmi2DoStep(c, t, h, 1) > 1) {
+                fprintf(stderr, "step %d: doStep failed\n", k);
+                return 5;
+            }
+            t += h;
+        }
+        fmi2Terminate(c);
+        fmi2FreeInstance(c);
+    }
+    return 0;
+}
+"""
+
+
+def _description(fmu: zipfile.ZipFile) -> tuple[str, str, list[int], list[int], float]:
+    """``(model identifier, guid, input value refs, output value refs, step)``
+    of the FMU's ``modelDescription.xml`` (its Real variables, in order)."""
+    from xml.etree import ElementTree
+
+    root = ElementTree.fromstring(fmu.read("modelDescription.xml"))
+    cs = root.find("CoSimulation")
+    if cs is None:
+        raise TargetError("the FMU is not a co-simulation FMU")
+    ins, outs = [], []
+    for var in root.iter("ScalarVariable"):
+        if var.find("Real") is None:
+            continue
+        if var.get("causality") == "input":
+            ins.append(int(var.get("valueReference", "0")))
+        elif var.get("causality") == "output":
+            outs.append(int(var.get("valueReference", "0")))
+    exp = root.find("DefaultExperiment")
+    step = float(exp.get("stepSize", "0")) if exp is not None else 0.0
+    return cs.get("modelIdentifier", ""), root.get("guid", ""), ins, outs, step
+
+
+def run_fmu_in_image(
+    fmu: Path | str,
+    inputs: Any,
+    *,
+    platform: str = "aarch64-linux",
+    image: str | None = None,
+    step_s: float | None = None,
+    timeout_s: float = 300.0,
+) -> np.ndarray:
+    """Step an FMU's ``platform`` binary in the toolchain image's container.
+
+    A small FMI 2.0 co-simulation master (C, compiled there with the pinned
+    aarch64 compiler) loads ``binaries/<platform>/<id>.so``, and for each row
+    of ``inputs`` (``(steps, n_inputs)``: the FMU's Real inputs in their
+    order) sets the inputs, reads every Real output and does one
+    communication step of ``step_s`` (default the FMU's ``stepSize``); no
+    pull, no network. Returns the outputs, ``(steps, n_outputs)``. The machine
+    is a Linux container on this build host, not a board.
+
+    Raises
+    ------
+    ToolchainError
+        No image is named (``JAXILITY_TOOLCHAIN_IMAGE``), or the master does
+        not build or run.
+    TargetError
+        ``platform`` is not ``aarch64-linux`` (the image's), or the FMU has no
+        binary for it.
+    """
+    import os
+
+    from .targets import PI5
+    from .toolchain_image import ENV, image_id, in_image
+
+    if platform != "aarch64-linux":
+        raise TargetError(
+            "jaxility runs an FMU's binary in the toolchain image's aarch64 "
+            f"container: aarch64-linux, not {platform!r}"
+        )
+    image = image or os.environ.get(ENV) or None
+    if image is None:
+        raise ToolchainError(
+            f"no toolchain image is named ({ENV}): an aarch64-linux binary runs "
+            "in that image's container"
+        )
+    image_id(image)
+    rows = np.asarray(inputs, dtype=np.float64)
+    rows = rows.reshape(rows.shape[0], -1) if rows.ndim else rows.reshape(1, 1)
+    with zipfile.ZipFile(fmu) as z:
+        ident, guid, vr_in, vr_out, default_step = _description(z)
+        member = f"binaries/{platform}/{ident}.so"
+        if member not in z.namelist():
+            raise TargetError(f"{fmu} has no {member}")
+        blob = z.read(member)
+    if rows.shape[1] != len(vr_in):
+        raise TargetError(
+            f"{rows.shape[1]} input columns for the FMU's {len(vr_in)} Real inputs"
+        )
+    h = float(step_s if step_s is not None else default_step)
+    cc = PI5.toolchain.name
+    with tempfile.TemporaryDirectory(prefix="jaxility-fmu-run-") as tmp:
+        root = Path(tmp).resolve()
+        (root / f"{ident}.so").write_bytes(blob)
+        (root / "fmu_master.c").write_text(_MASTER_C)
+        built = subprocess.run(
+            in_image(
+                image,
+                [cc, "-O2", "-std=c99", "fmu_master.c", "-o", "fmu_master", "-ldl"],
+                cwd=root,
+            ),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if built.returncode != 0:
+            raise ToolchainError(
+                f"the FMI master did not build in {image}: {built.stderr[-1500:]}"
+            )
+        argv = [
+            str(root / "fmu_master"),
+            str(root / f"{ident}.so"),
+            guid,
+            str(len(vr_in)),
+            str(len(vr_out)),
+            str(rows.shape[0]),
+            repr(h),
+            *(str(v) for v in vr_in),
+            *(str(v) for v in vr_out),
+        ]
+        ran = subprocess.run(
+            in_image(image, argv, mounts=(root,), interactive=True),
+            input="\n".join(" ".join(repr(float(v)) for v in r) for r in rows) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    lines = [ln for ln in ran.stdout.splitlines() if ln.strip()]
+    if ran.returncode != 0 or len(lines) != rows.shape[0]:
+        raise ToolchainError(
+            f"the FMU's {platform} binary in {image} exited {ran.returncode} after "
+            f"{len(lines)} of {rows.shape[0]} steps: {ran.stderr.strip()[-1500:]}"
+        )
+    return np.asarray([[float(w) for w in ln.split()] for ln in lines]).reshape(
+        rows.shape[0], len(vr_out)
+    )
+
+
+def platform_parity(
+    export: FmuExport, platform: str, *, image: str | None = None
+) -> PlantParity:
+    """A plant's ``platform`` binary against the engine's run, as the export
+    held the host's: the same steps, held inputs and bound per output, the
+    binary stepped in the toolchain image's container
+    (:func:`run_fmu_in_image`).
+
+    Raises
+    ------
+    TargetError
+        ``export`` is a controller's FMU (its binary is compared with its
+        build's step, not with the engine's run of a plant).
+    """
+    import jax.numpy as jnp
+
+    host = export.parity
+    step = export.build.source
+    if host is None or step is None:
+        raise TargetError(
+            "platform_parity takes a plant's FMU, whose parity is against the "
+            "engine's run; a controller's binary is compared with its build's step"
+        )
+    shapes = [tuple(s) for s in step.in_shapes[1:]]
+    held = [
+        jnp.asarray(np.asarray(v, dtype=np.float64).reshape(s))
+        for v, s in zip(host.inputs, shapes)
+    ]
+    engine = _engine_outputs(step, held, host.steps)
+    flat = np.asarray([float(x) for v in host.inputs for x in v], dtype=np.float64)
+    got = run_fmu_in_image(
+        export.path,
+        np.tile(flat, (host.steps, 1)),
+        platform=platform,
+        image=image,
+    )
+    cuts = np.cumsum([e.shape[1] for e in engine])[:-1]
+    errors = _errors(engine, np.split(got, cuts, axis=1))
+    outputs = tuple(
+        OutputParity(
+            name=h.name,
+            max_abs_error=e,
+            tolerance=h.tolerance,
+            rel_tolerance=h.rel_tolerance,
+            peak=h.peak,
+            bound=h.bound,
+            passed=e <= h.bound,
+        )
+        for h, e in zip(host.outputs, errors)
+    )
+    return PlantParity(
+        method=host.method,
+        step_s=host.step_s,
+        steps=host.steps,
+        inputs=host.inputs,
+        engine_rtol=host.engine_rtol,
+        engine_atol=host.engine_atol,
+        outputs=outputs,
+        passed=all(o.passed for o in outputs),
+    )
+
+
+__all__ = [
+    "PLATFORMS",
+    "FmuBinary",
+    "FmuExport",
+    "FmuVariable",
+    "OutputParity",
+    "PlantParity",
+    "export_fmu",
+    "platform_parity",
+    "run_fmu_in_image",
+]
