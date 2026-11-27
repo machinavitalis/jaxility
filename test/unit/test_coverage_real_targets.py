@@ -121,10 +121,11 @@ def test_every_unsupported_operation_is_named_by_the_table_and_the_walk() -> Non
         return builder.build(name="law")
 
     step = discrete_step(build(), input_shapes=((),))
-    # The step lane takes the dead zone's branch; the OCP lane refuses it.
-    for lane, branch in (
-        ("step", set()),
-        ("ocp", {"compare[traced]", "jnp.where[traced]"}),
+    # The step lane takes the dead zone's branch, and refuses the loop only for
+    # want of a bound; the OCP lane refuses both.
+    for lane, branch, loop in (
+        ("step", set(), "lax.while_loop[unbounded]"),
+        ("ocp", {"compare[traced]", "jnp.where[traced]"}, "lax.while_loop"),
     ):
         for family in ("cortex-m4", "cortex-a76", "host-darwin"):
             listed = find_unsupported(
@@ -141,7 +142,7 @@ def test_every_unsupported_operation_is_named_by_the_table_and_the_walk() -> Non
             assert {
                 *branch,
                 "primitive[no handler]",
-                "lax.while_loop",
+                loop,
                 "convert_element_type[narrowing]",
             } <= rows
             assert not (rows & {"compare[traced]", "jnp.where[traced]"}) - branch

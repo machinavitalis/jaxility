@@ -65,6 +65,7 @@ def _as_casadi(
     in_shapes: tuple[tuple[int, ...], ...] | None,
     name: str | None,
     target_family: str,
+    max_iterations: int | None = None,
 ) -> CasadiFunction:
     if isinstance(fn, CasadiFunction):
         return fn
@@ -74,6 +75,7 @@ def _as_casadi(
             in_shapes=fn.in_shapes,
             target_family=target_family,
             name=name or "step",
+            max_iterations=max_iterations,
         )
     if in_shapes is None:
         raise TargetError(
@@ -87,6 +89,7 @@ def _as_casadi(
         target_family=target_family,
         name=name or "f",
         lane="step",
+        max_iterations=max_iterations,
     )
 
 
@@ -405,6 +408,7 @@ def build_function(
     static_check: bool = False,
     justifications: Mapping[str, str] | None = None,
     timeout_s: float = 120.0,
+    max_iterations: int | None = None,
 ) -> FunctionBuild:
     """Generate, compile and attest a lowered function for ``target``.
 
@@ -463,7 +467,13 @@ def build_function(
     resolved = resolve_target(target)
     if is_mock(resolved):
         raise TargetError(f"{resolved.name!r} is a mock profile; it builds nothing.")
-    cf = _as_casadi(fn, in_shapes=in_shapes, name=name, target_family=resolved.family)
+    cf = _as_casadi(
+        fn,
+        in_shapes=in_shapes,
+        name=name,
+        target_family=resolved.family,
+        max_iterations=max_iterations,
+    )
     out = Path(out_dir)
     version = _toolchain(resolved)
     c_path = generate_c(cf, out)

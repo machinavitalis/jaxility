@@ -216,6 +216,16 @@ live in commits, not here.
 
 ### Lowering
 
+- **A loop with a static bound as a step** (`translate(..., max_iterations=)`,
+  `discrete_step(..., max_iterations=)`, `build_function(..., max_iterations=)`,
+  `CasadiFunction.flags`). In the step lane a `lax.while_loop` lowers when its
+  iterations have a bound: proven from a counter in the loop tested against a
+  constant, or given by the caller. It runs up to the bound, each iteration
+  applied while its condition holds; a caller's bound reached with the condition
+  still true is flagged (`loop_bound_reached`), never run past. A Newton solve
+  inside a controller matches jaxonomy's simulation bit for bit over 1,200
+  steps, as does its built C. A loop with no bound is refused, saying how to
+  give one.
 - **A jaxonomy chart as a step** (`discrete_step`, `translate(..., lane="step")`).
   A `StateMachine` with a sample time and its guards and actions traced
   (`accelerate_with_jax`) lowers as a switch on its state, each exit's guard

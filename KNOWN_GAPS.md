@@ -86,15 +86,37 @@ Euclidean/tangent sense — correct for hover / small attitude, but a geodesic
 quaternion cost is needed for aggressive large-attitude maneuvers; and so100's
 WBC uses a single joint-space regulation task pending the Jaxterity Task DSL.
 
-### `lax.while_loop` for any reason
+### `lax.while_loop` in the OCP lane, or with no static bound
 
-Dynamic iteration counts are not consumed by acados' OCP formulation.
+Dynamic iteration counts are not consumed by acados' OCP formulation, so the
+OCP lane refuses a `while_loop`. The step lane (a step function built as plain
+C) lowers one whose iteration count has a static bound, as a While Iterator
+with a maximum runs: a bound proven from the loop (a counter in its carry,
+counted up from a constant by a constant step, tested against a constant in a
+conjunct of its condition, `i < N`), or given by the caller (`max_iterations=`
+to `translate`, `discrete_step` or `build_function`). It runs up to the bound,
+each iteration applied while the condition holds. A loop bounded by its own
+counter stops exactly as JAX's does. One bounded by the caller and stopped
+there with its condition still true does not run on: a flag output after the
+function's own says so at that sample (`CasadiFunction.flags`,
+`loop_bound_reached`), and the step's values there are the bound's iterations',
+not the loop JAX would have run to its end.
 
-**Coverage row:** `lax.while_loop`.
-**Workaround:** bound the loop statically (Python `range`) or fold
-the loop body into the OCP horizon. For MJX-emitted while_loops
-(constraint solver), supply a closed-form per-robot dynamics function
-instead of going through MJX.
+In the step lane, still: a loop with no bound is refused
+(`lax.while_loop[unbounded]`), saying how to give one; a counter is proven only
+from an `add` of a constant and a comparison with a constant in the loop's own
+condition (not through a `jit` inside it); the C has no `for` and `break` of its
+own but the loop unrolled to its bound, each iteration a select on the
+condition, so its time is the bound's at every sample, and its code grows with
+the bound (at most 10,000 iterations).
+
+**Coverage rows:** `lax.while_loop` (the OCP lane), `lax.while_loop[unbounded]`
+(the step lane); `while[step]` lowers.
+**Workaround:** in an OCP's dynamics, bound the loop statically (Python
+`range`) or fold the loop body into the OCP horizon. For MJX-emitted
+while_loops (constraint solver), supply a closed-form per-robot dynamics
+function instead of going through MJX. In a step function, count the loop's
+iterations or pass `max_iterations=`.
 
 ### `lax.cond` / `jnp.where` over **traced** predicates, in the OCP lane
 

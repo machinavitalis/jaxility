@@ -178,6 +178,7 @@ class _StepFunction:
         trace: Callable[[], dict[str, dict[str, int]]] | None = None,
         tick_count: tuple[int, int] | None = None,
         lane: str = "ocp",
+        max_iterations: int | None = None,
     ) -> None:
         self._fn = fn
         self._locate = locate
@@ -189,6 +190,9 @@ class _StepFunction:
         """The translator's lane: ``"step"`` for a step function built as C
         (``discrete_step``'s), whose branches (a Switch, a mode) lower exactly;
         ``"ocp"`` for dynamics an OCP's solver differentiates."""
+        self.max_iterations = max_iterations
+        """The bound a ``lax.while_loop`` of the step with none of its own is
+        lowered with (``discrete_step(..., max_iterations=)``)."""
         self.__name__ = "step"
 
     def block_operations(self) -> dict[str, dict[str, int]]:
@@ -199,10 +203,25 @@ class _StepFunction:
         return self._fn(*args)
 
     def locate_unsupported(
-        self, failures: tuple[Any, ...], *, dtype: str, target_family: str
+        self,
+        failures: tuple[Any, ...],
+        *,
+        dtype: str,
+        target_family: str,
+        lane: str = "ocp",
+        max_iterations: int | None = None,
     ) -> tuple[Any, ...]:
-        """Fill each failure's ``block`` with the name path of its block."""
-        return tuple(self._locate(failures, dtype=dtype, target_family=target_family))
+        """Fill each failure's ``block`` with the name path of its block, each
+        block walked alone in the lane (and with the bound) the step was."""
+        return tuple(
+            self._locate(
+                failures,
+                dtype=dtype,
+                target_family=target_family,
+                lane=lane,
+                max_iterations=max_iterations,
+            )
+        )
 
 
 def _refuse(
@@ -247,7 +266,14 @@ def _locator(
     its inputs held, then any arguments of ``extra_shapes(leaf)``) for every
     leaf, with the system's inputs held at zero."""
 
-    def locate(failures: tuple[Any, ...], *, dtype: str, target_family: str) -> Any:
+    def locate(
+        failures: tuple[Any, ...],
+        *,
+        dtype: str,
+        target_family: str,
+        lane: str = "ocp",
+        max_iterations: int | None = None,
+    ) -> Any:
         from .jax_to_casadi import find_unsupported
 
         owners: dict[tuple[str, str | None], list[str]] = {}
@@ -263,6 +289,8 @@ def _locator(
                         in_shapes=(*(tuple(np.shape(v)) for v in values), *extra),
                         dtype=dtype,  # type: ignore[arg-type]
                         target_family=target_family,
+                        lane=lane,  # type: ignore[arg-type]
+                        max_iterations=max_iterations,
                     )
                 except Exception:  # noqa: BLE001 - attribution is best effort
                     continue
@@ -658,6 +686,7 @@ def discrete_step(
     input_shapes: tuple[tuple[int, ...], ...],
     context: Any = None,
     params: tuple[str, ...] = (),
+    max_iterations: int | None = None,
 ) -> DiscreteStep:
     """Turn a jaxonomy discrete-time system into a pure step function.
 
@@ -679,6 +708,11 @@ def discrete_step(
         Names of dynamic parameters to take as step arguments (after the
         inputs) rather than fix at their context values, so the generated C
         takes them at run time (gains, say).
+    max_iterations
+        The bound a ``lax.while_loop`` of the step with none of its own (no
+        counter tested against a constant) is lowered with: the step stops at
+        it, and a flag output says where it did with the loop's condition
+        still true (``translate``'s ``max_iterations``).
 
     Returns
     -------
@@ -899,6 +933,7 @@ def discrete_step(
             trace,
             tick_count=None if clock is None else (0, clock.index),
             lane="step",
+            max_iterations=max_iterations,
         ),
         in_shapes=(
             tuple(flat_state.shape),

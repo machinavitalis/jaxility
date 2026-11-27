@@ -269,7 +269,12 @@ _SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
         "clamped as JAX clamps it (or the slice filled, in fill mode); argmax and "
         "argmin pick the first extreme (a NaN the extreme, as JAX takes it); "
         "reduce_or and reduce_and combine Booleans; a scan of fixed length is "
-        "unrolled, its body lowered once per iteration; a function with its own "
+        "unrolled, its body lowered once per iteration; a while_loop with a static "
+        "bound (a counter from a constant tested against a constant in its "
+        "condition, or the caller's max_iterations) runs up to it, each iteration "
+        "applied while its condition holds, and a caller's bound reached with the "
+        "condition still true is flagged (CasadiFunction.flags); a function with "
+        "its own "
         "derivative rule lowers as its forward (a step takes no derivative). "
         "Values of rank 3 on the way are taken element by element. The OCP lane "
         "refuses them.",
@@ -362,8 +367,17 @@ REFUSAL_ROWS: dict[str, tuple[str, str]] = {
         "replace with a smoothed branch or restructure the dynamics to avoid "
         "the conditional.",
     ),
+    "lax.while_loop[unbounded]": (
+        "a while_loop with no bound on its iterations has no worst case: its C "
+        "would have no end it is sure to reach.",
+        "count its iterations in the loop (a counter from a constant, tested "
+        "against a constant in its condition, `i < N`), or pass max_iterations=N "
+        "to translate, discrete_step or build_function: the step stops at N and "
+        "flags a sample it cut short.",
+    ),
     "lax.while_loop": (
-        "acados' OCP formulation does not consume dynamic iteration counts. "
+        "acados' OCP formulation does not consume dynamic iteration counts (the "
+        "step lane lowers a loop with a static bound: while[step]). "
         "Also: MJX's forward-dynamics path runs the constraint solver under a "
         "while_loop unconditionally, so MJX-driven Jaxterity Robot dynamics "
         "cannot translate directly (see ADR-016).",
@@ -469,7 +483,7 @@ _PRIMITIVE_ROWS: dict[str, str] = {
         f"{p}[step]": "step-table"
         for p in (
             *("gather", "dynamic_slice", "argmax", "argmin", "reduce_or"),
-            *("reduce_and", "scan", "custom_jvp_call", "custom_vjp_call"),
+            *("reduce_and", "scan", "while", "custom_jvp_call", "custom_vjp_call"),
         )
     },
     **{

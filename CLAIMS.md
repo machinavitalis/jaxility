@@ -175,7 +175,14 @@ values of jaxonomy's simulation, run op by op, at every one of 1,200 samples
 through CasADi and through their compiled C, whose manifests `jaxility verify`
 passes; so does jaxonomy's `Relay` fed by a `ZeroOrderHold`, its crossings
 tested at the samples, while one on the step's input or on the time is
-refused (`test/unit/test_step_lane_charts.py`). What it refuses is in
+refused (`test/unit/test_step_lane_charts.py`). A `lax.while_loop` with a
+static bound lowers in the step lane: a controller that solves its command by
+Newton's method each sample (`u**3 + 2u = r`, its loop bounded by its own
+counter) gives the float64 values of jaxonomy's simulation, run op by op, at
+every one of 1,200 samples through CasADi and through its compiled C, whose
+manifest `jaxility verify` passes; given a bound by the caller instead, the
+same solve stops there and flags the sample it cut short; a loop with no bound
+is refused (`test/unit/test_step_lane_loops.py`). What it refuses is in
 `KNOWN_GAPS.md`.
 
 The lowering attaches an `implementation_hint`, a numerical-grade

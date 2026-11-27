@@ -55,7 +55,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from typing import Literal as PyLiteral
 
@@ -153,6 +153,11 @@ class CasadiFunction:
 
     sx_outputs: tuple[Any, ...]
     """Original CasADi SX output expressions (rooted in :attr:`sx_inputs`)."""
+
+    flags: tuple[str, ...] = ()
+    """The names of the flag outputs after the function's own: one per loop
+    lowered with the caller's bound (``max_iterations=``), 1 where it reached the
+    bound with its condition still true (it stopped there), else 0."""
 
     def __call__(self, *args: Any) -> list[np.ndarray]:
         """Evaluate the translated function on numpy / list inputs.
@@ -1115,6 +1120,11 @@ class _Walk:
     """The tick count's scalar symbol, for a counted step
     (:class:`~jaxility.lowering.SampleClock`): a branch, comparison or
     Boolean of it alone is a sample hit, exact, and lowers."""
+    max_iterations: int | None = None
+    """The bound a ``while`` with none of its own is lowered with (the caller's
+    ``max_iterations=``), in the step lane."""
+    flags: list[Any] = field(default_factory=list)
+    """Each caller-bounded loop's flag: its condition still true at the bound."""
     lane: str = "ocp"
     """The lane the function is lowered for: ``"ocp"``, dynamics an OCP's
     solver differentiates (a branch on a traced value is refused: acados needs
@@ -1247,7 +1257,7 @@ STEP_FORMS = frozenset(
         "stop_gradient[step]",
         *(f"{p}[step]" for p in _ON_CLOCK),
         *(f"{p}[step]" for p in ("gather", "dynamic_slice", "argmax", "argmin")),
-        *(f"{p}[step]" for p in ("reduce_or", "reduce_and", "scan")),
+        *(f"{p}[step]" for p in ("reduce_or", "reduce_and", "scan", "while")),
         *(f"{p}[step]" for p in ("custom_jvp_call", "custom_vjp_call")),
     }
 )
@@ -1965,6 +1975,163 @@ def _unrolled_scan(
     return [*carry, *ys]
 
 
+MAX_ITERATIONS = 10_000
+"""The largest bound a loop is lowered with: its body is copied into the C once
+per iteration."""
+
+
+def _while_bound(ca: Any, eqn: JaxprEqn, in_vals: list[Any]) -> int | None:
+    """The iterations a ``while`` can run, proven from the loop: a counter in its
+    carry, counted up from a constant by a constant step, tested against a
+    constant in a conjunct of its condition. ``None`` when nothing proves one."""
+    p = eqn.params
+    cond: ClosedJaxpr = p["cond_jaxpr"]
+    body: ClosedJaxpr = p["body_jaxpr"]
+    cn, bn = int(p["cond_nconsts"]), int(p["body_nconsts"])
+    init = in_vals[cn + bn :]
+    cjx, bjx = cond.jaxpr, body.jaxpr
+    c_carry, b_carry = list(cjx.invars[cn:]), list(bjx.invars[bn:])
+    known: dict[Any, Any] = dict(zip(cjx.invars[:cn], in_vals[:cn]))
+    known.update({v: np.asarray(c) for v, c in zip(cjx.constvars, cond.consts)})
+
+    def value(atom: Any) -> Any:
+        if isinstance(atom, Literal):
+            return atom.val
+        found = known.get(atom)
+        return found if found is not None and _is_concrete(ca, found) else None
+
+    def integer(v: Any) -> int | None:
+        if v is None:
+            return None
+        arr = np.asarray(v.full() if isinstance(v, ca.DM) else v)
+        if arr.size != 1 or not np.issubdtype(arr.dtype, np.integer):
+            return None
+        return int(arr.reshape(()))
+
+    made = {o: e for e in bjx.eqns for o in e.outvars}
+    counters: dict[int, tuple[int, int]] = {}
+    for j, (inner, outer) in enumerate(zip(b_carry, bjx.outvars)):
+        start = (
+            integer(init[j]) if j < len(init) and _is_concrete(ca, init[j]) else None
+        )
+        e = made.get(outer)
+        if start is None or e is None or e.primitive.name != "add":
+            continue
+        a, b = e.invars
+        other = b if a is inner else a if b is inner else None
+        step = integer(other.val) if isinstance(other, Literal) else None
+        if step is not None and step > 0:
+            counters[j] = (start, step)
+    tested = {o: e for e in cjx.eqns for o in e.outvars}
+
+    def conjuncts(var: Any) -> list[Any]:
+        e = tested.get(var)
+        if e is not None and e.primitive.name == "and":
+            return conjuncts(e.invars[0]) + conjuncts(e.invars[1])
+        return [var]
+
+    best: int | None = None
+    for term in conjuncts(cjx.outvars[0]):
+        e = tested.get(term)
+        if e is None or e.primitive.name not in ("lt", "le", "gt", "ge"):
+            continue
+        x, y = e.invars
+        counter, limit = (x, y) if e.primitive.name in ("lt", "le") else (y, x)
+        if counter not in c_carry or c_carry.index(counter) not in counters:
+            continue
+        lim = integer(value(limit))
+        if lim is None:
+            continue
+        start, step = counters[c_carry.index(counter)]
+        if e.primitive.name in ("lt", "gt"):
+            n = max(0, -(-(lim - start) // step))
+        else:
+            n = max(0, (lim - start) // step + 1)
+        best = n if best is None else min(best, n)
+    return best
+
+
+def _bounded_while(
+    walk: "_Walk", eqn: JaxprEqn, in_vals: list[Any], source: str | None
+) -> list[Any]:
+    """A ``while`` with a static bound, as a While Iterator with a maximum runs:
+    up to the bound, each iteration applied while the condition holds (the carry
+    selected exactly), stopped where the condition is known false. A bound the
+    caller gave and the loop reached with its condition still true is flagged
+    (:attr:`CasadiFunction.flags`); the loop never runs past it."""
+    ca = walk.ca
+    p = eqn.params
+    cond: ClosedJaxpr = p["cond_jaxpr"]
+    body: ClosedJaxpr = p["body_jaxpr"]
+    cn, bn = int(p["cond_nconsts"]), int(p["body_nconsts"])
+    unknown: list[Any] = [_UNKNOWN] * len(eqn.outvars)
+
+    def run(closed: ClosedJaxpr, consts: list[Any], carry: list[Any]) -> list[Any]:
+        env: dict[Var, Any] = {}
+        for var, val in zip(closed.jaxpr.invars, [*consts, *carry]):
+            env[var] = val
+        for constvar, constval in zip(closed.jaxpr.constvars, closed.consts):
+            env[constvar] = np.asarray(constval)
+        _walk(walk, list(closed.jaxpr.eqns), env, source)
+        return [_resolve_var(env, v) for v in closed.jaxpr.outvars]
+
+    if any(isinstance(v, _Unknown) for v in in_vals):
+        for closed in (cond, body):
+            body_env: dict[Var, Any] = {v: _UNKNOWN for v in closed.jaxpr.invars}
+            body_env.update({v: _UNKNOWN for v in closed.jaxpr.constvars})
+            _walk(walk, list(closed.jaxpr.eqns), body_env, source)
+        return unknown
+    proven = _while_bound(ca, eqn, in_vals)
+    given = proven is None
+    if proven is None:
+        if walk.max_iterations is None:
+            walk.fail(
+                eqn,
+                CoverageError(
+                    "a lax.while_loop with no bound on its iterations does not lower: "
+                    "its C would have no worst case",
+                    op="lax.while_loop[unbounded]",
+                    dtype=walk.dtype,
+                    target_family=walk.target_family,
+                    suggestion=(
+                        "give the loop a bound: count its iterations in it (a "
+                        "counter from a constant, tested against a constant in its "
+                        "condition, `i < N`), or pass max_iterations=N to translate, "
+                        "discrete_step or build_function; the step then stops at N "
+                        "and flags a sample it cut short (CasadiFunction.flags)."
+                    ),
+                ),
+                source,
+            )
+            return unknown
+    bound: int = proven if proven is not None else int(walk.max_iterations or 0)
+    walk.primitives_used.add("while[step]")
+    cconsts, bconsts = list(in_vals[:cn]), list(in_vals[cn : cn + bn])
+    carry = list(in_vals[cn + bn :])
+    avals = [_av(v) for v in eqn.outvars]
+    for _ in range(bound):
+        before = len(walk.failures)
+        (going,) = run(cond, cconsts, carry)
+        if len(walk.failures) > before or isinstance(going, _Unknown):
+            return unknown
+        if _is_concrete(ca, going) and not bool(np.asarray(going).item()):
+            break  # the condition is known false: the loop has stopped
+        nxt = run(body, bconsts, carry)
+        if len(walk.failures) > before or any(isinstance(v, _Unknown) for v in nxt):
+            return unknown  # named once, at the first iteration it fails
+        if _is_concrete(ca, going):
+            carry = nxt
+        else:
+            carry = [
+                _select_value(ca, going, [old, new], aval)
+                for old, new, aval in zip(carry, nxt, avals)
+            ]
+    if given:
+        (still,) = run(cond, cconsts, carry)
+        walk.flags.append(still)
+    return carry
+
+
 def _walk(
     walk: _Walk,
     eqns: list[JaxprEqn],
@@ -2069,6 +2236,8 @@ def _walk(
             out_vals = [in_vals[0]]
         elif prim_name == "scan" and walk.lane == "step":
             out_vals = _unrolled_scan(walk, eqn, in_vals, source)
+        elif prim_name == "while" and walk.lane == "step":
+            out_vals = _bounded_while(walk, eqn, in_vals, source)
         elif prim_name in _CUSTOM_DERIVATIVE and walk.lane == "step":
             # A function with its own derivative rule: its values are its
             # forward's, and a step function built as C takes no derivative.
@@ -2324,6 +2493,7 @@ def _trace(
     dtype: str,
     target_family: str,
     lane: Lane | None = None,
+    max_iterations: int | None = None,
 ) -> tuple[Any, ClosedJaxpr, list[Any], dict[Var, Any], _Walk]:
     """Trace ``jax_fn`` and walk its jaxpr, collecting every failure."""
     import casadi as ca  # local import — extras guard per PATTERNS §1.2
@@ -2369,6 +2539,22 @@ def _trace(
     )
     if walk.lane not in ("ocp", "step"):
         raise ValueError(f"lane must be 'ocp' or 'step', not {walk.lane!r}")
+    bound = (
+        max_iterations
+        if max_iterations is not None
+        else getattr(jax_fn, "max_iterations", None)
+    )
+    if bound is not None:
+        if (
+            isinstance(bound, bool)
+            or not isinstance(bound, int)
+            or not 1 <= bound <= MAX_ITERATIONS
+        ):
+            raise ValueError(
+                f"max_iterations is a whole number from 1 to {MAX_ITERATIONS}, "
+                f"not {bound!r}"
+            )
+        walk.max_iterations = bound
     tick = getattr(jax_fn, "tick_count", None)
     if tick is not None:
         argument, element = tick
@@ -2378,7 +2564,13 @@ def _trace(
     if walk.failures and callable(locate):
         # A discrete_step of a jaxonomy diagram: name each operation's block.
         walk.failures = list(
-            locate(tuple(walk.failures), dtype=dtype, target_family=target_family)
+            locate(
+                tuple(walk.failures),
+                dtype=dtype,
+                target_family=target_family,
+                lane=walk.lane,
+                max_iterations=walk.max_iterations,
+            )
         )
     return ca, closed, ca_inputs, env, walk
 
@@ -2441,6 +2633,7 @@ def find_unsupported(
     dtype: PyLiteral["float32", "float64"] = "float64",
     target_family: str = "mock-cortex-a",
     lane: Lane | None = None,
+    max_iterations: int | None = None,
 ) -> tuple[UnsupportedOp, ...]:
     """List every operation in ``jax_fn`` that :func:`translate` cannot lower.
 
@@ -2457,7 +2650,9 @@ def find_unsupported(
     depends on other values (a strided slice of an unknown value, say) shows
     only once the operation before it is fixed.
     """
-    _, _, _, _, walk = _trace(jax_fn, in_shapes, dtype, target_family, lane)
+    _, _, _, _, walk = _trace(
+        jax_fn, in_shapes, dtype, target_family, lane, max_iterations
+    )
     return tuple(walk.failures)
 
 
@@ -2469,6 +2664,7 @@ def translate(
     target_family: str = "mock-cortex-a",
     lane: Lane | None = None,
     name: str = "f",
+    max_iterations: int | None = None,
 ) -> CasadiFunction:
     """Translate a JAX function to a CasADi :class:`~casadi.Function`.
 
@@ -2505,6 +2701,12 @@ def translate(
         ``"ocp"``.
     name : str
         Name for the resulting CasADi Function.
+    max_iterations : int | None
+        In the step lane, the bound a ``lax.while_loop`` with none of its own
+        is lowered with (1 to 10000; ``None`` takes the function's own, a
+        ``discrete_step``'s). A loop bounded by its own counter needs none. One
+        flag output per loop lowered with it follows the function's outputs
+        (:attr:`CasadiFunction.flags`).
 
     Returns
     -------
@@ -2521,17 +2723,23 @@ def translate(
         :func:`find_unsupported` returns.
     """
     ca, closed, ca_inputs, env, walk = _trace(
-        jax_fn, in_shapes, dtype, target_family, lane
+        jax_fn, in_shapes, dtype, target_family, lane, max_iterations
     )
     if walk.failures:
         raise _coverage_error(walk.failures, dtype=dtype, target_family=target_family)
     jaxpr = closed.jaxpr
 
     ca_outputs = [_as_casadi(ca, _resolve_var(env, v)) for v in jaxpr.outvars]
+    flags = tuple(
+        "loop_bound_reached" if len(walk.flags) == 1 else f"loop_bound_reached_{k + 1}"
+        for k in range(len(walk.flags))
+    )
+    ca_outputs += [_as_casadi(ca, flag) for flag in walk.flags]
     # ``aval.shape`` is present on the concrete ShapedArray subclass of
     # AbstractValue that all jaxpr outvars carry — mypy's stricter view
     # of the base type doesn't see it, so we cast through ``Any``.
     output_shapes = tuple(tuple(v.aval.shape) for v in jaxpr.outvars)  # type: ignore[attr-defined]
+    output_shapes += ((),) * len(flags)
 
     fn = ca.Function(name, ca_inputs, ca_outputs)
     return CasadiFunction(
@@ -2542,4 +2750,5 @@ def translate(
         primitives_used=frozenset(walk.primitives_used),
         sx_inputs=tuple(ca_inputs),
         sx_outputs=tuple(ca_outputs),
+        flags=flags,
     )
