@@ -14,6 +14,13 @@ live in commits, not here.
 
 ### Command line and build
 
+- **MCP tools for targets, coverage, URDF builds, functions and FMUs**
+  (`jaxility.mcp.server.targets`, `coverage`, `build_urdf`, `build_function`,
+  `export_fmu`; `jaxility.mcp.worker`). The API tools import a function by
+  reference (`package.module:attr`) in a worker process and answer with its
+  paths, manifest and hashes. Every tool reports its stages as MCP progress and
+  log messages, and takes `toolchain_image`, `deps_cache`, `ssh_host` or
+  `remote_acados` for that call alone.
 - **A cache of acados' cross-built libraries** (`JAXILITY_DEPS_CACHE`,
   `jaxility.builder_deps.dep_cache_key`, `BuildBundle.dependency_cache`). A
   Cortex-A build takes acados, blasfeo and hpipm from the cache when the pinned

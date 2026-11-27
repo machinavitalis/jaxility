@@ -693,6 +693,16 @@ and unknown fields are an error.
   directory (the DC motor's PI, its parity passed), and the cartpole built
   through `build` is verified through `verify`. Evidence:
   `test/unit/test_mcp_tools.py`.
+- **An agent lists targets, reads coverage and builds from a URDF, a function
+  or an FMU over MCP, with progress** (`jaxility.mcp.server.targets`,
+  `coverage`, `build_urdf`, `build_function`, `export_fmu`). `targets` and
+  `coverage` answer as the command line; `build_function` builds a factory's
+  step to the manifest the API writes in-process, hash for hash, and
+  `export_fmu` its FMU, each verified through `verify`; every call reports its
+  stages (start, each program it runs, end, a heartbeat) as progress; a call
+  past the time limit is killed with the programs it started; and a call's
+  `toolchain_image` reaches its own process alone. Evidence:
+  `test/unit/test_mcp_tools.py`, `test/unit/test_mcp_api_tools.py`.
 - **Live tuning over XCP on TCP** (`--xcp-tcp`, `jaxility.xcp.XcpMaster`,
   `session`, `parameter_map`). The step server is also an ASAM XCP slave
   for the subset a calibration tool needs (CONNECT, GET_STATUS, SET_MTA,

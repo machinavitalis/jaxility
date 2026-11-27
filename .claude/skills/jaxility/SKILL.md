@@ -315,16 +315,25 @@ on the host or, for a Pi 5 build, in the toolchain image's container.
 ### MCP tools (when running under MCP)
 
 The `jaxility.mcp` server (`jaxility mcp serve`, stdio) exposes `ping` and
-four tools that are the command line of the same name: `build(robot,
+tools that are the command line of the same name: `build(robot,
 target="host", template=None, work_dir=None, project=None)`,
 `verify(manifest, artifact=None, expected_hash=None)`, `bench(robot,
-target="host", cycles=1000, warmup=100, seed=0)` and `hil(robot,
-target="host", steps=40, seed=0)` (`robot` a zoo name, or a build's
-directory for `bench` and `hil`). Each runs the command line in a process of
-its own and answers `{"ok", "exit_code", "result", "notes", "reason"}`:
-`result` is the command line's JSON, and a refusal is its reason with its
-exit code (2, 10, 20, 30, 40, 50, 60, 70 as above). The Pi 5's environment
-(`JAXILITY_TOOLCHAIN_IMAGE`, `JAXILITY_HIL_SSH_HOST`) is the server's.
+target="host", cycles=1000, warmup=100, seed=0)`, `hil(robot, target="host",
+steps=40, seed=0)` (`robot` a zoo name, or a build's directory for `bench`
+and `hil`), `targets(detail=False)`, `coverage(target=None)` (its Markdown in
+`stdout`) and `build_urdf(source, ...)` with `jaxility build-urdf`'s flags.
+Two run the Python API in a worker process: `build_function(fn, out_dir,
+target="host", in_shapes=None, ..., max_iterations=None)` and
+`export_fmu(source, out_dir, ...)`, the function an importable reference
+(`package.module:attr`, or a factory with `factory=true`). Each runs in a
+process of its own and answers `{"ok", "exit_code", "result", "notes",
+"reason"}`: `result` is the command line's (or the API's) JSON, and a refusal
+is its reason with its exit code (2, 10, 20, 30, 40, 50, 60, 70 as above).
+Every tool reports its stages as MCP progress and log messages. A call may set
+`toolchain_image`, `deps_cache`, `ssh_host` or `remote_acados` for itself
+(the variables `JAXILITY_TOOLCHAIN_IMAGE`, `JAXILITY_DEPS_CACHE`,
+`JAXILITY_HIL_SSH_HOST`, `JAXILITY_HIL_ACADOS` for that call alone), where the
+tool's command reads it; everything else is the server's environment.
 
 ## Three-package chain
 

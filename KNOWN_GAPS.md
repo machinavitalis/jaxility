@@ -633,15 +633,25 @@ comparison names the first half of the state (rounded up) positions, the rest
 velocities, under the `cortex-a76` × `float64` rows; a fixed law's state and
 outputs are compared under that family's `joint_position` row.
 
-### MCP server: the command line's four, not the Python API
+### MCP server: the command line and two API calls
 
-`jaxility mcp serve` starts a FastMCP server (stdio) with `ping`, `build`,
-`verify`, `bench` and `hil`, each running the command line of its name in a
-process of its own and answering with its JSON and exit code. `targets`,
-`coverage`, `build-urdf` and the Python API (`build_function`,
-`build_tunable`, `export_fmu`, `jaxility.xcp`, `run_with_plant`) have no
-tool; a tool's environment is the server's (an agent cannot set it per
-call), and a call runs to the end or for an hour, with no progress reported.
+`jaxility mcp serve` (stdio) has a tool for each command line (`build`,
+`verify`, `bench`, `hil`, `targets`, `coverage`, `build_urdf`) and for
+`build_function` and `export_fmu`, run in a worker process. `build_tunable`,
+`jaxility.xcp`, `run_with_plant` and the firmware exports have no tool; the
+`hil` tool takes no `--work-dir`, `bench` no `--out`. An API
+tool's function is an importable reference (`package.module:attr`), from the
+server's working directory and Python path, or a factory taking no arguments;
+an argument that is not JSON (a `Target`, a `FunctionBuild`) reaches the API
+only through what a factory returns. Progress is the process's stderr lines,
+each program it starts and a heartbeat, with no total; a stage that prints
+nothing is not reported. A call sets four variables for itself
+(`JAXILITY_TOOLCHAIN_IMAGE`, `JAXILITY_DEPS_CACHE`, `JAXILITY_HIL_SSH_HOST`,
+`JAXILITY_HIL_ACADOS`), as variables since the command line has no flag for
+them; acados' location stays the server's. The time limit, an hour, is not
+set per call; at the limit the process group is killed, but a container it
+started through docker is not stopped. The tests run on the host target; the
+Pi 5's board and image are reached through a tool only as refusals.
 
 ### Self-contained project: host libraries not rebuilt
 

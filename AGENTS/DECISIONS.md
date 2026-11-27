@@ -501,7 +501,10 @@ does the primary surface live?
 The CLI is the canonical surface. `jaxility build`, `jaxility verify`,
 `jaxility bench`, `jaxility hil`. Python API exists and is documented,
 but the docs lead with the CLI. The MCP server wraps the CLI, not the
-Python API.
+Python API, except where the API has no command line: `build_function` and
+`export_fmu` run the API in a worker process (`python -m
+jaxility.mcp.worker`), never in the server's own, and answer as the command
+line does (its JSON, its exit codes).
 
 ### Alternatives considered
 
