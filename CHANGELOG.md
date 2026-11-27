@@ -216,6 +216,14 @@ live in commits, not here.
 
 ### Lowering
 
+- **A controller's branches in the step lane** (`translate(..., lane="step")`,
+  `discrete_step`, `build_function`). `jnp.where`, `lax.cond` and `select_n` on
+  a traced predicate, and the comparisons and Booleans that make it, lower to
+  CasADi's `if_else` in a step function built as plain C, so a Switch
+  controller, a relay and a mode logic lower; each matches jaxonomy's simulation,
+  run op by op, bit for bit over 1,200 steps, as does its built C. The OCP lane
+  still refuses them (acados needs smooth dynamics). `lax.clamp` and a cast to a
+  narrower integer (JAX's wrap) lower too.
 - **A multi-rate controller as one step** (`discrete_step`, `SampleClock`,
   `DiscreteStep.clock`). A jaxonomy diagram with blocks at several rates
   lowers as one step at the fastest rate, a tick count in its state deciding
@@ -370,6 +378,12 @@ live in commits, not here.
 
 ### Changed
 
+- **A one-rate step carries the block outputs it reads** (`DiscreteStep.held_outputs`).
+  Where the next sample reads a block's held output before rewriting it (a hold
+  read by the block after it), the step's state now holds the context's held
+  outputs with its discrete state, as the simulation does; it read the first
+  context's at every sample. A step whose blocks rewrite their outputs first
+  is unchanged.
 - **A word length that breaks the tolerance is given up at once**
   (`propose_word_lengths`). Each step's bound is the running maximum, so a
   trial that breaks a tolerance at a step is not bounded over the rest of the

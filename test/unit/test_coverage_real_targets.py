@@ -41,6 +41,7 @@ LOWERED = {
     *j2c._SHAPED_HANDLERS,
     "cond[static]",
     *j2c.SAMPLE_HIT_FORMS,
+    *j2c.STEP_FORMS,
 }
 
 
@@ -120,26 +121,32 @@ def test_every_unsupported_operation_is_named_by_the_table_and_the_walk() -> Non
         return builder.build(name="law")
 
     step = discrete_step(build(), input_shapes=((),))
-    for family in ("cortex-m4", "cortex-a76", "host-darwin"):
-        listed = find_unsupported(
-            step.fn, in_shapes=step.in_shapes, target_family=family
-        )
-        assert listed
-        for u in listed:
-            assert u.block in {"band", "quantize", "halve", "narrow"}, u
-            assert u.row is not None
-            row = lookup(u.row, "float64", family)
-            assert not row.supported and row.target_family == family
-            assert row.suggestion
-        rows = {u.row for u in listed}
-        assert {
-            "compare[traced]",
-            "jnp.where[traced]",
-            "primitive[no handler]",
-            "lax.while_loop",
-            "convert_element_type[narrowing]",
-        } <= rows
-        assert {u.block for u in listed} == {"band", "quantize", "halve", "narrow"}
+    # The step lane takes the dead zone's branch; the OCP lane refuses it.
+    for lane, branch in (
+        ("step", set()),
+        ("ocp", {"compare[traced]", "jnp.where[traced]"}),
+    ):
+        for family in ("cortex-m4", "cortex-a76", "host-darwin"):
+            listed = find_unsupported(
+                step.fn, in_shapes=step.in_shapes, target_family=family, lane=lane
+            )
+            assert listed
+            for u in listed:
+                assert u.block in {"band", "quantize", "halve", "narrow"}, u
+                assert u.row is not None
+                row = lookup(u.row, "float64", family)
+                assert not row.supported and row.target_family == family
+                assert row.suggestion
+            rows = {u.row for u in listed}
+            assert {
+                *branch,
+                "primitive[no handler]",
+                "lax.while_loop",
+                "convert_element_type[narrowing]",
+            } <= rows
+            assert not (rows & {"compare[traced]", "jnp.where[traced]"}) - branch
+            blocks = {"quantize", "halve", "narrow"} | ({"band"} if branch else set())
+            assert {u.block for u in listed} == blocks
 
 
 def test_what_lowers_is_in_the_table_of_the_target() -> None:

@@ -143,18 +143,19 @@ def test_block_with_a_mode_and_events_is_refused_by_name() -> None:
 
 
 def test_lowering_error_names_the_block_path_in_the_diagram() -> None:
+    # A floor has no lowering in any lane (a dead zone's branch lowers in a step).
     step = discrete_step(
-        _nested(_law(lib.DeadZone(half_range=0.4, name="dead_zone"))),
+        _nested(_law(lib.FeedthroughBlock(jnp.floor, name="quantize"))),
         input_shapes=((),),
     )
     with pytest.raises(CoverageError) as info:
         translate(step.fn, in_shapes=step.in_shapes)
     ops = info.value.unsupported
-    assert ops and all(op.block == "law.dead_zone" for op in ops)
-    assert "in block law.dead_zone" in str(info.value)
+    assert ops and all(op.block == "law.quantize" for op in ops)
+    assert "in block law.quantize" in str(info.value)
     # find_unsupported carries the same names without building
     assert {op.block for op in find_unsupported(step.fn, in_shapes=step.in_shapes)} == {
-        "law.dead_zone"
+        "law.quantize"
     }
 
 

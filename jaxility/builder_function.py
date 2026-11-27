@@ -80,8 +80,13 @@ def _as_casadi(
             "build_function needs in_shapes for a JAX function (or pass a "
             "CasadiFunction from translate(), or a DiscreteStep)."
         )
+    # A fixed law built as plain C: the step lane, whose branches lower.
     return translate(
-        fn, in_shapes=in_shapes, target_family=target_family, name=name or "f"
+        fn,
+        in_shapes=in_shapes,
+        target_family=target_family,
+        name=name or "f",
+        lane="step",
     )
 
 

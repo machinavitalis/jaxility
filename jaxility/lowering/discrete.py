@@ -121,6 +121,12 @@ class DiscreteStep:
     system: Any = field(default=None, repr=False, compare=False)
     """The jaxonomy system the step was built from."""
 
+    held_outputs: bool = False
+    """Whether the state holds the context's held block outputs (its cache)
+    with the discrete state: a one-rate step does when its next sample reads
+    one before rewriting it (a hold read by the block after it), as the
+    simulation carries them; otherwise its state is the discrete state alone."""
+
     clock: SampleClock | None = None
     """The tick count of a step that needs one: more than one rate, an event
     that starts after ``t = 0``, or an update or output that reads the time.
@@ -164,13 +170,18 @@ class _StepFunction:
         locate: Callable[..., Any],
         trace: Callable[[], dict[str, dict[str, int]]] | None = None,
         tick_count: tuple[int, int] | None = None,
+        lane: str = "ocp",
     ) -> None:
         self._fn = fn
         self._locate = locate
         self._trace = trace
         self.tick_count = tick_count
-        """``(argument, element)`` of the tick count, for a counted step: the
-        translator lowers a branch on it alone (a sample hit) and no other."""
+        """``(argument, element)`` of the tick count, for a counted step: a
+        branch on it alone is a sample hit."""
+        self.lane = lane
+        """The translator's lane: ``"step"`` for a step function built as C
+        (``discrete_step``'s), whose branches (a Switch, a mode) lower exactly;
+        ``"ocp"`` for dynamics an OCP's solver differentiates."""
         self.__name__ = "step"
 
     def block_operations(self) -> dict[str, dict[str, int]]:
@@ -390,6 +401,87 @@ def _int_time(seconds: float) -> int:
     from jaxonomy.framework.event import DEFAULT_TIME_SCALE
 
     return int(np.asarray(seconds * (1.0 / DEFAULT_TIME_SCALE), dtype=np.int64))
+
+
+def _caches(ctx: Any) -> Any:
+    """The block outputs the context holds (each leaf's ``cache``), by system."""
+    state = ctx.state
+    if hasattr(state, "cache"):
+        return state.cache
+    return {sid: leaf.cache for sid, leaf in state.items()}
+
+
+def _with_caches(c: Any, caches: Any) -> Any:
+    state = c.state
+    if hasattr(state, "cache"):
+        return c.with_state(replace(state, cache=caches))
+    return c.with_state(
+        {sid: replace(leaf, cache=caches[sid]) for sid, leaf in state.items()}
+    )
+
+
+def _reads_held_outputs(
+    system: Any,
+    ctx: Any,
+    params: tuple[str, ...],
+    n_inputs: int,
+    input_shapes: tuple[tuple[int, ...], ...],
+    param_values: tuple[np.ndarray, ...],
+) -> bool:
+    """Whether the next sample's outputs or discrete state read a block output
+    the context holds (its cache) before the update rewrites it. Then a step
+    keeping only the discrete state would read the first context's held value
+    at every sample: a hold whose output the block after it reads, say."""
+    held, held_def = jax.tree_util.tree_flatten(_caches(ctx))
+    if not held:
+        return False
+    raveled, unravel = ravel_pytree(ctx.discrete_state)
+    active = system.periodic_events.mark_all_active()
+
+    def probe(state: Any, *args: Any) -> tuple[Any, ...]:
+        leaves, rest = args[: len(held)], args[len(held) :]
+        inputs, values = rest[:n_inputs], rest[n_inputs:]
+        c = ctx.with_discrete_state(unravel(state))
+        c = _with_caches(c, jax.tree_util.tree_unflatten(held_def, leaves))
+        for p, value in zip(params, values):
+            c = c.with_parameter(p, value)
+        with ExitStack() as stack:
+            for port, value in zip(system.input_ports, inputs):
+                stack.enter_context(port.fixed(value))
+            c = system.handle_discrete_update(active, c)
+            outputs = tuple(port.eval(c) for port in system.output_ports)
+        return (ravel_pytree(c.discrete_state)[0], *outputs)
+
+    sample = [jnp.zeros(np.shape(raveled)), *(jnp.asarray(v) for v in held)]
+    sample += [jnp.zeros(s) for s in input_shapes]
+    sample += [jnp.asarray(v, dtype=jnp.float64) for v in param_values]
+    closed = jax.make_jaxpr(probe)(*sample)
+    live = _live_invars(closed.jaxpr, [True] * len(closed.jaxpr.outvars))
+    return any(live[1 : 1 + len(held)])
+
+
+def _carried(
+    system: Any, ctx: Any, params: tuple[str, ...], n_inputs: int
+) -> tuple[np.ndarray, Callable[[Any], Any], Callable[..., Any]]:
+    """A one-rate step holding the whole context state (its held block outputs
+    with its discrete state), every event applied at every sample."""
+    raveled, unravel_state = ravel_pytree(ctx.state)
+    active = system.periodic_events.mark_all_active()
+    time0 = ctx.time
+
+    def fn(state: Any, *args: Any) -> tuple[Any, ...]:
+        inputs, values = args[:n_inputs], args[n_inputs:]
+        c = ctx.with_time(time0).with_state(unravel_state(state))
+        for p, value in zip(params, values):
+            c = c.with_parameter(p, value)
+        with ExitStack() as stack:
+            for port, value in zip(system.input_ports, inputs):
+                stack.enter_context(port.fixed(value))
+            c = system.handle_discrete_update(active, c)
+            outputs = tuple(port.eval(c) for port in system.output_ports)
+        return (ravel_pytree(c.state)[0], *outputs)
+
+    return np.asarray(raveled, dtype=np.float64), unravel_state, fn
 
 
 def _counted(
@@ -634,6 +726,7 @@ def discrete_step(
     reads_time = _live_invars(closed.jaxpr, [True] * len(closed.jaxpr.outvars))[0]
 
     clock: SampleClock | None = None
+    held_outputs = False
     if len(periods) > 1 or any(offset != 0.0 for _, offset in timings) or reads_time:
         clock, flat_state, unravel, fn = _counted(
             system, ctx, name, timings, params, n_inputs
@@ -641,10 +734,16 @@ def discrete_step(
         period: float | None = clock.period
     else:
         period = periods[0] if periods else None
-        time0 = ctx.time
+        held_outputs = _reads_held_outputs(
+            system, ctx, params, n_inputs, input_shapes, param_values
+        )
+        if held_outputs:
+            flat_state, unravel, fn = _carried(system, ctx, params, n_inputs)
+        else:
+            time0 = ctx.time
 
-        def fn(state: Any, *args: Any) -> tuple[Any, ...]:
-            return step_at(time0, state, *args)
+            def fn(state: Any, *args: Any) -> tuple[Any, ...]:
+                return step_at(time0, state, *args)
 
     def blocks_of(leaf: Any) -> Callable[..., Any]:
         """The leaf's own outputs and updates, its inputs held: nothing upstream."""
@@ -679,6 +778,7 @@ def discrete_step(
             locate,
             trace,
             tick_count=None if clock is None else (0, clock.index),
+            lane="step",
         ),
         in_shapes=(
             tuple(flat_state.shape),
@@ -691,5 +791,6 @@ def discrete_step(
         param_names=tuple(params),
         param_values=param_values,
         system=system,
+        held_outputs=held_outputs or clock is not None,
         clock=clock,
     )

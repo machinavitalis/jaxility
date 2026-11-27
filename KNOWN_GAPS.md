@@ -96,16 +96,32 @@ the loop body into the OCP horizon. For MJX-emitted while_loops
 (constraint solver), supply a closed-form per-robot dynamics function
 instead of going through MJX.
 
-### `lax.cond` / `jnp.where` over **traced** predicates
+### `lax.cond` / `jnp.where` over **traced** predicates, in the OCP lane
 
-Non-smooth branches do not survive the CasADi → acados pipeline. One branch
-lowers: a step with a tick count's sample hit, a branch on the count alone,
-which is exact (`cond[sample-hit]`; see "jaxonomy systems as step functions").
+Non-smooth branches do not survive the CasADi → acados pipeline, so the OCP
+lane (dynamics an OCP's solver differentiates; `translate`'s default lane)
+refuses them. The step lane (a step function built as plain C:
+`discrete_step`, `build_function`, `translate(..., lane="step")`) lowers
+`jnp.where`, `lax.cond` and `select_n` on a traced predicate, and the
+comparisons, remainder and Booleans that make it, to CasADi's `if_else`, which
+takes the selected side's value exactly (`cond[step]`, `select_n[step]`, ...).
+In either lane a branch on a step's tick count alone lowers (`cond[sample-hit]`;
+see "jaxonomy systems as step functions").
 
-**Coverage rows:** `lax.cond[traced]`, `jnp.where[traced]`.
-**Workaround:** smoothing approximation (sigmoid/softmax with a named
-sharpness factor; mirrors Jaxterity invariant 6) or restructure the
-dynamics to avoid the conditional.
+In the step lane, still: a `-0.0` the branch selects comes out `+0.0` (the
+side not selected is added as a zero: equal, not the same bits); both sides
+are lowered, as C compiles both, so an operation that does not lower is
+refused on a side the step never takes; an `and` or `or` of integers (bitwise)
+is refused; a loop whose count is traced (`lax.while_loop`) is refused; and a
+step with a branch on a signal has no fixed-point form (`fixed-point[select_n]`).
+
+**Coverage rows:** `lax.cond[traced]`, `jnp.where[traced]`, `compare[traced]`
+(the OCP lane); `cond[step]`, `select_n[step]` and the comparisons' `[step]`
+rows (the step lane).
+**Workaround:** in an OCP's dynamics, a smoothing approximation
+(sigmoid/softmax with a named sharpness factor; mirrors Jaxterity invariant 6)
+or dynamics restructured to avoid the conditional; a controller's branch
+belongs in the step lane.
 
 ### `dynamic_slice` over **traced** start indices
 
@@ -129,29 +145,29 @@ code outside the lowered region.
 
 The lowering holds every value in double precision. A cast is lowered
 only where that reproduces JAX: a float-to-integer cast truncates toward
-zero, saturates at the type's bounds and maps NaN to 0, as XLA does.
-Refused by name instead: a float cast narrower than the trace dtype
-(`convert_element_type[float64->float32]` in a float64 trace), an integer
-cast to a narrower integer type (JAX wraps), and integer `div` (JAX rounds
-toward zero). Integer `add`/`sub`/`mul` run in double: exact below 2^53,
-and JAX's wrap-around on overflow is not reproduced.
+zero, saturates at the type's bounds and maps NaN to 0, as XLA does; a cast
+to a narrower integer type wraps as JAX does (exact below 2^53, as every
+integer the double holds). Refused by name instead: a float cast narrower
+than the trace dtype (`convert_element_type[float64->float32]` in a float64
+trace) and integer `div` (JAX rounds toward zero). Integer `add`/`sub`/`mul`
+run in double: exact below 2^53, and JAX's wrap-around on overflow is not
+reproduced.
 
 **Coverage rows:** `convert_element_type[narrowing]`, `div[integer]`.
 **Workaround:** trace at `dtype="float32"` for single-precision
-arithmetic, divide in floating point and cast the quotient, or write
-wrap-around explicitly.
+arithmetic, or divide in floating point and cast the quotient.
 
 ### Non-smooth operations that do lower
 
-`max` and `min` (`jnp.maximum`, `jnp.minimum`, `jnp.clip`) and `jnp.abs`
-lower to CasADi `fmax`/`fmin`/`fabs`, so a controller's saturation is in
+`max` and `min` (`jnp.maximum`, `jnp.minimum`, `jnp.clip`, `lax.clamp`) and
+`jnp.abs` lower to CasADi `fmax`/`fmin`/`fabs`, so a controller's saturation is in
 the generated C. NaN propagates and the derivative at a tie (0.5 to each
 operand) is JAX's. Inside an OCP's dynamics, cost or constraints they are
 kinks, which Newton-type solvers see as a discontinuous gradient; the
 coverage rows carry this as a known issue. The sign of a zero result from
 zeros of opposite sign follows the C library.
 
-**Coverage rows:** `max`, `min`, `jnp.abs`.
+**Coverage rows:** `max`, `min`, `clamp`, `jnp.abs`.
 **Workaround (inside an OCP):** a smooth approximation with a named
 sharpness factor.
 
@@ -191,6 +207,18 @@ then the count. When `translate` refuses the step, each operation names its
 block (`UnsupportedOp.block`), found by tracing each block alone with its
 inputs held; two blocks of one kind that hold the same operation are both
 named (`a or b`).
+
+A block's branches (a `Switch`, a mode, a hysteresis) lower in the step lane
+(see "`lax.cond` / `jnp.where` over traced predicates"). Still refused:
+jaxonomy's `Relay`, whose mode switches at its input's zero crossings, between
+samples (`jaxonomy[zero-crossing]`: a relay built of `Switch` blocks and a
+`UnitDelay` holding the last output lowers); and jaxonomy's `StateMachine`,
+whose guards run in Python unless it traces them (`pure_callback`), and which,
+traced, steps through a scan and an argmax over its exits (`lax.scan`,
+`argmax`): a mode logic written as a switch on its state lowers. A one-rate
+step whose next sample reads a block's held output before rewriting it (a
+hold read by the block after it) holds the context's held outputs with its
+discrete state, as the simulation does (`DiscreteStep.held_outputs`).
 
 A step with a tick count computes every rate's update at every tick and
 keeps the one its hit selects (a CasADi `if_else`), so its time is its

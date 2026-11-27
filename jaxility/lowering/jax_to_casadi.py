@@ -68,6 +68,9 @@ from jax.extend.core import ClosedJaxpr, Jaxpr, JaxprEqn, Literal, Var
 from ..errors import CoverageError
 from .coverage import REFUSAL_ROWS, add_lowering_rows, assert_supported, lookup
 
+Lane = PyLiteral["ocp", "step"]
+"""Which lane a function is lowered for (:func:`translate`'s ``lane``)."""
+
 JAX_TO_CASADI_SCHEMA_V0 = 0
 """Schema version of the ``CasadiFunction`` payload."""
 
@@ -435,6 +438,16 @@ def _min(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     return [_nan_propagating(ca, ca.fmin, a, b)]
 
 
+@_register("clamp")
+def _clamp(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
+    # lax.clamp(lo, x, hi): XLA's min(max(x, lo), hi), a NaN propagated as there.
+    lo, x, hi = (_as_casadi(ca, v) for v in xs)
+    x, lo = _bcast(ca, x, lo)
+    above = _nan_propagating(ca, ca.fmax, x, lo)
+    above, hi = _bcast(ca, above, hi)
+    return [_nan_propagating(ca, ca.fmin, above, hi)]
+
+
 # Reductions over a static number of terms: the terms in order, combined
 # pairwise from the first, as XLA's CPU reduction does over one axis of up to
 # 32 terms (it associates more terms, or both axes of a matrix, otherwise).
@@ -577,10 +590,9 @@ def _refuse_cast(src: Any, dst: Any, reason: str) -> CoverageError:
         target_family="host",
         suggestion=(
             "the lowering computes in double precision, so a cast that rounds "
-            "to a narrower float, or wraps to a narrower integer, has no "
-            "equivalent. Trace at dtype='float32' for single-precision "
-            "arithmetic (the approximate grade), remove the cast, or write "
-            "integer wrap-around explicitly."
+            "to a narrower float has no equivalent. Trace at dtype='float32' "
+            "for single-precision arithmetic (the approximate grade), or remove "
+            "the cast."
         ),
     )
 
@@ -618,7 +630,10 @@ def _convert_element_type(
         src_lo, src_hi = _int_range(src)
         if lo <= src_lo and src_hi <= hi:
             return [x]
-        raise _refuse_cast(src, dst, "JAX wraps the value modulo the narrower type.")
+        # JAX wraps the value modulo the narrower type (two's complement); the
+        # double holds an integer exactly below 2**53, and so does the wrap.
+        span = float(hi - lo + 1)
+        return [x - span * ca.floor((x - float(lo)) / span)]
     if dst_kind == "float" and src_kind in ("int", "bool"):
         # A float64 result is the double the lowering already holds.
         if dst == np.float64 or _exact_in_float(src, dst):
@@ -976,13 +991,16 @@ def _comparison(name: str) -> ShapedHandler:
         if not all(_is_concrete(ca, x) for x in xs):
             raise CoverageError(
                 f"{name!r} compares a traced value: the result is a branch, "
-                "outside the smooth-op subset",
+                "outside the OCP lane's smooth-op subset (acados needs smooth "
+                "dynamics)",
                 op=name,
                 dtype="float64",
                 target_family="host",
                 suggestion=(
-                    "compare constants only (an index or a flag known at trace "
-                    "time); for a branch on a signal use max/min (jnp.clip, "
+                    "a step function built as plain C takes the branch: "
+                    "translate(..., lane='step'), as discrete_step and "
+                    "build_function lower. In an OCP's dynamics, compare constants "
+                    "only, or for a branch on a signal use max/min (jnp.clip, "
                     "jnp.maximum), jnp.abs or a smoothing approximation with a "
                     "named sharpness factor."
                 ),
@@ -1097,13 +1115,29 @@ class _Walk:
     """The tick count's scalar symbol, for a counted step
     (:class:`~jaxility.lowering.SampleClock`): a branch, comparison or
     Boolean of it alone is a sample hit, exact, and lowers."""
+    lane: str = "ocp"
+    """The lane the function is lowered for: ``"ocp"``, dynamics an OCP's
+    solver differentiates (a branch on a traced value is refused: acados needs
+    smooth dynamics), or ``"step"``, a step function built as plain C (a branch
+    lowers, exactly, as an ``if_else``)."""
 
     def on_clock(self, value: Any) -> bool:
         """Whether ``value`` is symbolic in the tick count and nothing else."""
-        if self.clock is None or _is_concrete(self.ca, value):
+        if self.clock is None or not isinstance(value, self.ca.SX):
             return False
-        syms = self.ca.symvar(self.ca.SX(value))
+        syms = self.ca.symvar(value)
         return bool(syms) and all(self.ca.is_equal(v, self.clock) for v in syms)
+
+    def branch(self, values: list[Any]) -> str | None:
+        """How an operation on ``values`` that branches (or makes the predicate
+        of one) lowers: ``"sample-hit"`` when its traced values are the tick
+        count alone, ``"step"`` in the step lane, otherwise ``None`` (refused)."""
+        traced = [v for v in values if not _is_concrete(self.ca, v)]
+        if not traced or not all(isinstance(v, self.ca.SX) for v in traced):
+            return None  # nothing traced, or downstream of a failure
+        if all(self.on_clock(v) for v in traced):
+            return "sample-hit"
+        return "step" if self.lane == "step" else None
 
     def fail(self, eqn: JaxprEqn, exc: CoverageError, source: str | None) -> None:
         message = str(exc.args[0]) if exc.args else str(exc)
@@ -1206,6 +1240,18 @@ SAMPLE_HIT_FORMS = frozenset(
 """How :attr:`CasadiFunction.primitives_used` names what a counted step's
 sample hits lower to (a branch, a comparison or a Boolean of the tick count)."""
 
+STEP_FORMS = frozenset(
+    {
+        "cond[step]",
+        "select_n[step]",
+        "stop_gradient[step]",
+        *(f"{p}[step]" for p in _ON_CLOCK),
+    }
+)
+"""How :attr:`CasadiFunction.primitives_used` names a branch on a traced value
+lowered in the step lane (the branch, its predicate's comparisons, remainder
+and Booleans, and ``stop_gradient``'s identity)."""
+
 
 def _on_hit(ca: Any, index: Any, cases: list[Any]) -> Any:
     """``cases[index]``, the index a sample hit (clamped, as ``lax.cond`` and
@@ -1264,10 +1310,10 @@ def _walk(
             walk.primitives_used.add("cond[static]")
             _walk(walk, list(branch.jaxpr.eqns), branch_env, source)
             out_vals = [_resolve_var(branch_env, v) for v in branch.jaxpr.outvars]
-        elif prim_name == "cond" and walk.on_clock(in_vals[0]):
-            # A branch on a sample hit (a counted step's slower rates): every
-            # branch is lowered, and each output takes the hit's branch. The
-            # predicate is a comparison of the integer tick count, exact.
+        elif prim_name == "cond" and (kind := walk.branch(in_vals[:1])):
+            # A branch on a sample hit (a counted step's slower rates), or on any
+            # traced value in the step lane: every branch is lowered, as C compiles
+            # each, and each output takes the selected branch's value exactly.
             branches = eqn.params["branches"]
             outs = []
             for branch in branches:
@@ -1278,7 +1324,7 @@ def _walk(
                     branch_env[constvar] = np.asarray(constval)
                 _walk(walk, list(branch.jaxpr.eqns), branch_env, source)
                 outs.append([_resolve_var(branch_env, v) for v in branch.jaxpr.outvars])
-            walk.primitives_used.add("cond[sample-hit]")
+            walk.primitives_used.add(f"cond[{kind}]")
             if any(isinstance(v, _Unknown) for out in outs for v in out):
                 out_vals = unknown
             else:
@@ -1286,24 +1332,28 @@ def _walk(
                     _on_hit(ca, in_vals[0], [out[j] for out in outs])
                     for j in range(len(eqn.outvars))
                 ]
-        elif prim_name == "select_n" and walk.on_clock(in_vals[0]):
-            walk.primitives_used.add("select_n[sample-hit]")
+        elif prim_name == "select_n" and (kind := walk.branch(in_vals[:1])):
+            walk.primitives_used.add(f"select_n[{kind}]")
             if any(isinstance(v, _Unknown) for v in in_vals[1:]):
                 out_vals = unknown
             else:
                 out_vals = [_on_hit(ca, in_vals[0], in_vals[1:])]
         elif (
             prim_name in _ON_CLOCK
-            and any(walk.on_clock(v) for v in in_vals)
-            and all(walk.on_clock(v) or _is_concrete(ca, v) for v in in_vals)
             and (
                 prim_name not in _LOGICAL
                 or _dtype_kind(_aval_dtype(eqn.outvars[0])) == "bool"
             )
+            and (kind := walk.branch(in_vals))
         ):
-            walk.primitives_used.add(f"{prim_name}[sample-hit]")
+            walk.primitives_used.add(f"{prim_name}[{kind}]")
             xs = [_as_casadi(ca, v) for v in in_vals]
             out_vals = [_ON_CLOCK[prim_name](ca, *xs)]
+        elif prim_name == "stop_gradient" and walk.lane == "step":
+            # The identity on values; only a derivative would see it, and a step
+            # function built as C takes none.
+            walk.primitives_used.add("stop_gradient[step]")
+            out_vals = [in_vals[0]]
         elif prim_name in _REJECTED_PRIMITIVES:
             # Route through the coverage table so the error is consistent
             # with the documented surface (the row's suggestion surfaces).
@@ -1464,10 +1514,17 @@ _REJECTED_PRIMITIVES: dict[str, str] = {
 def lowered_primitives() -> frozenset[str]:
     """What the translator lowers, as :attr:`CasadiFunction.primitives_used`
     names it: every registered handler, ``cond[static]`` (a ``lax.cond``
-    with a constant index, walked as its branch) and the sample-hit forms
-    (:data:`SAMPLE_HIT_FORMS`) a counted step's tick count lowers to."""
+    with a constant index, walked as its branch), the sample-hit forms
+    (:data:`SAMPLE_HIT_FORMS`) a counted step's tick count lowers to, and the
+    step lane's branches (:data:`STEP_FORMS`)."""
     return frozenset(
-        {*_PRIMITIVE_HANDLERS, *_SHAPED_HANDLERS, "cond[static]", *SAMPLE_HIT_FORMS}
+        {
+            *_PRIMITIVE_HANDLERS,
+            *_SHAPED_HANDLERS,
+            "cond[static]",
+            *SAMPLE_HIT_FORMS,
+            *STEP_FORMS,
+        }
     )
 
 
@@ -1512,6 +1569,7 @@ def _trace(
     in_shapes: tuple[tuple[int, ...], ...],
     dtype: str,
     target_family: str,
+    lane: Lane | None = None,
 ) -> tuple[Any, ClosedJaxpr, list[Any], dict[Var, Any], _Walk]:
     """Trace ``jax_fn`` and walk its jaxpr, collecting every failure."""
     import casadi as ca  # local import — extras guard per PATTERNS §1.2
@@ -1553,7 +1611,10 @@ def _trace(
         dtype=dtype,
         primitives_used=set(),
         failures=[],
+        lane=lane or getattr(jax_fn, "lane", None) or "ocp",
     )
+    if walk.lane not in ("ocp", "step"):
+        raise ValueError(f"lane must be 'ocp' or 'step', not {walk.lane!r}")
     tick = getattr(jax_fn, "tick_count", None)
     if tick is not None:
         argument, element = tick
@@ -1625,6 +1686,7 @@ def find_unsupported(
     in_shapes: tuple[tuple[int, ...], ...],
     dtype: PyLiteral["float32", "float64"] = "float64",
     target_family: str = "mock-cortex-a",
+    lane: Lane | None = None,
 ) -> tuple[UnsupportedOp, ...]:
     """List every operation in ``jax_fn`` that :func:`translate` cannot lower.
 
@@ -1641,7 +1703,7 @@ def find_unsupported(
     depends on other values (a strided slice of an unknown value, say) shows
     only once the operation before it is fixed.
     """
-    _, _, _, _, walk = _trace(jax_fn, in_shapes, dtype, target_family)
+    _, _, _, _, walk = _trace(jax_fn, in_shapes, dtype, target_family, lane)
     return tuple(walk.failures)
 
 
@@ -1651,6 +1713,7 @@ def translate(
     in_shapes: tuple[tuple[int, ...], ...],
     dtype: PyLiteral["float32", "float64"] = "float64",
     target_family: str = "mock-cortex-a",
+    lane: Lane | None = None,
     name: str = "f",
 ) -> CasadiFunction:
     """Translate a JAX function to a CasADi :class:`~casadi.Function`.
@@ -1677,6 +1740,15 @@ def translate(
     target_family : str
         Target family identifier; routed through the coverage gate.
         Defaults to ``"mock-cortex-a"`` for the mock surface.
+    lane : "ocp" | "step" | None
+        The lane the function is lowered for. ``"ocp"`` (dynamics an OCP's
+        solver differentiates) refuses a branch on a traced value: acados needs
+        smooth dynamics. ``"step"`` (a step function built as plain C) lowers
+        ``jnp.where``, ``lax.cond`` and ``select_n`` on a traced predicate,
+        and the comparisons and Booleans that make it, to CasADi's ``if_else``,
+        exactly. ``None`` takes the function's own ``lane`` (a
+        :class:`~jaxility.lowering.DiscreteStep`'s is ``"step"``), else
+        ``"ocp"``.
     name : str
         Name for the resulting CasADi Function.
 
@@ -1694,7 +1766,9 @@ def translate(
         :attr:`CoverageError.unsupported` holds the records
         :func:`find_unsupported` returns.
     """
-    ca, closed, ca_inputs, env, walk = _trace(jax_fn, in_shapes, dtype, target_family)
+    ca, closed, ca_inputs, env, walk = _trace(
+        jax_fn, in_shapes, dtype, target_family, lane
+    )
     if walk.failures:
         raise _coverage_error(walk.failures, dtype=dtype, target_family=target_family)
     jaxpr = closed.jaxpr

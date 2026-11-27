@@ -109,13 +109,15 @@ def test_float64_to_float32_cast_is_refused_by_name() -> None:
 
 
 @pytest.mark.unit
-def test_narrowing_int_cast_is_refused_by_name() -> None:
+def test_narrowing_int_cast_wraps_as_jax_does() -> None:
+    # JAX wraps a value modulo the narrower type (two's complement); the double
+    # the lowering holds is exact for these integers, and so is the wrap.
     def f(x):
         return x.astype(jnp.int32).astype(jnp.int8).astype(jnp.float64)
 
-    with pytest.raises(CoverageError) as excinfo:
-        translate(f, in_shapes=((),))
-    assert excinfo.value.op == "convert_element_type[int32->int8]"
+    cf = translate(f, in_shapes=((),))
+    for x in (-300.0, -129.0, -128.0, -1.0, 0.0, 127.0, 128.0, 255.0, 256.0, 1000.7):
+        assert float(cf(x)[0]) == float(f(jnp.asarray(x))), x
 
 
 @pytest.mark.unit

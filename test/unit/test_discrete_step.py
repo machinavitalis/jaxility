@@ -206,3 +206,54 @@ def test_wrong_number_of_input_shapes_is_refused() -> None:
     with pytest.raises(CoverageError) as excinfo:
         discrete_step(_pid(), input_shapes=((),))
     assert excinfo.value.op == "jaxonomy[input-shapes]"
+
+
+def _held_into_pid():
+    """A hold whose output the PI after it reads: jaxonomy keeps the hold's
+    value as a held output (the context's cache), not in the discrete state."""
+    builder = jaxonomy.DiagramBuilder()
+    hold = builder.add(lib.ZeroOrderHold(dt=DT, name="hold"))
+    pi = builder.add(lib.PIDDiscrete(dt=DT, kp=1.0, ki=2.0, kd=0.0, name="pi"))
+    builder.connect(hold.output_ports[0], pi.input_ports[0])
+    builder.export_input(hold.input_ports[0], "e")
+    builder.export_output(pi.output_ports[0], "u")
+    return builder.build(name="held")
+
+
+@pytest.mark.unit
+def test_a_one_rate_step_carries_a_held_output_the_next_sample_reads() -> None:
+    step = discrete_step(_held_into_pid(), input_shapes=((),))
+    assert step.held_outputs and step.clock is None
+    cf = translate(step.fn, in_shapes=step.in_shapes, name="held_step")
+    builder = jaxonomy.DiagramBuilder()
+    c = builder.add(_held_into_pid())
+    y = builder.add(lib.Sine(frequency=FREQ, name="y"))
+    builder.connect(y.output_ports[0], c.input_ports[0])
+    diagram = builder.build()
+    with jax.disable_jit():  # op by op, as the lowered step computes
+        res = jaxonomy.simulate(
+            diagram,
+            diagram.create_context(),
+            (0.0, (N_SAMPLES - 1) * DT + DT / 4),
+            recorded_signals={"u": c.output_ports[0], "y": y.output_ports[0]},
+        )
+    times = np.asarray(res.time)
+    at = [
+        np.flatnonzero(np.isclose(times, k * DT, rtol=0, atol=1e-12))[-1]
+        for k in range(N_SAMPLES)
+    ]
+    ys, want = np.asarray(res.outputs["y"])[at], np.asarray(res.outputs["u"])[at]
+    x, got = np.asarray(step.initial_state), []
+    for e in ys:
+        x, u = (np.asarray(v) for v in cf(x, e))
+        x = x.reshape(step.initial_state.shape)
+        got.append(float(u.ravel()[0]))
+    np.testing.assert_array_equal(np.asarray(got), want)
+
+
+@pytest.mark.unit
+def test_a_step_whose_blocks_rewrite_their_outputs_first_keeps_its_discrete_state() -> (
+    None
+):
+    step = discrete_step(_pid(), input_shapes=((), ()))
+    assert not step.held_outputs and step.initial_state.shape == (3,)

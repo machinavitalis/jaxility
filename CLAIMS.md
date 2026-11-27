@@ -65,7 +65,8 @@ float32 / cortex-m rows):**
   (`test/unit/test_lowering_saturation.py`).
 - Casts: float to integer truncates toward zero, saturates and maps NaN
   to 0 as XLA does; float to bool, widening casts and casts of constants
-  match JAX exactly; a cast that would round or wrap is refused by name
+  match JAX exactly; a cast to a narrower integer wraps as JAX does, its
+  value exact below 2^53; a cast that would round is refused by name
   (`test/unit/test_lowering_casts.py`).
 - The NaN handling of `max` / `min` and of a float-to-integer cast uses
   no double as a Boolean and no `float` infinity: the C builds with
@@ -151,7 +152,16 @@ its operations. A block that reads the time gets it from the count, and
 jaxonomy's `UnitDelay`, whose first update is at `t = dt`, waits for its start
 count, each bit for bit; a crossing with no rate transition at the slower rate
 is refused naming both blocks (`test/unit/test_discrete_step_multirate.py`).
-What it refuses is in `KNOWN_GAPS.md`.
+A controller's branches lower in the step lane: a PI whose gain switches with
+its error's size (as `jnp.where` and as `lax.cond`), a relay built of `Switch`
+blocks and a `UnitDelay`, and a three-mode logic switched on its state give
+the float64 values of jaxonomy's simulation, run op by op, at every one of
+1,200 samples through CasADi, and the first (as `jnp.where`), the relay and
+the mode logic through their compiled C, whose manifests `jaxility verify`
+passes; a one-rate step that reads a hold's output carries it, as the
+simulation does. The OCP lane refuses the same branch, naming acados's need
+for smooth dynamics (`test/unit/test_step_lane_branches.py`). What it refuses
+is in `KNOWN_GAPS.md`.
 
 The lowering attaches an `implementation_hint`, a numerical-grade
 label (`ulp-bounded`, `approximate`), and a per-op `suggestion`

@@ -249,6 +249,20 @@ _SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
         (),
     ),
     "split": ("static-size slices along axis 0 or 1 (jnp.split).", ()),
+    "step-branch": (
+        "the step lane (a step function built as plain C: discrete_step, "
+        "build_function, translate(..., lane='step')): jnp.where, lax.cond and "
+        "select_n on a traced predicate, and the comparisons, remainder and "
+        "Booleans that make it, lower to CasADi's if_else, which takes the "
+        "selected side's value exactly; stop_gradient is the identity. The OCP "
+        "lane refuses them (acados needs smooth dynamics).",
+        (
+            "a -0.0 the branch selects comes out +0.0: the side not selected is "
+            "added as a zero.",
+            "both sides are lowered, as C compiles both: an operation that does "
+            "not lower is refused on a side the step never takes.",
+        ),
+    ),
     "sample-hit": (
         "a counted step's sample hit (discrete_step of a diagram with several "
         "rates, a start count or the time): a lax.cond or jnp.where on the tick "
@@ -294,12 +308,12 @@ REFUSAL_ROWS: dict[str, tuple[str, str]] = {
     # under one of these (``UnsupportedOp.row``); every family has them all.
     "convert_element_type[narrowing]": (
         "the lowering computes in double precision: rounding to a float "
-        "narrower than the trace dtype, wrapping to a narrower integer type, "
-        "or a type other than bool, integer and float has no equivalent.",
+        "narrower than the trace dtype, or a type other than bool, integer and "
+        "float, has no equivalent (a cast to a narrower integer wraps as JAX "
+        "does).",
         "trace at dtype='float32' for single-precision arithmetic (the "
-        "approximate grade), remove the cast, or write integer wrap-around "
-        "explicitly. The error names the exact cast, e.g. "
-        "convert_element_type[float64->float32].",
+        "approximate grade), or remove the cast. The error names the exact "
+        "cast, e.g. convert_element_type[float64->float32].",
     ),
     "div[integer]": (
         "integer division rounds toward zero in JAX; the lowering divides in "
@@ -309,21 +323,27 @@ REFUSAL_ROWS: dict[str, tuple[str, str]] = {
     ),
     "jnp.where[traced]": (
         "jnp.where over traced predicates produces a non-smooth graph that "
-        "acados cannot consume.",
-        "use a smoothing approximation (sigmoid/softmax with a named sharpness "
-        "factor; mirrors Jaxterity invariant 6) or pick a different template "
-        "that does not need a traced predicate.",
+        "acados cannot consume: refused in the OCP lane. The step lane (a step "
+        "function built as plain C) lowers it (select_n[step]).",
+        "in a step function, translate(..., lane='step') (discrete_step and "
+        "build_function lower there); in an OCP's dynamics, use a smoothing "
+        "approximation (sigmoid/softmax with a named sharpness factor; mirrors "
+        "Jaxterity invariant 6) or pick a template that does not need a traced "
+        "predicate.",
     ),
     "compare[traced]": (
-        "a comparison of a traced value is a branch, outside the smooth-op "
-        "subset; a comparison of constants folds (compare[static]).",
+        "a comparison of a traced value is a branch, outside the OCP lane's "
+        "smooth-op subset (acados needs smooth dynamics); a comparison of "
+        "constants folds (compare[static]), and the step lane lowers one of a "
+        "traced value (lt[step], ...).",
         "compare constants only (an index or a flag known at trace time); for "
         "a branch on a signal use max/min (jnp.clip, jnp.maximum), jnp.abs or "
         "a smoothing approximation with a named sharpness factor.",
     ),
     "lax.cond[traced]": (
-        "lax.cond over traced predicates is rejected for the same "
-        "non-smoothness reason as jnp.where[traced].",
+        "lax.cond over traced predicates is rejected in the OCP lane for the "
+        "same non-smoothness reason as jnp.where[traced]; the step lane lowers "
+        "it (cond[step]).",
         "replace with a smoothed branch or restructure the dynamics to avoid "
         "the conditional.",
     ),
@@ -419,6 +439,13 @@ _PRIMITIVE_ROWS: dict[str, str] = {
     "split": "split",
     **{p: "compare[static]" for p in ("lt", "le", "gt", "ge", "eq", "ne")},
     **{
+        f"{p}[step]": "step-branch"
+        for p in (
+            *("cond", "select_n", "rem", "and", "or", "not", "stop_gradient"),
+            *("lt", "le", "gt", "ge", "eq", "ne"),
+        )
+    },
+    **{
         f"{p}[sample-hit]": "sample-hit"
         for p in (
             *("cond", "select_n", "rem", "and", "or", "not"),
@@ -432,7 +459,8 @@ _PRIMITIVE_HINTS: dict[str, str] = {
         "an exact cast is the identity; float to integer truncates toward "
         "zero, saturates and maps NaN to 0 (XLA's conversion); float to bool "
         "is x != 0; a cast of a constant is evaluated by JAX. A cast that "
-        "rounds or wraps is refused (convert_element_type[narrowing])."
+        "rounds is refused (convert_element_type[narrowing]); one to a narrower "
+        "integer wraps modulo its range, as JAX does."
     ),
     "dot_general": (
         "CasADi matrix product (matmul and contractions over rank 2 or less); "
@@ -455,6 +483,10 @@ _PRIMITIVE_HINTS: dict[str, str] = {
         "range is refused by name."
     ),
     "copy": "the identity (a copy of a value).",
+    "clamp": (
+        "lax.clamp(lo, x, hi): XLA's min(max(x, lo), hi), a NaN operand "
+        "propagated as max and min propagate it."
+    ),
     "select_n": (
         "jnp.where over a predicate known at trace time folds to the selected "
         "case, element-wise for a constant mask (jnp.where[static]); a traced "
