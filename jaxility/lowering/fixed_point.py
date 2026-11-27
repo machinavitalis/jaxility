@@ -3328,11 +3328,21 @@ def propose_word_lengths(
             )
         tol[out] = float(value)
 
-    def bounds_of(ctrl: FixedPointController) -> dict[str, float]:
-        return dict(zip(outs, ctrl.error_bound_over(n_steps)))
-
     def ratio(bounds: Mapping[str, float]) -> float:
         return max(bounds[o] / t for o, t in tol.items()) if tol else 0.0
+
+    def bounds_within(ctrl: FixedPointController) -> dict[str, float] | None:
+        """The run's bound, or None at the first step whose bound breaks a tolerance.
+
+        Each step's bound is the running maximum over the steps before it, so a
+        trial that breaks a tolerance at a step never meets it again; the rest
+        of the run is not bounded.
+        """
+        worst: tuple[float, ...] = ()
+        for worst in ctrl._running_bounds(n_steps):
+            if not ratio(dict(zip(outs, worst))) <= 1.0:
+                return None
+        return dict(zip(outs, worst))
 
     def proposal(
         ctrl: FixedPointController, bounds: dict[str, float]
@@ -3347,9 +3357,9 @@ def propose_word_lengths(
             n_steps=n_steps,
         )
 
-    bounds = bounds_of(base)
-    if ratio(bounds) <= 1.0:
-        return proposal(base, bounds)
+    met = bounds_within(base)
+    if met is not None:
+        return proposal(base, met)
     fed = {outs[o] for o in base.feedback}
     free = [*base.input_names, *(o for o in outs if o not in fed)]
     widths = dict.fromkeys(free, wide)
@@ -3370,9 +3380,11 @@ def propose_word_lengths(
             if widths[signal] == narrow:
                 continue
             trial = converted({**widths, signal: narrow})
-            trial_bounds = bounds_of(trial)
+            trial_bounds = bounds_within(trial)
+            if trial_bounds is None:
+                continue
             r = ratio(trial_bounds)
-            if r <= 1.0 and (best is None or r < best[0]):
+            if best is None or r < best[0]:
                 best = (r, signal, trial, trial_bounds)
         if best is None:
             return proposal(ctrl, bounds)

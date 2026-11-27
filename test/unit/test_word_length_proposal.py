@@ -160,6 +160,43 @@ def test_no_widened_signal_can_be_narrowed_and_keep_the_certificate(case) -> Non
 
 
 @pytest.mark.unit
+def test_a_trial_that_breaks_the_tolerance_is_not_bounded_past_that_step(
+    case, monkeypatch
+) -> None:
+    # Each step's bound is the running maximum, so a trial whose bound breaks a
+    # tolerance at a step never meets it again: the search stops bounding it
+    # there, and proposes what it proposed when it bounded every trial in full.
+    step, records, _, proposal = case
+    runs: list[list[float]] = []
+    running = lowering.FixedPointController._running_bounds
+
+    def counted(self, n_steps, *args, **kwargs):
+        voltages: list[float] = []
+        runs.append(voltages)
+        for bounds in running(self, n_steps, *args, **kwargs):
+            voltages.append(bounds[1])
+            yield bounds
+
+    monkeypatch.setattr(lowering.FixedPointController, "_running_bounds", counted)
+    again = propose_word_lengths(
+        step,
+        tolerances={"voltage": VOLT_TOL},
+        n_steps=STEPS,
+        recorded=records,
+        name="speed_fx",
+        **NAMES,
+    )
+    assert again.word_lengths == proposal.word_lengths
+    assert again.bounds == proposal.bounds
+    stopped = [r for r in runs if len(r) < STEPS]
+    assert stopped, [len(r) for r in runs]  # the all-16 controller, at least
+    for voltages in stopped:
+        assert voltages[-1] > VOLT_TOL >= max(voltages[:-1], default=0.0)
+    for voltages in runs:
+        assert voltages == sorted(voltages)  # a running maximum
+
+
+@pytest.mark.unit
 def test_a_tolerance_met_at_16_bits_keeps_every_signal_at_16(case) -> None:
     step, records, _, _ = case
     loose = propose_word_lengths(

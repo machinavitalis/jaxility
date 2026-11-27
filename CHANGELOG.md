@@ -358,6 +358,11 @@ live in commits, not here.
 
 ### Changed
 
+- **A word length that breaks the tolerance is given up at once**
+  (`propose_word_lengths`). Each step's bound is the running maximum, so a
+  trial that breaks a tolerance at a step is not bounded over the rest of the
+  run; the proposal, its bounds and its refusals are the same. A PI's
+  proposal over 3000 steps: 24.5 s to 12.7 s.
 - **A justification names a finding** (`check_generated_c`,
   `build_function(..., justifications=...)`, `StaticFinding.location`). A key
   `"<rule>:<file>:<line>"` justifies the finding at that line whichever
