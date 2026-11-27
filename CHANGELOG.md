@@ -216,6 +216,21 @@ live in commits, not here.
 
 ### Lowering
 
+- **A jaxonomy chart as a step** (`discrete_step`, `translate(..., lane="step")`).
+  A `StateMachine` with a sample time and its guards and actions traced
+  (`accelerate_with_jax`) lowers as a switch on its state, each exit's guard
+  tested in its order: the step lane takes a gather or `dynamic_slice` at a
+  traced index (`gather[step]`), `argmax` and `argmin`, `jnp.any` and
+  `jnp.all`, a `lax.scan` of fixed length (unrolled), values of rank 3 on the
+  way, and a function's forward under its own derivative rule. A two-state and
+  a four-state chart match jaxonomy's simulation, run op by op, bit for bit
+  over 1,200 steps, as does their built C.
+- **A relay on a sample** (`discrete_step`). jaxonomy's `Relay`, and any block
+  whose zero-crossing guards read only what the samples hold (fed by a
+  `ZeroOrderHold`), lowers: its crossings are tested across each sample's
+  update, as jaxonomy's own handler does, and its mode is carried in the step's
+  state. It matches the simulation bit for bit, as does its C. One whose guard
+  reads the time or the step's input directly is refused, naming which.
 - **A controller's branches in the step lane** (`translate(..., lane="step")`,
   `discrete_step`, `build_function`). `jnp.where`, `lax.cond` and `select_n` on
   a traced predicate, and the comparisons and Booleans that make it, lower to
@@ -378,6 +393,10 @@ live in commits, not here.
 
 ### Changed
 
+- **A selected float keeps its sign** (`select_n[step]`, `cond[step]`, the
+  sample-hit forms). A branch that selects `-0.0` gives `-0.0`, where CasADi's
+  `if_else` gave `+0.0`: the select puts the selected side's sign back with
+  `copysign`. A step with a branch on a float builds to different C.
 - **A one-rate step carries the block outputs it reads** (`DiscreteStep.held_outputs`).
   Where the next sample reads a block's held output before rewriting it (a hold
   read by the block after it), the step's state now holds the context's held

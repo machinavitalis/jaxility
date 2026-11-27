@@ -108,16 +108,36 @@ takes the selected side's value exactly (`cond[step]`, `select_n[step]`, ...).
 In either lane a branch on a step's tick count alone lowers (`cond[sample-hit]`;
 see "jaxonomy systems as step functions").
 
-In the step lane, still: a `-0.0` the branch selects comes out `+0.0` (the
-side not selected is added as a zero: equal, not the same bits); both sides
-are lowered, as C compiles both, so an operation that does not lower is
-refused on a side the step never takes; an `and` or `or` of integers (bitwise)
-is refused; a loop whose count is traced (`lax.while_loop`) is refused; and a
-step with a branch on a signal has no fixed-point form (`fixed-point[select_n]`).
+A selected float keeps its bits, a `-0.0` included: CasADi's SX has no
+two-sided conditional (its `if_else`, short-circuited or not, adds the side
+not selected as a zero), so the select puts the selected side's sign back with
+`copysign`. In the step lane, still: a constant `-0.0` the step gives without a
+traced branch selecting it comes out `+0.0` (SX stores a constant zero without
+its sign); CasADi simplifies as it builds (`x - x` to 0, `0 * x` to 0, wrong for
+an infinity or a NaN); both sides are lowered, as C compiles both, so an
+operation that does not lower is refused on a side the step never takes; an
+`and` or `or` of integers (bitwise) is refused; a loop whose count is traced
+(`lax.while_loop`) is refused; and a step with a branch on a signal has no
+fixed-point form (`fixed-point[select_n]`).
 
-**Coverage rows:** `lax.cond[traced]`, `jnp.where[traced]`, `compare[traced]`
-(the OCP lane); `cond[step]`, `select_n[step]` and the comparisons' `[step]`
-rows (the step lane).
+The step lane also takes what a traced chart steps through: a gather or
+`dynamic_slice` at a traced index into a value of static shape (a select over
+the elements it can reach, the index clamped as JAX clamps it, or the slice
+filled in fill mode), `argmax` and `argmin` (the first extreme, a NaN the
+extreme), `reduce_or` and `reduce_and`, a `lax.scan` of fixed length
+(unrolled: its body is copied into the C once per iteration, so a long scan
+makes long code), values of rank 3 on the way (element by element), and a
+function's forward under its own derivative rule (`custom_jvp_call`,
+`custom_vjp_call`). Still refused there: a gather with batching dimensions
+(`gather[batching]`), and an operation on a rank-3 value other than element
+moves, element-wise operations, reductions, gathers and searches. The OCP lane
+refuses them all (`dynamic_slice[traced]`, `lax.scan`, the primitive).
+
+**Coverage rows:** `lax.cond[traced]`, `jnp.where[traced]`, `compare[traced]`,
+`dynamic_slice[traced]`, `lax.scan` (the OCP lane); `cond[step]`,
+`select_n[step]`, the comparisons' `[step]` rows, `gather[step]`,
+`dynamic_slice[step]`, `argmax[step]`, `reduce_or[step]` and `scan[step]` (the
+step lane).
 **Workaround:** in an OCP's dynamics, a smoothing approximation
 (sigmoid/softmax with a named sharpness factor; mirrors Jaxterity invariant 6)
 or dynamics restructured to avoid the conditional; a controller's branch
@@ -209,13 +229,23 @@ inputs held; two blocks of one kind that hold the same operation are both
 named (`a or b`).
 
 A block's branches (a `Switch`, a mode, a hysteresis) lower in the step lane
-(see "`lax.cond` / `jnp.where` over traced predicates"). Still refused:
-jaxonomy's `Relay`, whose mode switches at its input's zero crossings, between
-samples (`jaxonomy[zero-crossing]`: a relay built of `Switch` blocks and a
-`UnitDelay` holding the last output lowers); and jaxonomy's `StateMachine`,
-whose guards run in Python unless it traces them (`pure_callback`), and which,
-traced, steps through a scan and an argmax over its exits (`lax.scan`,
-`argmax`): a mode logic written as a switch on its state lowers. A one-rate
+(see "`lax.cond` / `jnp.where` over traced predicates"), and so does jaxonomy's
+`StateMachine` with a sample time and its guards and actions traced
+(`accelerate_with_jax`): a switch on its state, each exit's guard tested in its
+order, as chart code generation emits it. Still refused: a chart whose guards
+run in Python (`accelerate_with_jax=False`: `pure_callback`); a chart on zero
+crossings (no sample time), which settles on entry through a `while_loop`; and
+a traced chart whose actions do not all assign the same outputs, which
+jaxonomy cannot trace (it takes one of the actions by a `lax.switch`, whose
+branches need one structure: each action assigns every output).
+
+A block whose zero crossings switch a state or a mode lowers on a sample: its
+guards read only what the samples hold (jaxonomy's `Relay` fed by a
+`ZeroOrderHold` or a discrete block), so in the simulation it switches at the
+samples, and the step tests its crossings across each sample's update as
+jaxonomy's own handler does, its mode carried in the step's state. One whose
+guards read the time or the step's input directly switches between samples
+and is refused (`jaxonomy[zero-crossing]`, naming what it reads). A one-rate
 step whose next sample reads a block's held output before rewriting it (a
 hold read by the block after it) holds the context's held outputs with its
 discrete state, as the simulation does (`DiscreteStep.held_outputs`).

@@ -254,13 +254,28 @@ _SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
         "build_function, translate(..., lane='step')): jnp.where, lax.cond and "
         "select_n on a traced predicate, and the comparisons, remainder and "
         "Booleans that make it, lower to CasADi's if_else, which takes the "
-        "selected side's value exactly; stop_gradient is the identity. The OCP "
-        "lane refuses them (acados needs smooth dynamics).",
+        "selected side's value exactly (a float's sign put back with copysign, "
+        "so a -0.0 it selects keeps its sign); stop_gradient is the identity. "
+        "The OCP lane refuses them (acados needs smooth dynamics).",
         (
-            "a -0.0 the branch selects comes out +0.0: the side not selected is "
-            "added as a zero.",
             "both sides are lowered, as C compiles both: an operation that does "
             "not lower is refused on a side the step never takes.",
+        ),
+    ),
+    "step-table": (
+        "the step lane's lookups, searches and loops, as a traced chart steps "
+        "through them: a gather or dynamic_slice at a traced index into a value "
+        "of static shape selects among the elements it can reach, the index "
+        "clamped as JAX clamps it (or the slice filled, in fill mode); argmax and "
+        "argmin pick the first extreme (a NaN the extreme, as JAX takes it); "
+        "reduce_or and reduce_and combine Booleans; a scan of fixed length is "
+        "unrolled, its body lowered once per iteration; a function with its own "
+        "derivative rule lowers as its forward (a step takes no derivative). "
+        "Values of rank 3 on the way are taken element by element. The OCP lane "
+        "refuses them.",
+        (
+            "a scan's body is copied once per iteration into the C: a long scan "
+            "makes long code.",
         ),
     ),
     "sample-hit": (
@@ -358,16 +373,21 @@ REFUSAL_ROWS: dict[str, tuple[str, str]] = {
         "going through MJX.",
     ),
     "lax.scan": (
-        "a scan is a loop the translator does not unroll.",
-        "unroll it with a Python ``for`` over a static range, or fold the loop "
-        "into the OCP horizon.",
+        "a scan is a loop the OCP lane does not unroll; the step lane unrolls a "
+        "scan of fixed length (scan[step]).",
+        "in a step function, translate(..., lane='step') (discrete_step and "
+        "build_function lower there); in an OCP's dynamics, unroll it with a "
+        "Python ``for`` over a static range, or fold the loop into the OCP "
+        "horizon.",
     ),
     "dynamic_slice[traced]": (
-        "traced start indices require a CasADi conditional / case expression "
-        "at every load; this exits the smooth-op subset.",
-        "use ``jax.lax.dynamic_slice`` with literal start indices (supported "
-        "via the ``dynamic_slice[static]`` row) or rewrite as a plain "
-        "``operand[a:b]`` slice.",
+        "a load at a traced index (a dynamic_slice or gather) is a case "
+        "expression over the elements it can reach: outside the OCP lane's "
+        "smooth-op subset. The step lane lowers it (gather[step], "
+        "dynamic_slice[step]).",
+        "in a step function, translate(..., lane='step'); in an OCP's dynamics "
+        "use ``jax.lax.dynamic_slice`` with literal start indices (the "
+        "``dynamic_slice[static]`` row) or a plain ``operand[a:b]`` slice.",
     ),
     "dynamic_shape": (
         "dynamic array shapes are incompatible with embedded codegen.",
@@ -443,6 +463,13 @@ _PRIMITIVE_ROWS: dict[str, str] = {
         for p in (
             *("cond", "select_n", "rem", "and", "or", "not", "stop_gradient"),
             *("lt", "le", "gt", "ge", "eq", "ne"),
+        )
+    },
+    **{
+        f"{p}[step]": "step-table"
+        for p in (
+            *("gather", "dynamic_slice", "argmax", "argmin", "reduce_or"),
+            *("reduce_and", "scan", "custom_jvp_call", "custom_vjp_call"),
         )
     },
     **{

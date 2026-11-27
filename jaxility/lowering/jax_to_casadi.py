@@ -1081,7 +1081,7 @@ def _aval_dtype(var: Any) -> Any:
 
 def _is_concrete(ca: Any, value: Any) -> bool:
     """A value known at trace time (a literal or constant), not symbolic."""
-    if isinstance(value, _Unknown):
+    if isinstance(value, (_Unknown, _Tensor)):
         return False
     if isinstance(value, ca.DM):
         return True
@@ -1246,6 +1246,9 @@ STEP_FORMS = frozenset(
         "select_n[step]",
         "stop_gradient[step]",
         *(f"{p}[step]" for p in _ON_CLOCK),
+        *(f"{p}[step]" for p in ("gather", "dynamic_slice", "argmax", "argmin")),
+        *(f"{p}[step]" for p in ("reduce_or", "reduce_and", "scan")),
+        *(f"{p}[step]" for p in ("custom_jvp_call", "custom_vjp_call")),
     }
 )
 """How :attr:`CasadiFunction.primitives_used` names a branch on a traced value
@@ -1253,15 +1256,713 @@ lowered in the step lane (the branch, its predicate's comparisons, remainder
 and Booleans, and ``stop_gradient``'s identity)."""
 
 
-def _on_hit(ca: Any, index: Any, cases: list[Any]) -> Any:
-    """``cases[index]``, the index a sample hit (clamped, as ``lax.cond`` and
-    ``select_n`` clamp it): a CasADi ``if_else`` per case, which takes the
-    selected value exactly."""
-    vals = [_as_casadi(ca, c) for c in cases]
+def _chain(ca: Any, index: Any, vals: list[Any]) -> Any:
     out = vals[-1]
     for i in range(len(vals) - 2, -1, -1):
         out = ca.if_else(index <= i, vals[i], out)
     return out
+
+
+def _signless(ca: Any, value: Any) -> bool:
+    """Whether ``value`` is a constant holding no ``-0.0`` and no NaN: selected
+    by a plain ``if_else`` it comes out with its own bits."""
+    if not isinstance(value, ca.DM):
+        return False
+    v = np.asarray(value.full())
+    return not bool(np.any(np.isnan(v)) or np.any((v == 0.0) & np.signbit(v)))
+
+
+def _on_hit(ca: Any, index: Any, cases: list[Any], signed: bool = False) -> Any:
+    """``cases[index]``, the index clamped as ``lax.cond`` and ``select_n``
+    clamp it: a CasADi ``if_else`` per case, which takes the selected value.
+
+    CasADi's SX has no two-sided conditional: its ``if_else`` (with or without
+    short-circuiting) is ``(c ? a : 0) + (!c ? b : 0)``, so a ``-0.0`` it selects
+    comes out ``+0.0``. For a float (``signed``) the sum keeps the magnitude
+    and the sign is put back: the selected side's sign, ``copysign(1, case)``,
+    selected the same way, is exact (+-1), and ``copysign`` of the sum by it is
+    the selected value bit for bit, a ``-0.0``, an infinity and a NaN's sign
+    included. An integer or a Boolean has no signed zero; neither has a
+    constant without one, and those take the plain sum."""
+    vals = [_as_casadi(ca, c) for c in cases]
+    out = _chain(ca, index, vals)
+    if not signed or all(_signless(ca, v) for v in vals):
+        return out
+    ones = [ca.copysign(ca.DM.ones(v.size1(), v.size2()), v) for v in vals]
+    return ca.copysign(out, _chain(ca, index, ones))
+
+
+# ---------------------------------------------------------------------------
+# Tables, searches and values of rank 3, element by element.
+#
+# A traced chart looks up a row of a table of static shape at its state's index
+# (a gather or a dynamic_slice at a traced index), picks its first true guard
+# (an ``argmax``), tests a vector of guards (``reduce_or``) and builds index
+# arrays of rank 3 to do so. CasADi's SX holds rank 0 to 2, so those are taken
+# here element by element: a traced value of rank 3 is an object array of
+# CasADi scalars at its JAX shape (:class:`_Tensor`), an operation whose
+# operands are all constants is JAX's own (bound on them), and an index known
+# only at run time selects among the elements it can reach, clamped as JAX
+# clamps it, each element exactly.
+# ---------------------------------------------------------------------------
+
+
+def _av(var: Any) -> Any:
+    """A jaxpr variable's aval (its shape and dtype)."""
+    return var.aval
+
+
+class _Tensor:
+    """A traced value of rank 3 or more: an object array, at its JAX shape, of
+    CasADi scalars and numbers."""
+
+    __slots__ = ("elements",)
+
+    def __init__(self, elements: np.ndarray) -> None:
+        self.elements = elements
+
+
+_SEARCHES = frozenset({"argmax", "argmin", "reduce_or", "reduce_and"})
+"""Operations that always take the element path: a search or a Boolean
+reduction, which picks or decides (lowered in the step lane)."""
+
+_ELEMENTWISE = frozenset(
+    {
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "neg",
+        "max",
+        "min",
+        "pow",
+        "integer_pow",
+        "exp",
+        "log",
+        "sin",
+        "cos",
+        "tan",
+        "sqrt",
+        "abs",
+        "sign",
+        "floor",
+        "ceil",
+        "round",
+        "tanh",
+        "logistic",
+        "atan2",
+        "square",
+        "clamp",
+        "rem",
+        "select_n",
+        "convert_element_type",
+        "copy",
+        "copy_p",
+        "exp2",
+        "log1p",
+        "expm1",
+        "asin",
+        "acos",
+        "atan",
+        "sinh",
+        "cosh",
+        "asinh",
+        "acosh",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "eq",
+        "ne",
+        "and",
+        "or",
+        "not",
+        "is_finite",
+    }
+)
+
+_BRANCHY = frozenset({"select_n", *_ON_CLOCK, *_SEARCHES, "gather", "dynamic_slice"})
+"""Element operations that branch or make the predicate of one: lowered in the
+step lane (or on a sample hit's count), refused in the OCP lane."""
+
+
+def _concrete_element(ca: Any, e: Any) -> bool:
+    """A number, or a CasADi scalar that is one (a constant CasADi folded)."""
+    if isinstance(e, ca.SX):
+        return bool(e.is_constant())
+    return not isinstance(e, ca.MX)
+
+
+def _number(ca: Any, e: Any) -> Any:
+    if isinstance(e, ca.SX):
+        return float(ca.evalf(e))
+    if isinstance(e, ca.DM):
+        return float(e)
+    if isinstance(e, np.generic):
+        return e.item()
+    return e
+
+
+def _scalar(ca: Any, e: Any) -> Any:
+    """An element as a CasADi scalar."""
+    if isinstance(e, ca.SX) and not e.is_constant():
+        return e
+    return ca.DM(float(_number(ca, e)))
+
+
+def _elements(ca: Any, value: Any, shape: tuple[int, ...]) -> np.ndarray:
+    """``value`` (of JAX shape ``shape``) as an object array of its elements."""
+    if isinstance(value, _Tensor):
+        return value.elements
+    out = np.empty(shape, dtype=np.object_)
+    if isinstance(value, (ca.SX, ca.MX, ca.DM)):
+        concrete = isinstance(value, ca.DM)
+        for idx in np.ndindex(*shape):
+            if len(shape) == 0:
+                e = value
+            elif len(shape) == 1:
+                e = value[idx[0]]
+            else:
+                e = value[idx[0], idx[1]]
+            out[idx] = float(e) if concrete else e
+        return out
+    arr = np.asarray(value)
+    if arr.shape != shape:
+        arr = np.broadcast_to(arr, shape)
+    for idx in np.ndindex(*shape):
+        out[idx] = arr[idx].item()
+    return out
+
+
+def _assemble(ca: Any, elements: np.ndarray, aval: Any) -> Any:
+    """The value of ``aval`` whose elements are ``elements``: constants as a
+    numpy array, a traced value of rank 3 or more as a :class:`_Tensor`, else
+    the CasADi value of its layout."""
+    shape = tuple(aval.shape)
+    elements = np.asarray(elements, dtype=np.object_).reshape(shape)
+    if all(_concrete_element(ca, e) for e in elements.flat):
+        flat = [_number(ca, e) for e in elements.flat]
+        return np.asarray(flat, dtype=np.float64).astype(aval.dtype).reshape(shape)
+    if len(shape) > 2:
+        return _Tensor(elements)
+    rows, cols = _layout(shape)
+    grid = elements.reshape(rows, cols)
+    return ca.vertcat(*(ca.horzcat(*(_scalar(ca, e) for e in row)) for row in grid))
+
+
+def _concrete_operand(ca: Any, value: Any, aval: Any) -> np.ndarray:
+    if isinstance(value, ca.DM):
+        value = np.asarray(value.full())
+    return np.asarray(value).reshape(tuple(aval.shape)).astype(aval.dtype)
+
+
+def _fold(eqn: JaxprEqn, in_vals: list[Any], ca: Any) -> list[Any]:
+    """JAX's own result of an operation whose operands are all constants."""
+    args = [_concrete_operand(ca, v, _av(var)) for v, var in zip(in_vals, eqn.invars)]
+    out = eqn.primitive.bind(*args, **eqn.params)
+    outs = out if eqn.primitive.multiple_results else [out]
+    return [np.asarray(o) for o in outs]
+
+
+def _needs_elements(ca: Any, eqn: JaxprEqn, in_vals: list[Any]) -> bool:
+    name = eqn.primitive.name
+    if any(isinstance(v, _Tensor) for v in in_vals):
+        return True
+    if any(len(getattr(_av(v), "shape", ())) > 2 for v in (*eqn.invars, *eqn.outvars)):
+        return True
+    if name in _SEARCHES:
+        return True
+    if name == "gather":
+        return not _is_concrete(ca, in_vals[1])
+    if name == "dynamic_slice":
+        return not all(_is_concrete(ca, v) for v in in_vals[1:])
+    return False
+
+
+def _traced_elements(ca: Any, values: list[Any]) -> list[Any]:
+    found = []
+    for v in values:
+        if isinstance(v, _Tensor):
+            found += [e for e in v.elements.flat if not _concrete_element(ca, e)]
+        elif isinstance(v, (ca.SX, ca.MX)):
+            found += [v[k] for k in range(v.numel()) if not _concrete_element(ca, v[k])]
+    return found
+
+
+def _refusal(name: str) -> CoverageError:
+    """Why the OCP lane refuses an element operation on a traced value."""
+    op = {
+        "select_n": "jnp.where[traced]",
+        "gather": "gather[traced]",
+        "dynamic_slice": "dynamic_slice[traced]",
+    }.get(name, name)
+    return CoverageError(
+        f"{name!r} on a traced value picks or decides: it is a branch, outside "
+        "the OCP lane's smooth-op subset (acados needs smooth dynamics)",
+        op=op,
+        dtype="float64",
+        target_family="host",
+        suggestion=(
+            "a step function built as plain C takes it: translate(..., "
+            "lane='step'), as discrete_step and build_function lower (a chart's "
+            "table lookups, its first true guard). In an OCP's dynamics index "
+            "with constants."
+        ),
+    )
+
+
+def _clamped(ca: Any, start: Any, hi: int) -> Any:
+    if _concrete_element(ca, start):
+        return int(min(max(int(_number(ca, start)), 0), hi))
+    return ca.fmin(ca.fmax(start, 0), hi)
+
+
+def _at(ca: Any, operand: np.ndarray, index: list[Any], signed: bool) -> Any:
+    """``operand[index]`` for an index whose entries may be traced (each already
+    clamped into the operand): the element it reaches, selected exactly."""
+
+    def pick(dim: int, prefix: tuple[int, ...]) -> Any:
+        if dim == len(index):
+            return operand[prefix]
+        i = index[dim]
+        if _concrete_element(ca, i):
+            return pick(dim + 1, prefix + (int(i),))
+        cases = [pick(dim + 1, prefix + (k,)) for k in range(operand.shape[dim])]
+        if (
+            all(_concrete_element(ca, c) for c in cases)
+            and len({_number(ca, c) for c in cases}) == 1
+            and not signed
+        ):
+            return cases[0]
+        return _on_hit(ca, i, [_scalar(ca, c) for c in cases], signed)
+
+    return pick(0, ())
+
+
+def _fill_value(dtype: Any, fill: Any) -> Any:
+    if fill is not None:
+        return fill
+    dt = np.dtype(dtype)
+    if np.issubdtype(dt, np.inexact):
+        return float("nan")
+    if dt == np.bool_:
+        return True
+    if np.issubdtype(dt, np.signedinteger):
+        return int(np.iinfo(dt).min)
+    return int(np.iinfo(dt).max)
+
+
+def _gather_elements(ca: Any, eqn: JaxprEqn, ops: list[np.ndarray]) -> list[np.ndarray]:
+    """XLA's gather, element by element, its start indices clamped (``clip``
+    and ``promise_in_bounds``) or the slice filled (``fill``) as JAX does."""
+    operand, indices = ops
+    p = eqn.params
+    dn = p["dimension_numbers"]
+    if tuple(dn.operand_batching_dims) or tuple(dn.start_indices_batching_dims):
+        raise CoverageError(
+            "a gather with batching dimensions is not supported",
+            op="gather[batching]",
+            dtype="float64",
+            target_family="host",
+            suggestion="index one table at a time (without vmap over the index).",
+        )
+    sizes = tuple(int(n) for n in p["slice_sizes"])
+    mode = str(p["mode"]).rsplit(".", 1)[-1].lower()
+    out_aval = _av(eqn.outvars[0])
+    out_shape = tuple(out_aval.shape)
+    offset_dims = tuple(dn.offset_dims)
+    window = [d for d in range(operand.ndim) if d not in tuple(dn.collapsed_slice_dims)]
+    signed = _dtype_kind(out_aval.dtype) == "float"
+    fill = _fill_value(out_aval.dtype, p.get("fill_value"))
+    out = np.empty(out_shape, dtype=np.object_)
+    for oidx in np.ndindex(*out_shape):
+        batch = tuple(oidx[d] for d in range(len(out_shape)) if d not in offset_dims)
+        offset = [oidx[d] for d in offset_dims]
+        starts = [0] * operand.ndim
+        for k, od in enumerate(dn.start_index_map):
+            starts[od] = indices[batch + (k,)]
+        his = [operand.shape[d] - sizes[d] for d in range(operand.ndim)]
+        inside = None
+        if mode.startswith("fill"):
+            checks = []
+            for d in range(operand.ndim):
+                s = starts[d]
+                if _concrete_element(ca, s):
+                    checks.append(0 <= int(_number(ca, s)) <= his[d])
+                else:
+                    checks.append(ca.logic_and(s >= 0, s <= his[d]))
+            if all(c is True for c in checks):
+                inside = None
+            elif any(c is False for c in checks):
+                out[oidx] = fill
+                continue
+            else:
+                inside = ca.DM(1)
+                for c in checks:
+                    if c is not True:
+                        inside = ca.logic_and(inside, c)
+        idx = [_clamped(ca, starts[d], his[d]) for d in range(operand.ndim)]
+        for w, d in zip(offset, window):
+            idx[d] = (
+                idx[d] + w if not _concrete_element(ca, idx[d]) else int(idx[d]) + w
+            )
+        value = _at(ca, operand, idx, signed)
+        if inside is not None:
+            value = _on_hit(ca, inside, [_scalar(ca, fill), _scalar(ca, value)], signed)
+        out[oidx] = value
+    return [out]
+
+
+def _dynamic_slice_elements(
+    ca: Any, eqn: JaxprEqn, ops: list[np.ndarray]
+) -> list[np.ndarray]:
+    """``lax.dynamic_slice``: the window at starts clamped into the operand."""
+    operand, starts = (
+        ops[0],
+        [o.reshape(()).item() if o.ndim == 0 else o.item() for o in ops[1:]],
+    )
+    sizes = tuple(int(n) for n in eqn.params["slice_sizes"])
+    signed = _dtype_kind(_av(eqn.outvars[0]).dtype) == "float"
+    base = [_clamped(ca, s, operand.shape[d] - sizes[d]) for d, s in enumerate(starts)]
+    out = np.empty(sizes, dtype=np.object_)
+    for widx in np.ndindex(*sizes):
+        idx = [
+            b + w if not _concrete_element(ca, b) else int(b) + w
+            for b, w in zip(base, widx)
+        ]
+        out[widx] = _at(ca, operand, idx, signed)
+    return [out]
+
+
+def _isnan(ca: Any, x: Any) -> Any:
+    # ``x != x`` folds to 0 as CasADi builds it; ``x <= inf`` is false for a NaN only.
+    return ca.logic_not(x <= ca.inf)
+
+
+def _search_elements(ca: Any, eqn: JaxprEqn, ops: list[np.ndarray]) -> list[np.ndarray]:
+    """``argmax``/``argmin`` (the first extreme; a NaN the extreme, as JAX takes
+    it) and ``reduce_or``/``reduce_and``, along their axes."""
+    name = eqn.primitive.name
+    x = ops[0]
+    axes = tuple(int(a) for a in eqn.params["axes"])
+    keep = [d for d in range(x.ndim) if d not in axes]
+    moved = np.transpose(x, keep + list(axes))
+    lead = tuple(x.shape[d] for d in keep)
+    flat = moved.reshape(lead + (-1,))
+    floats = _dtype_kind(_av(eqn.invars[0]).dtype) == "float"
+    out = np.empty(lead, dtype=np.object_)
+    for idx in np.ndindex(*lead):
+        row = [flat[idx + (k,)] for k in range(flat.shape[-1])]
+        if all(_concrete_element(ca, e) for e in row):
+            arr = np.asarray([_number(ca, e) for e in row])
+            out[idx] = {
+                "argmax": lambda a: int(np.argmax(a)),
+                "argmin": lambda a: int(np.argmin(a)),
+                "reduce_or": lambda a: bool(np.any(a)),
+                "reduce_and": lambda a: bool(np.all(a)),
+            }[name](arr)
+            continue
+        if name in ("reduce_or", "reduce_and"):
+            combine = ca.logic_or if name == "reduce_or" else ca.logic_and
+            acc = _scalar(ca, row[0])
+            for e in row[1:]:
+                acc = combine(acc, _scalar(ca, e))
+            out[idx] = acc
+            continue
+        best, at = _scalar(ca, row[0]), ca.DM(0)
+        for k, e in enumerate(row[1:], start=1):
+            v = _scalar(ca, e)
+            better = v > best if name == "argmax" else v < best
+            if floats:
+                better = ca.logic_or(
+                    better, ca.logic_and(_isnan(ca, v), ca.logic_not(_isnan(ca, best)))
+                )
+            at = ca.if_else(better, k, at)
+            best = ca.if_else(better, v, best)
+        out[idx] = at
+    return [out]
+
+
+def _shape_elements(
+    ca: Any, eqn: JaxprEqn, ops: list[np.ndarray]
+) -> list[np.ndarray] | None:
+    """The operations that only move elements, on object arrays."""
+    name, p = eqn.primitive.name, eqn.params
+    out_shape = tuple(_av(eqn.outvars[0]).shape)
+    if name == "broadcast_in_dim":
+        x = ops[0]
+        placed = [1] * len(out_shape)
+        for operand_dim, target_dim in enumerate(p["broadcast_dimensions"]):
+            placed[target_dim] = x.shape[operand_dim]
+        return [np.broadcast_to(x.reshape(placed), out_shape).copy()]
+    if name == "reshape":
+        return [ops[0].reshape(tuple(p["new_sizes"]))]
+    if name == "squeeze":
+        return [ops[0].reshape(out_shape)]
+    if name == "concatenate":
+        return [np.concatenate(ops, axis=int(p["dimension"]))]
+    if name == "split":
+        cuts = np.cumsum(p["sizes"])[:-1]
+        return list(np.split(ops[0], cuts, axis=int(p["axis"])))
+    if name == "slice":
+        strides = p.get("strides") or (1,) * ops[0].ndim
+        index = tuple(
+            slice(a, b, c)
+            for a, b, c in zip(p["start_indices"], p["limit_indices"], strides)
+        )
+        return [ops[0][index]]
+    if name == "transpose":
+        return [np.transpose(ops[0], tuple(p["permutation"]))]
+    if name == "rev":
+        return [np.flip(ops[0], axis=tuple(p["dimensions"]))]
+    return None
+
+
+_TENSOR_REDUCTIONS = frozenset(
+    {"reduce_sum", "reduce_max", "reduce_min", "reduce_prod"}
+)
+
+
+def _elementwise(
+    ca: Any, walk: "_Walk", eqn: JaxprEqn, ops: list[np.ndarray]
+) -> list[np.ndarray]:
+    name = eqn.primitive.name
+    in_avals = [_av(v) for v in eqn.invars]
+    out_aval = _av(eqn.outvars[0])
+    scalar = jax.core.ShapedArray
+    shapes = _Shapes(
+        in_avals=tuple(scalar((), a.dtype) for a in in_avals),
+        out_avals=(scalar((), out_aval.dtype),),
+        trace_dtype=walk.dtype,
+    )
+    signed = _dtype_kind(out_aval.dtype) == "float"
+
+    def apply(*es: Any) -> Any:
+        if all(_concrete_element(ca, e) for e in es):
+            args = [
+                np.asarray(_number(ca, e)).astype(a.dtype) for e, a in zip(es, in_avals)
+            ]
+            return np.asarray(eqn.primitive.bind(*args, **eqn.params)).item()
+        xs = [_scalar(ca, e) for e in es]
+        if name == "select_n":
+            return _on_hit(ca, xs[0], xs[1:], signed)
+        if name in _ON_CLOCK:
+            return _ON_CLOCK[name](ca, *xs)
+        if name in _SHAPED_HANDLERS:
+            return _SHAPED_HANDLERS[name](ca, xs, eqn.params, shapes)[0]
+        return _PRIMITIVE_HANDLERS[name](ca, xs, eqn.params)[0]
+
+    arrs = np.broadcast_arrays(*ops)
+    out = np.empty(tuple(out_aval.shape), dtype=np.object_)
+    for idx in np.ndindex(*out.shape):
+        out[idx] = apply(*(a[idx] for a in arrs))
+    return [out]
+
+
+def _reduce_elements(ca: Any, eqn: JaxprEqn, ops: list[np.ndarray]) -> list[np.ndarray]:
+    combine = _REDUCTIONS[eqn.primitive.name]
+    x = ops[0]
+    axes = tuple(int(a) for a in eqn.params["axes"])
+    keep = [d for d in range(x.ndim) if d not in axes]
+    lead = tuple(x.shape[d] for d in keep)
+    flat = np.transpose(x, keep + list(axes)).reshape(lead + (-1,))
+    out = np.empty(lead, dtype=np.object_)
+    for idx in np.ndindex(*lead):
+        acc = _scalar(ca, flat[idx + (0,)])
+        for k in range(1, flat.shape[-1]):
+            acc = combine(ca, acc, _scalar(ca, flat[idx + (k,)]))
+        out[idx] = acc
+    return [out]
+
+
+def _element_step(
+    walk: "_Walk", eqn: JaxprEqn, in_vals: list[Any], source: str | None
+) -> list[Any]:
+    """An operation on values of rank 3, or a lookup, search or Boolean
+    reduction on traced ones, element by element (or JAX's own, on constants)."""
+    ca = walk.ca
+    name = eqn.primitive.name
+    unknown: list[Any] = [_UNKNOWN] * len(eqn.outvars)
+    if any(isinstance(v, _Unknown) for v in in_vals):
+        return unknown  # downstream of a failure: not evaluated
+    if all(_is_concrete(ca, v) for v in in_vals):
+        try:
+            return _fold(eqn, in_vals, ca)
+        except Exception as exc:  # noqa: BLE001 - JAX refusing its own operands is a refusal
+            walk.fail(
+                eqn,
+                CoverageError(
+                    f"folding {name!r} failed: {exc}",
+                    op=name,
+                    dtype=walk.dtype,
+                    target_family=walk.target_family,
+                    suggestion="restructure the source around this operation.",
+                ),
+                source,
+            )
+            return unknown
+    if name in _LOGICAL and _dtype_kind(_aval_dtype(eqn.outvars[0])) != "bool":
+        walk.fail(
+            eqn,
+            CoverageError(
+                f"a bitwise {name!r} of integers is not supported",
+                op=f"{name}[integer]",
+                dtype=walk.dtype,
+                target_family=walk.target_family,
+                suggestion="compare first, and combine the Booleans.",
+            ),
+            source,
+        )
+        return unknown
+    if name in _BRANCHY:
+        if name in ("gather", "dynamic_slice"):
+            decides = in_vals[1:]  # the index
+        elif name == "select_n":
+            decides = in_vals[:1]  # the predicate
+        else:
+            decides = in_vals
+        traced = _traced_elements(ca, decides)
+        kind = "step" if walk.lane == "step" else None
+        if traced:
+            if kind is None:
+                refused = _refusal(name)
+                walk.fail(
+                    eqn,
+                    CoverageError(
+                        str(refused.args[0]),
+                        op=refused.op,
+                        dtype=walk.dtype,
+                        target_family=walk.target_family,
+                        suggestion=refused.suggestion,
+                    ),
+                    source,
+                )
+                return unknown
+            walk.primitives_used.add(f"{name}[{kind}]")
+        else:
+            walk.primitives_used.add(name)
+    else:
+        walk.primitives_used.add(name)
+    ops = [
+        _elements(ca, v, tuple(_av(var).shape)) for v, var in zip(in_vals, eqn.invars)
+    ]
+    outs: list[np.ndarray] | None
+    try:
+        if name == "gather":
+            outs = _gather_elements(ca, eqn, ops)
+        elif name == "dynamic_slice":
+            outs = _dynamic_slice_elements(ca, eqn, ops)
+        elif name in _SEARCHES:
+            outs = _search_elements(ca, eqn, ops)
+        elif name in _TENSOR_REDUCTIONS:
+            outs = _reduce_elements(ca, eqn, ops)
+        elif name in ("iota",):
+            outs = _fold(eqn, in_vals, ca)
+        elif name in _ELEMENTWISE and _has_handler(name) or name in ("copy", "copy_p"):
+            outs = (
+                [ops[0].copy()]
+                if name in ("copy", "copy_p")
+                else _elementwise(ca, walk, eqn, ops)
+            )
+        else:
+            outs = _shape_elements(ca, eqn, ops)
+            if outs is None:
+                raise CoverageError(
+                    f"{name!r} on a value of rank 3 or more is not supported",
+                    op=f"{name}[rank-3]",
+                    dtype="float64",
+                    target_family="host",
+                    suggestion=(
+                        "the lowering takes element moves, element-wise operations, "
+                        "reductions, gathers and searches on rank-3 values; "
+                        "restructure the rest to rank 2."
+                    ),
+                )
+    except CoverageError as exc:
+        walk.fail(
+            eqn,
+            CoverageError(
+                str(exc.args[0]) if exc.args else str(exc),
+                op=exc.op,
+                dtype=walk.dtype,
+                target_family=walk.target_family,
+                suggestion=exc.suggestion,
+            ),
+            source,
+        )
+        return unknown
+    return [
+        _assemble(ca, o, _av(var))
+        if not isinstance(o, np.ndarray) or o.dtype == object
+        else o
+        for o, var in zip(outs, eqn.outvars)
+    ]
+
+
+def _select_value(ca: Any, index: Any, cases: list[Any], aval: Any) -> Any:
+    """``cases[index]`` for a branch's output of ``aval``, element by element
+    where it is of rank 3."""
+    signed = _dtype_kind(aval.dtype) == "float"
+    shape = tuple(aval.shape)
+    if len(shape) <= 2 and not any(isinstance(c, _Tensor) for c in cases):
+        return _on_hit(ca, index, cases, signed)
+    arrs = [_elements(ca, c, shape) for c in cases]
+    out = np.empty(shape, dtype=np.object_)
+    for idx in np.ndindex(*shape):
+        out[idx] = _on_hit(ca, index, [_scalar(ca, a[idx]) for a in arrs], signed)
+    return _assemble(ca, out, aval)
+
+
+def _unrolled_scan(
+    walk: "_Walk", eqn: JaxprEqn, in_vals: list[Any], source: str | None
+) -> list[Any]:
+    """A ``scan`` of fixed length, unrolled as its C runs it: the body walked
+    once per iteration, in order (or reversed), the carry threaded through and
+    the per-iteration outputs stacked."""
+    ca = walk.ca
+    p = eqn.params
+    closed: ClosedJaxpr = p["jaxpr"]
+    body = closed.jaxpr
+    nc, nk, length = int(p["num_consts"]), int(p["num_carry"]), int(p["length"])
+    unknown: list[Any] = [_UNKNOWN] * len(eqn.outvars)
+    consts, carry, xs = in_vals[:nc], list(in_vals[nc : nc + nk]), in_vals[nc + nk :]
+    walk.primitives_used.add("scan[step]")
+    if any(isinstance(v, _Unknown) for v in in_vals):
+        body_env: dict[Var, Any] = {v: _UNKNOWN for v in body.invars}
+        body_env.update({v: _UNKNOWN for v in body.constvars})
+        _walk(walk, list(body.eqns), body_env, source)
+        return unknown
+    x_elements = [
+        _elements(ca, x, tuple(_av(var).shape))
+        for x, var in zip(xs, eqn.invars[nc + nk :])
+    ]
+    x_avals = [_av(v) for v in body.invars[nc + nk :]]
+    per_iteration: dict[int, list[Any]] = {}
+    order = range(length - 1, -1, -1) if p["reverse"] else range(length)
+    for i in order:
+        env: dict[Var, Any] = {}
+        x_i = [_assemble(ca, e[i], aval) for e, aval in zip(x_elements, x_avals)]
+        for var, val in zip(body.invars, [*consts, *carry, *x_i]):
+            env[var] = val
+        for constvar, constval in zip(body.constvars, closed.consts):
+            env[constvar] = np.asarray(constval)
+        before = len(walk.failures)
+        _walk(walk, list(body.eqns), env, source)
+        outs = [_resolve_var(env, v) for v in body.outvars]
+        if len(walk.failures) > before or any(isinstance(v, _Unknown) for v in outs):
+            return unknown  # named once, at the first iteration it fails
+        carry, per_iteration[i] = outs[:nk], outs[nk:]
+    ys = []
+    for j, var in enumerate(eqn.outvars[nk:]):
+        shape = tuple(_av(var).shape)
+        stacked = np.empty(shape, dtype=np.object_)
+        inner = shape[1:]
+        for i in range(length):
+            e = _elements(ca, per_iteration[i][j], inner)
+            for idx in np.ndindex(*inner):
+                stacked[(i,) + idx] = e[idx]
+        ys.append(_assemble(ca, stacked, _av(var)))
+    return [*carry, *ys]
 
 
 def _walk(
@@ -1277,6 +1978,14 @@ def _walk(
         in_vals = [_resolve_var(env, v) for v in eqn.invars]
         unknown = [_UNKNOWN] * len(eqn.outvars)
 
+        if prim_name not in _CONTROL and _needs_elements(ca, eqn, in_vals):
+            # A value of rank 3, a lookup at a traced index, a search or a
+            # Boolean reduction: element by element.
+            for out_var, out_val in zip(
+                eqn.outvars, _element_step(walk, eqn, in_vals, source)
+            ):
+                env[out_var] = out_val
+            continue
         if prim_name in ("pjit", "jit"):
             # JAX < 0.5 names this ``jit``; >= 0.5 names it ``pjit``. The
             # boundary is transparent: ``jnp.where`` over a static predicate
@@ -1329,7 +2038,9 @@ def _walk(
                 out_vals = unknown
             else:
                 out_vals = [
-                    _on_hit(ca, in_vals[0], [out[j] for out in outs])
+                    _select_value(
+                        ca, in_vals[0], [out[j] for out in outs], _av(eqn.outvars[j])
+                    )
                     for j in range(len(eqn.outvars))
                 ]
         elif prim_name == "select_n" and (kind := walk.branch(in_vals[:1])):
@@ -1337,7 +2048,9 @@ def _walk(
             if any(isinstance(v, _Unknown) for v in in_vals[1:]):
                 out_vals = unknown
             else:
-                out_vals = [_on_hit(ca, in_vals[0], in_vals[1:])]
+                out_vals = [
+                    _select_value(ca, in_vals[0], in_vals[1:], _av(eqn.outvars[0]))
+                ]
         elif (
             prim_name in _ON_CLOCK
             and (
@@ -1354,6 +2067,40 @@ def _walk(
             # function built as C takes none.
             walk.primitives_used.add("stop_gradient[step]")
             out_vals = [in_vals[0]]
+        elif prim_name == "scan" and walk.lane == "step":
+            out_vals = _unrolled_scan(walk, eqn, in_vals, source)
+        elif prim_name in _CUSTOM_DERIVATIVE and walk.lane == "step":
+            # A function with its own derivative rule: its values are its
+            # forward's, and a step function built as C takes no derivative.
+            closed_call: ClosedJaxpr = eqn.params["call_jaxpr"]
+            call_env: dict[Var, Any] = dict(env)
+            for inner_var, in_val in zip(closed_call.jaxpr.invars, in_vals):
+                call_env[inner_var] = in_val
+            for constvar, constval in zip(
+                closed_call.jaxpr.constvars, closed_call.consts
+            ):
+                call_env[constvar] = np.asarray(constval)
+            walk.primitives_used.add(f"{prim_name}[step]")
+            _walk(walk, list(closed_call.jaxpr.eqns), call_env, source)
+            out_vals = [_resolve_var(call_env, v) for v in closed_call.jaxpr.outvars]
+        elif prim_name in _CUSTOM_DERIVATIVE:
+            walk.fail(
+                eqn,
+                CoverageError(
+                    "a function with its own derivative rule: the OCP lane's solver "
+                    "would differentiate its forward instead of the rule",
+                    op=prim_name,
+                    dtype=walk.dtype,
+                    target_family=walk.target_family,
+                    suggestion=(
+                        "a step function built as plain C takes its forward "
+                        "(translate(..., lane='step')); in an OCP's dynamics write "
+                        "it without a custom derivative."
+                    ),
+                ),
+                source,
+            )
+            out_vals = unknown
         elif prim_name in _REJECTED_PRIMITIVES:
             # Route through the coverage table so the error is consistent
             # with the documented surface (the row's suggestion surfaces).
@@ -1496,6 +2243,13 @@ _FLOAT_ONLY = frozenset({"div"})
 """Primitives whose handler is correct for floats only: integer ``div``
 truncates in JAX, which double-precision division does not."""
 
+
+_CONTROL = frozenset(
+    {"pjit", "jit", "cond", "scan", "while", "custom_jvp_call", "custom_vjp_call"}
+)
+"""Operations the walk takes into their bodies (never element by element)."""
+
+_CUSTOM_DERIVATIVE = frozenset({"custom_jvp_call", "custom_vjp_call"})
 
 _REJECTED_PRIMITIVES: dict[str, str] = {
     "cond": "lax.cond[traced]",

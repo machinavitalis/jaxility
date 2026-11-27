@@ -32,13 +32,20 @@ between its hits. A signal that crosses rates must go through a rate
 transition at the slower rate: a ``ZeroOrderHold`` or a ``UnitDelay`` there,
 or jaxonomy's ``RateTransition``.
 
+A block whose zero crossings switch a state or a mode (jaxonomy's
+``Relay``) is taken on a sample, when its guards read only what the samples
+hold (a ``ZeroOrderHold`` before it): it then switches at the samples, and
+the step tests its crossings across each sample's update as jaxonomy's own
+handler does, its mode in the step's state. A block with zero-crossing events
+and neither state nor a mode (jaxonomy's ``DeadZone``) gives the same outputs
+at every sample, so it is taken.
+
 What is refused, and why, is in ``KNOWN_GAPS.md`` ("jaxonomy systems as
-step functions"): continuous state, zero-crossing events on a block with
-state or a mode, a rate crossing without a rate transition, a rate that is
-no whole multiple of the fastest, and a counted step from a context whose
-time is not 0. A block with zero-crossing events and neither state nor a mode
-(jaxonomy's ``DeadZone``) gives the same outputs at every sample, so it is
-taken. When :func:`~jaxility.lowering.translate` refuses the step, each
+step functions"): continuous state, zero crossings that switch a block
+between samples (their guards read the time or the step's input directly),
+a rate crossing without a rate transition, a rate that is no whole multiple
+of the fastest, and a counted step from a context whose time is not 0.
+When :func:`~jaxility.lowering.translate` refuses the step, each
 :class:`~jaxility.lowering.UnsupportedOp` names the block it comes from
 (``UnsupportedOp.block``, the block's name path in the diagram).
 """
@@ -403,6 +410,33 @@ def _int_time(seconds: float) -> int:
     return int(np.asarray(seconds * (1.0 / DEFAULT_TIME_SCALE), dtype=np.int64))
 
 
+def _flat(tree: Any) -> tuple[np.ndarray, Callable[[Any], Any]]:
+    """``tree`` raveled as the step's float64 state, and its unravel.
+
+    ``ravel_pytree`` keeps the leaves' common dtype: a chart's state index and
+    Boolean outputs ravel to integers. The step's state is float64 (as its C
+    holds it), cast to that dtype to unravel, exact for every integer a double
+    holds; a float state unravels as it is."""
+    raveled, unravel = ravel_pytree(tree)
+    dtype = raveled.dtype
+    if jnp.issubdtype(dtype, jnp.floating):
+        return np.asarray(raveled, dtype=np.float64), unravel
+
+    def from_float(state: Any) -> Any:
+        return unravel(jnp.asarray(state).astype(dtype))
+
+    return np.asarray(raveled, dtype=np.float64), from_float
+
+
+def _float_state(tree: Any) -> Any:
+    """``tree`` raveled as the step's state: a float one as it is, an integer
+    or Boolean one as float64."""
+    raveled = ravel_pytree(tree)[0]
+    if jnp.issubdtype(raveled.dtype, jnp.floating):
+        return raveled
+    return raveled.astype(jnp.float64)
+
+
 def _caches(ctx: Any) -> Any:
     """The block outputs the context holds (each leaf's ``cache``), by system."""
     state = ctx.state
@@ -435,7 +469,7 @@ def _reads_held_outputs(
     held, held_def = jax.tree_util.tree_flatten(_caches(ctx))
     if not held:
         return False
-    raveled, unravel = ravel_pytree(ctx.discrete_state)
+    raveled, unravel = _flat(ctx.discrete_state)
     active = system.periodic_events.mark_all_active()
 
     def probe(state: Any, *args: Any) -> tuple[Any, ...]:
@@ -450,7 +484,7 @@ def _reads_held_outputs(
                 stack.enter_context(port.fixed(value))
             c = system.handle_discrete_update(active, c)
             outputs = tuple(port.eval(c) for port in system.output_ports)
-        return (ravel_pytree(c.discrete_state)[0], *outputs)
+        return (_float_state(c.discrete_state), *outputs)
 
     sample = [jnp.zeros(np.shape(raveled)), *(jnp.asarray(v) for v in held)]
     sample += [jnp.zeros(s) for s in input_shapes]
@@ -460,12 +494,65 @@ def _reads_held_outputs(
     return any(live[1 : 1 + len(held)])
 
 
+def _guards_read(
+    system: Any,
+    ctx: Any,
+    leaves: list[Any],
+    ids: set[Any],
+    input_shapes: tuple[tuple[int, ...], ...],
+) -> tuple[bool, list[int]]:
+    """Whether the zero-crossing guards of the blocks with state or a mode read
+    the time, and which of the step's inputs they read directly: what moves
+    between samples. Found by which of the guard's arguments its values use."""
+    raveled, unravel = _flat(ctx.state)
+
+    def probe(time: Any, state: Any, *inputs: Any) -> tuple[Any, ...]:
+        c = ctx.with_time(time).with_state(unravel(state))
+        with ExitStack() as stack:
+            for port, value in zip(system.input_ports, inputs):
+                stack.enter_context(port.fixed(value))
+            c = c.refresh_port_cache()
+            values = tuple(
+                event.guard(c)
+                for leaf in leaves
+                if leaf.system_id in ids
+                for event in leaf.zero_crossing_events.events
+            )
+        return values
+
+    sample = [
+        jnp.asarray(0.0),
+        jnp.zeros(raveled.shape),
+        *(jnp.zeros(s) for s in input_shapes),
+    ]
+    closed = jax.make_jaxpr(probe)(*sample)
+    live = _live_invars(closed.jaxpr, [True] * len(closed.jaxpr.outvars))
+    return bool(live[0]), [i for i in range(len(input_shapes)) if live[2 + i]]
+
+
+def _update(system: Any, events: Any, c: Any, crossings: bool) -> Any:
+    """The simulation's update at a sample: the periodic events, and, for a
+    step with sampled zero crossings, the crossings that update makes, tested
+    across it and applied as jaxonomy's own handler does (no crossing is
+    looked for between samples, where nothing the guards read moves)."""
+    if not crossings:
+        return system.handle_discrete_update(events, c)
+    from jaxonomy.simulation.zero_crossing_handler import ZeroCrossingHandler
+
+    c, _ = ZeroCrossingHandler(system, 0).check_after_discrete_update(c, events)
+    return c
+
+
 def _carried(
-    system: Any, ctx: Any, params: tuple[str, ...], n_inputs: int
+    system: Any,
+    ctx: Any,
+    params: tuple[str, ...],
+    n_inputs: int,
+    crossings: bool = False,
 ) -> tuple[np.ndarray, Callable[[Any], Any], Callable[..., Any]]:
     """A one-rate step holding the whole context state (its held block outputs
-    with its discrete state), every event applied at every sample."""
-    raveled, unravel_state = ravel_pytree(ctx.state)
+    and modes with its discrete state), every event applied at every sample."""
+    flat, unravel_state = _flat(ctx.state)
     active = system.periodic_events.mark_all_active()
     time0 = ctx.time
 
@@ -477,11 +564,11 @@ def _carried(
         with ExitStack() as stack:
             for port, value in zip(system.input_ports, inputs):
                 stack.enter_context(port.fixed(value))
-            c = system.handle_discrete_update(active, c)
+            c = _update(system, active, c, crossings)
             outputs = tuple(port.eval(c) for port in system.output_ports)
-        return (ravel_pytree(c.state)[0], *outputs)
+        return (_float_state(c.state), *outputs)
 
-    return np.asarray(raveled, dtype=np.float64), unravel_state, fn
+    return flat, unravel_state, fn
 
 
 def _counted(
@@ -491,6 +578,7 @@ def _counted(
     timings: list[tuple[float, float]],
     params: tuple[str, ...],
     n_inputs: int,
+    crossings: bool = False,
 ) -> tuple[SampleClock, np.ndarray, Callable[[Any], Any], Callable[..., Any]]:
     """The step at the base rate with a tick count as its state's last element.
 
@@ -527,8 +615,8 @@ def _counted(
         (p, o, pi // base, oi // base) for (p, o), (pi, oi) in zip(timings, ints)
     )
     hits = {(p, o): (every, start) for p, o, every, start in rates}
-    raveled, unravel_state = ravel_pytree(ctx.state)
-    flat = np.concatenate([np.asarray(raveled, dtype=np.float64), [0.0]])
+    raveled, unravel_state = _flat(ctx.state)
+    flat = np.concatenate([raveled, [0.0]])
     index = int(flat.shape[0] - 1)
     events = system.periodic_events
 
@@ -556,9 +644,9 @@ def _counted(
         with ExitStack() as stack:
             for port, value in zip(system.input_ports, inputs):
                 stack.enter_context(port.fixed(value))
-            c = system.handle_discrete_update(marked, c)
+            c = _update(system, marked, c, crossings)
             outputs = tuple(port.eval(c) for port in system.output_ports)
-        return (jnp.concatenate([ravel_pytree(c.state)[0], (k + 1.0)[None]]), *outputs)
+        return (jnp.concatenate([_float_state(c.state), (k + 1.0)[None]]), *outputs)
 
     clock = SampleClock(period=fastest, index=index, rates=rates)
     return clock, flat, lambda state: unravel_state(state[:index]), fn
@@ -601,7 +689,9 @@ def discrete_step(
     ------
     CoverageError
         The system is not a jaxonomy system; it has continuous state, or
-        zero-crossing events on a block with state or a mode (named); a
+        zero-crossing events on a block with state or a mode whose guards
+        read the time or the step's input directly (named, with what they
+        read); a
         signal crosses rates with no rate transition at the slower rate (both
         blocks named); a period or offset is no whole multiple of the fastest
         period; a step with a tick count is asked from a context not at
@@ -644,6 +734,7 @@ def discrete_step(
         )
     leaves = list(getattr(system, "leaf_systems", None) or [system])
     stateful = []
+    switching: set[Any] = set()
     for leaf in leaves:
         if not leaf.zero_crossing_events.num_events:
             continue
@@ -660,16 +751,43 @@ def discrete_step(
             held.append("a mode")
         if held:
             stateful.append(f"{leaf.name_path_str} ({' and '.join(held)})")
+            switching.add(leaf.system_id)
+    sampled_crossings = False
     if stateful:
         # A block with no state and no mode gives the same outputs at every
         # sample whatever its events do between samples; one with state or a
-        # mode can switch between samples, which a step function cannot.
-        raise _refuse(
-            f"{name!r} has zero-crossing events on blocks with state or a mode, "
-            f"which can switch between samples: {', '.join(stateful)}",
-            "jaxonomy[zero-crossing]",
-            "express the switching as a discrete update at the sample rate.",
+        # mode can switch. On a sample (its guards read only what the samples
+        # hold) it switches at the samples, as generated code for a
+        # discrete-time model runs it: its crossings are tested across each
+        # sample's update. On a signal that moves between samples it switches
+        # between them, which a step function cannot.
+        reads_time, inputs_read = _guards_read(
+            system, ctx, leaves, switching, input_shapes
         )
+        if reads_time or inputs_read:
+            what = " and ".join(
+                part
+                for part in (
+                    "the time" if reads_time else "",
+                    "the step's input "
+                    + ", ".join(repr(system.input_ports[i].name) for i in inputs_read)
+                    + " directly"
+                    if inputs_read
+                    else "",
+                )
+                if part
+            )
+            raise _refuse(
+                f"{name!r} has zero-crossing events on blocks with state or a mode "
+                f"whose guards read {what}, so they switch between samples: "
+                f"{', '.join(stateful)}",
+                "jaxonomy[zero-crossing]",
+                "feed the block from a sample (a ZeroOrderHold at the step's rate "
+                "before it, or a discrete block): it then switches at the samples, "
+                "as generated code for a discrete-time model does; or express the "
+                "switching as a discrete update at the sample rate.",
+            )
+        sampled_crossings = True
     events = system.periodic_events
     timings = sorted(
         {
@@ -703,8 +821,7 @@ def discrete_step(
                 blocks=named,
             )
 
-    raveled, unravel = ravel_pytree(ctx.discrete_state)
-    flat_state = np.asarray(raveled, dtype=np.float64)
+    flat_state, unravel = _flat(ctx.discrete_state)
     param_values = tuple(np.asarray(ctx.parameters[p]) for p in params)
     active = events.mark_all_active()
 
@@ -718,7 +835,7 @@ def discrete_step(
                 stack.enter_context(port.fixed(value))
             c = system.handle_discrete_update(active, c)
             outputs = tuple(port.eval(c) for port in system.output_ports)
-        return (ravel_pytree(c.discrete_state)[0], *outputs)
+        return (_float_state(c.discrete_state), *outputs)
 
     sample = [jnp.zeros(flat_state.shape), *(jnp.zeros(s) for s in input_shapes)]
     sample += [jnp.asarray(v, dtype=jnp.float64) for v in param_values]
@@ -729,16 +846,19 @@ def discrete_step(
     held_outputs = False
     if len(periods) > 1 or any(offset != 0.0 for _, offset in timings) or reads_time:
         clock, flat_state, unravel, fn = _counted(
-            system, ctx, name, timings, params, n_inputs
+            system, ctx, name, timings, params, n_inputs, sampled_crossings
         )
         period: float | None = clock.period
     else:
         period = periods[0] if periods else None
-        held_outputs = _reads_held_outputs(
+        # A sampled crossing switches a mode, which the context state holds.
+        held_outputs = sampled_crossings or _reads_held_outputs(
             system, ctx, params, n_inputs, input_shapes, param_values
         )
         if held_outputs:
-            flat_state, unravel, fn = _carried(system, ctx, params, n_inputs)
+            flat_state, unravel, fn = _carried(
+                system, ctx, params, n_inputs, sampled_crossings
+            )
         else:
             time0 = ctx.time
 

@@ -19,7 +19,6 @@ then through its built C, whose manifest verifies.
 
 from __future__ import annotations
 
-import math
 import shutil
 from pathlib import Path
 
@@ -87,52 +86,6 @@ def _relay():
     return b.build(name="relay")
 
 
-def _thermostat(accelerate_with_jax: bool = True):
-    """A periodic chart: a heater off until the temperature falls under 19.5,
-    on until it rises over 20.5 (a thermostat's hysteresis as two states), its
-    guards and actions traced as JAX (``accelerate_with_jax``)."""
-    from jaxonomy.library.state_machine import (
-        StateMachineData,
-        StateMachineRegistry,
-        StateMachineState,
-    )
-
-    registry = StateMachineRegistry()
-    heat = registry.make_transition(
-        lambda in_0, out_0: in_0 < 19.5,
-        dst=1,
-        actions=[lambda in_0, out_0: {"out_0": 1.0}],
-    )
-    rest = registry.make_transition(
-        lambda in_0, out_0: in_0 > 20.5,
-        dst=0,
-        actions=[lambda in_0, out_0: {"out_0": 0.0}],
-    )
-    data = StateMachineData(
-        registry=registry,
-        states={
-            0: StateMachineState(name="off", transitions=[heat]),
-            1: StateMachineState(name="on", transitions=[rest]),
-        },
-        initial_state=0,
-        initial_actions=[registry.register_action(lambda in_0, out_0: {"out_0": 0.0})],
-    )
-    chart = lib.StateMachine(
-        sm_data=data,
-        dt=DT,
-        inputs=["in_0"],
-        outputs=["out_0"],
-        time_mode="discrete",
-        accelerate_with_jax=accelerate_with_jax,
-        name="heater",
-    )
-    b = jaxonomy.DiagramBuilder()
-    b.add(chart)
-    b.export_input(chart.input_ports[0], "temperature")
-    b.export_output(chart.output_ports[0], "heat")
-    return b.build(name="thermostat")
-
-
 class _Modes(jaxonomy.LeafSystem):
     """A mode logic, as a chart compiles: idle (0), heating (1) and fault (2),
     the mode held in the discrete state and its transitions a switch on it,
@@ -180,7 +133,6 @@ def _modes():
 SOURCES = {  # each controller's input: amplitude, frequency (rad/s), bias
     "switch": (0.8, 20.0, 0.0),
     "relay": (0.8, 20.0, 0.0),
-    "thermostat": (2.0, 20.0, 20.0),
     "modes": (5.0, 20.0, 20.0),
 }
 MAKERS = {
@@ -271,21 +223,6 @@ def test_the_built_c_of_a_switching_controller_matches_and_verifies(
     assert code == 0
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("traced", [False, True], ids=["in Python", "traced"])
-def test_a_jaxonomy_chart_is_refused_by_what_it_runs(traced: bool) -> None:
-    # jaxonomy runs a chart's guards and actions in Python unless asked to trace
-    # them (accelerate_with_jax), and a callback into Python has no C; traced,
-    # the chart steps through a scan and an argmax over its exits, which the
-    # lowering does not take. A mode logic written as a switch on its state
-    # (``_Modes``) is the chart's form that lowers.
-    step = discrete_step(_thermostat(accelerate_with_jax=traced), input_shapes=((),))
-    with pytest.raises(CoverageError) as excinfo:
-        translate(step.fn, in_shapes=step.in_shapes)
-    ops = {row.op for row in excinfo.value.unsupported}
-    assert ({"lax.scan", "argmax"} if traced else {"pure_callback"}) <= ops, ops
-
-
 def _clipped(x):
     return jnp.where(x > 0.0, x, 0.0)
 
@@ -320,13 +257,3 @@ def test_an_operation_that_does_not_lower_is_refused_on_either_side() -> None:
     assert any(row.op == "atanh" for row in excinfo.value.unsupported), [
         row.op for row in excinfo.value.unsupported
     ]
-
-
-@pytest.mark.unit
-def test_a_signed_zero_the_branch_selects_comes_out_positive() -> None:
-    # CasADi's if_else adds the side it does not select as a zero: a -0.0 it
-    # selects comes out +0.0, equal but not the same bits (KNOWN_GAPS.md).
-    cf = translate(lambda x: jnp.where(x > 0.0, x, -0.0), in_shapes=((),), lane="step")
-    got = float(cf(-1.0)[0])
-    assert got == 0.0 and math.copysign(1.0, got) == 1.0
-    assert math.copysign(1.0, float(jnp.where(-1.0 > 0.0, -1.0, -0.0))) == -1.0

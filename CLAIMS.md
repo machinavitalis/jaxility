@@ -85,8 +85,13 @@ float32 / cortex-m rows):**
 - Static rewrites: `iota` (a constant), static `pad` (`jnp.pad`,
   `jnp.diag`), `gather` at constant indices (`jnp.take`, `x[index_array]`,
   a `Product` with a divisor) and `copy`, each equal to JAX; a gather at a
-  traced or out-of-range index is refused by name
-  (`test/unit/test_lowering_static_rewrites.py`).
+  traced or out-of-range index is refused by name in the OCP lane
+  (`test/unit/test_lowering_static_rewrites.py`). In the step lane a gather at
+  a traced index into a table of rank 2 or 3 (`jnp.choose`, `jnp.take`, an
+  index past either end clamped), `argmax` (ties to the first, a NaN the
+  largest), `jnp.any` and `jnp.all`, and a `lax.scan` of fixed length give
+  JAX's values bit for bit, run op by op
+  (`test/unit/test_lowering_tables_and_loops.py`).
 - jaxonomy's public plants: `CartPole`, `Pendulum`, `PlanarQuadrotor`,
   `VanDerPol` and the quadcopter, through `continuous_dynamics`, lower for
   every target family and match JAX to `1e-14` relative; `Acrobot`,
@@ -136,8 +141,8 @@ through CasADi and through its compiled C, and a PID → gain →
 zero-order-hold diagram does through CasADi
 (`test/unit/test_discrete_step.py`). A law holding a block with
 zero-crossing events but no state or mode (a hard limit, jaxonomy's
-`DeadZone`) is taken and matches the simulation to `1e-12`; a block with a
-mode (`Relay`) is refused by its name path; and an operation that does not
+`DeadZone`) is taken and matches the simulation to `1e-12`; a `Relay` reading
+the step's input directly is refused by its name path; and an operation that does not
 lower names its block (`UnsupportedOp.block`, e.g. `law.dead_zone`)
 (`test/unit/test_discrete_step_events.py`). A diagram at several rates
 lowers as one step at the fastest, a tick count in its state deciding each
@@ -160,8 +165,18 @@ the float64 values of jaxonomy's simulation, run op by op, at every one of
 the mode logic through their compiled C, whose manifests `jaxility verify`
 passes; a one-rate step that reads a hold's output carries it, as the
 simulation does. The OCP lane refuses the same branch, naming acados's need
-for smooth dynamics (`test/unit/test_step_lane_branches.py`). What it refuses
-is in `KNOWN_GAPS.md`.
+for smooth dynamics (`test/unit/test_step_lane_branches.py`). A selected float
+keeps its bits, a `-0.0` included, through CasADi and through compiled C
+(`test/unit/test_lowering_tables_and_loops.py`). jaxonomy's `StateMachine`,
+sampled and traced, lowers as a switch on its state: a two-state heater chart
+and a four-state tank chart (each state's exits in their order, two actions on
+an exit, actions that compute from the input and the outputs) give the float64
+values of jaxonomy's simulation, run op by op, at every one of 1,200 samples
+through CasADi and through their compiled C, whose manifests `jaxility verify`
+passes; so does jaxonomy's `Relay` fed by a `ZeroOrderHold`, its crossings
+tested at the samples, while one on the step's input or on the time is
+refused (`test/unit/test_step_lane_charts.py`). What it refuses is in
+`KNOWN_GAPS.md`.
 
 The lowering attaches an `implementation_hint`, a numerical-grade
 label (`ulp-bounded`, `approximate`), and a per-op `suggestion`
