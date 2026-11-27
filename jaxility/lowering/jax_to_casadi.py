@@ -1093,6 +1093,17 @@ class _Walk:
     dtype: str
     primitives_used: set[str]
     failures: list[UnsupportedOp]
+    clock: Any = None
+    """The tick count's scalar symbol, for a counted step
+    (:class:`~jaxility.lowering.SampleClock`): a branch, comparison or
+    Boolean of it alone is a sample hit, exact, and lowers."""
+
+    def on_clock(self, value: Any) -> bool:
+        """Whether ``value`` is symbolic in the tick count and nothing else."""
+        if self.clock is None or _is_concrete(self.ca, value):
+            return False
+        syms = self.ca.symvar(self.ca.SX(value))
+        return bool(syms) and all(self.ca.is_equal(v, self.clock) for v in syms)
 
     def fail(self, eqn: JaxprEqn, exc: CoverageError, source: str | None) -> None:
         message = str(exc.args[0]) if exc.args else str(exc)
@@ -1168,6 +1179,45 @@ def _conform(ca: Any, value: Any, aval: Any, eqn: JaxprEqn) -> Any:
     )
 
 
+_LOGICAL = frozenset({"and", "or", "not"})
+_ON_CLOCK: dict[str, Callable[..., Any]] = {
+    # The operations a sample hit is computed with, on the tick count alone:
+    # exact on its integer values, so the branch they feed is the simulation's.
+    "lt": lambda ca, x, y: x < y,
+    "le": lambda ca, x, y: x <= y,
+    "gt": lambda ca, x, y: x > y,
+    "ge": lambda ca, x, y: x >= y,
+    "eq": lambda ca, x, y: x == y,
+    "ne": lambda ca, x, y: x != y,
+    "rem": lambda ca, x, y: ca.fmod(x, y),
+    "and": lambda ca, x, y: ca.logic_and(x, y),
+    "or": lambda ca, x, y: ca.logic_or(x, y),
+    "not": lambda ca, x: ca.logic_not(x),
+}
+
+
+SAMPLE_HIT_FORMS = frozenset(
+    {
+        "cond[sample-hit]",
+        "select_n[sample-hit]",
+        *(f"{p}[sample-hit]" for p in _ON_CLOCK),
+    }
+)
+"""How :attr:`CasadiFunction.primitives_used` names what a counted step's
+sample hits lower to (a branch, a comparison or a Boolean of the tick count)."""
+
+
+def _on_hit(ca: Any, index: Any, cases: list[Any]) -> Any:
+    """``cases[index]``, the index a sample hit (clamped, as ``lax.cond`` and
+    ``select_n`` clamp it): a CasADi ``if_else`` per case, which takes the
+    selected value exactly."""
+    vals = [_as_casadi(ca, c) for c in cases]
+    out = vals[-1]
+    for i in range(len(vals) - 2, -1, -1):
+        out = ca.if_else(index <= i, vals[i], out)
+    return out
+
+
 def _walk(
     walk: _Walk,
     eqns: list[JaxprEqn],
@@ -1214,6 +1264,46 @@ def _walk(
             walk.primitives_used.add("cond[static]")
             _walk(walk, list(branch.jaxpr.eqns), branch_env, source)
             out_vals = [_resolve_var(branch_env, v) for v in branch.jaxpr.outvars]
+        elif prim_name == "cond" and walk.on_clock(in_vals[0]):
+            # A branch on a sample hit (a counted step's slower rates): every
+            # branch is lowered, and each output takes the hit's branch. The
+            # predicate is a comparison of the integer tick count, exact.
+            branches = eqn.params["branches"]
+            outs = []
+            for branch in branches:
+                branch_env = dict(env)
+                for inner_var, in_val in zip(branch.jaxpr.invars, in_vals[1:]):
+                    branch_env[inner_var] = in_val
+                for constvar, constval in zip(branch.jaxpr.constvars, branch.consts):
+                    branch_env[constvar] = np.asarray(constval)
+                _walk(walk, list(branch.jaxpr.eqns), branch_env, source)
+                outs.append([_resolve_var(branch_env, v) for v in branch.jaxpr.outvars])
+            walk.primitives_used.add("cond[sample-hit]")
+            if any(isinstance(v, _Unknown) for out in outs for v in out):
+                out_vals = unknown
+            else:
+                out_vals = [
+                    _on_hit(ca, in_vals[0], [out[j] for out in outs])
+                    for j in range(len(eqn.outvars))
+                ]
+        elif prim_name == "select_n" and walk.on_clock(in_vals[0]):
+            walk.primitives_used.add("select_n[sample-hit]")
+            if any(isinstance(v, _Unknown) for v in in_vals[1:]):
+                out_vals = unknown
+            else:
+                out_vals = [_on_hit(ca, in_vals[0], in_vals[1:])]
+        elif (
+            prim_name in _ON_CLOCK
+            and any(walk.on_clock(v) for v in in_vals)
+            and all(walk.on_clock(v) or _is_concrete(ca, v) for v in in_vals)
+            and (
+                prim_name not in _LOGICAL
+                or _dtype_kind(_aval_dtype(eqn.outvars[0])) == "bool"
+            )
+        ):
+            walk.primitives_used.add(f"{prim_name}[sample-hit]")
+            xs = [_as_casadi(ca, v) for v in in_vals]
+            out_vals = [_ON_CLOCK[prim_name](ca, *xs)]
         elif prim_name in _REJECTED_PRIMITIVES:
             # Route through the coverage table so the error is consistent
             # with the documented surface (the row's suggestion surfaces).
@@ -1373,9 +1463,12 @@ _REJECTED_PRIMITIVES: dict[str, str] = {
 
 def lowered_primitives() -> frozenset[str]:
     """What the translator lowers, as :attr:`CasadiFunction.primitives_used`
-    names it: every registered handler and ``cond[static]`` (a ``lax.cond``
-    with a constant index, walked as its branch)."""
-    return frozenset({*_PRIMITIVE_HANDLERS, *_SHAPED_HANDLERS, "cond[static]"})
+    names it: every registered handler, ``cond[static]`` (a ``lax.cond``
+    with a constant index, walked as its branch) and the sample-hit forms
+    (:data:`SAMPLE_HIT_FORMS`) a counted step's tick count lowers to."""
+    return frozenset(
+        {*_PRIMITIVE_HANDLERS, *_SHAPED_HANDLERS, "cond[static]", *SAMPLE_HIT_FORMS}
+    )
 
 
 # Every real target family's coverage rows follow from the handlers above.
@@ -1430,7 +1523,7 @@ def _trace(
             dtype=dtype,
             target_family=target_family,
             suggestion=(
-                "turn a discrete-time block or a one-rate discrete subsystem into "
+                "turn a discrete-time block or a discrete subsystem into "
                 "a pure step function first: step = "
                 "jaxility.lowering.discrete_step(system, input_shapes=...); then "
                 "translate(step.fn, in_shapes=step.in_shapes)."
@@ -1461,6 +1554,10 @@ def _trace(
         primitives_used=set(),
         failures=[],
     )
+    tick = getattr(jax_fn, "tick_count", None)
+    if tick is not None:
+        argument, element = tick
+        walk.clock = ca_inputs[argument][element]
     _walk(walk, list(jaxpr.eqns), env)
     locate = getattr(jax_fn, "locate_unsupported", None)
     if walk.failures and callable(locate):

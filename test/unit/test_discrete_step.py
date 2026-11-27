@@ -194,42 +194,11 @@ def test_one_rate_discrete_diagram_lowers() -> None:
 
 
 @pytest.mark.unit
-def test_an_event_offset_from_zero_is_refused() -> None:
-    builder = jaxonomy.DiagramBuilder()
-    delay = builder.add(lib.UnitDelay(dt=DT, initial_state=0.0, name="delay"))
-    builder.export_input(delay.input_ports[0], "u")
-    builder.export_output(delay.output_ports[0], "y")
-    with pytest.raises(CoverageError) as excinfo:
-        discrete_step(builder.build(name="delayed"), input_shapes=((),))
-    assert excinfo.value.op == "jaxonomy[offset]"
-
-
-@pytest.mark.unit
 def test_continuous_state_is_refused() -> None:
     with pytest.raises(CoverageError) as excinfo:
         discrete_step(lib.Integrator(initial_state=0.0), input_shapes=((),))
     assert excinfo.value.op == "jaxonomy[continuous-state]"
     assert "KNOWN_GAPS.md" in excinfo.value.suggestion
-
-
-@pytest.mark.unit
-def test_more_than_one_rate_is_refused() -> None:
-    builder = jaxonomy.DiagramBuilder()
-    fast = builder.add(lib.ZeroOrderHold(dt=DT, name="fast"))
-    slow = builder.add(lib.ZeroOrderHold(dt=2 * DT, name="slow"))
-    builder.connect(fast.output_ports[0], slow.input_ports[0])
-    builder.export_input(fast.input_ports[0], "u")
-    builder.export_output(slow.output_ports[0], "y")
-    with pytest.raises(CoverageError) as excinfo:
-        discrete_step(builder.build(name="two_rates"), input_shapes=((),))
-    assert excinfo.value.op == "jaxonomy[multi-rate]"
-
-
-@pytest.mark.unit
-def test_a_block_that_reads_the_time_is_refused() -> None:
-    with pytest.raises(CoverageError) as excinfo:
-        discrete_step(lib.DiscreteClock(dt=DT), input_shapes=())
-    assert excinfo.value.op == "jaxonomy[time-varying]"
 
 
 @pytest.mark.unit

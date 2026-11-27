@@ -2687,6 +2687,16 @@ def _source_fn(
 ) -> tuple[Callable[..., Any], tuple[tuple[int, ...], ...], dict[int, int]]:
     """The function to trace, its input shapes and its default feedback."""
     if isinstance(fn, DiscreteStep):
+        if fn.clock is not None:
+            raise _refuse(
+                "the step keeps a tick count (several rates, a start count or the "
+                "time); its sample hits are branches, which the fixed-point "
+                "conversion does not take",
+                "fixed-point[multi-rate]",
+                "convert each rate's subsystem as its own one-rate step, or keep "
+                "the multi-rate step in floating point.",
+                word_length,
+            )
         shapes = in_shapes if in_shapes is not None else fn.in_shapes
         return fn.fn, tuple(tuple(int(d) for d in s) for s in shapes), {0: 0}
     if not callable(fn) and hasattr(type(fn), "periodic_events"):

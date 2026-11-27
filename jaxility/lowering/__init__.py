@@ -28,7 +28,7 @@ from .coverage import (
     coverage_markdown,
     lookup,
 )
-from .discrete import DiscreteStep, discrete_step
+from .discrete import DiscreteStep, SampleClock, discrete_step
 from .fixed_point import (
     FixedPointController,
     FixedPointReport,
@@ -60,6 +60,7 @@ __all__ = [
     "ContinuousDynamics",
     "CoverageEntry",
     "DiscreteStep",
+    "SampleClock",
     "FixedPointController",
     "FixedPointReport",
     "INTEGRATION_METHODS",

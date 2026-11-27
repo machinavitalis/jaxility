@@ -20,10 +20,23 @@ simulation applies at each sample time ``t[n]``::
     x[n+1] = f(t[n], x[n], u[n])
     y[n]   = g(t[n], x[n], u[n])     # the sample held until t[n+1]
 
+A diagram whose blocks update at more than one rate becomes one step at the
+fastest rate, by the single-tasking norm of embedded code generators: a tick
+count kept as the state's last element says which rates hit at each step
+(:class:`SampleClock`), and the step applies only their events, as the
+simulation does at that time. The time an update or output reads is the
+count's, ``t = k * dt``, and an event that starts after ``t = 0`` waits for
+its start count. Such a step carries the whole context state (each block's
+discrete state and its held outputs), since a slower block holds its outputs
+between its hits. A signal that crosses rates must go through a rate
+transition at the slower rate: a ``ZeroOrderHold`` or a ``UnitDelay`` there,
+or jaxonomy's ``RateTransition``.
+
 What is refused, and why, is in ``KNOWN_GAPS.md`` ("jaxonomy systems as
 step functions"): continuous state, zero-crossing events on a block with
-state or a mode, more than one rate, and an update or output that reads the
-time. A block with zero-crossing events and neither state nor a mode
+state or a mode, a rate crossing without a rate transition, a rate that is
+no whole multiple of the fastest, and a counted step from a context whose
+time is not 0. A block with zero-crossing events and neither state nor a mode
 (jaxonomy's ``DeadZone``) gives the same outputs at every sample, so it is
 taken. When :func:`~jaxility.lowering.translate` refuses the step, each
 :class:`~jaxility.lowering.UnsupportedOp` names the block it comes from
@@ -45,6 +58,28 @@ from jax.extend.core import ClosedJaxpr, Jaxpr, Literal, Var
 from jax.flatten_util import ravel_pytree
 
 from ..errors import CoverageError
+
+
+@dataclass(frozen=True)
+class SampleClock:
+    """The tick count a multi-rate (or timed) step keeps, and what it rules.
+
+    The count ``k`` is the state's element :attr:`index`; the step at ``k`` is
+    the time ``t = k * period`` (computed as jaxonomy's integer time is, so it
+    is the simulation's to the bit), and each ``(period, offset)`` pair of the
+    system's events is active there when ``k >= start`` and
+    ``(k - start) % every == 0``.
+    """
+
+    period: float
+    """The base period: the fastest rate, the step's own."""
+
+    index: int
+    """The count's position in the flat state (its last element)."""
+
+    rates: tuple[tuple[float, float, int, int], ...]
+    """``(period, offset, every, start)`` for each pair of the system's
+    events: it hits every ``every`` base periods from the ``start``-th."""
 
 
 @dataclass(frozen=True)
@@ -72,8 +107,9 @@ class DiscreteStep:
     """Maps a flat state vector back to jaxonomy's discrete-state pytree."""
 
     period: float | None
-    """The one sample period of the system's periodic events; ``None`` when
-    it has none (a stateless, purely combinational system)."""
+    """The step's sample period: the system's one rate, or its fastest when
+    it has several (:attr:`clock`); ``None`` when it has none (a stateless,
+    purely combinational system)."""
 
     param_names: tuple[str, ...]
     """Parameters taken as step arguments; every other parameter is fixed at
@@ -84,6 +120,13 @@ class DiscreteStep:
 
     system: Any = field(default=None, repr=False, compare=False)
     """The jaxonomy system the step was built from."""
+
+    clock: SampleClock | None = None
+    """The tick count of a step that needs one: more than one rate, an event
+    that starts after ``t = 0``, or an update or output that reads the time.
+    Its state is then the whole context state (:attr:`unravel` maps all but
+    the count back to it) with the count last; ``None`` for a one-rate step,
+    whose state is the discrete state alone."""
 
     def block_operations(self) -> dict[str, dict[str, int]]:
         """Each block's own operations, by its name path in the diagram.
@@ -120,10 +163,14 @@ class _StepFunction:
         fn: Callable[..., Any],
         locate: Callable[..., Any],
         trace: Callable[[], dict[str, dict[str, int]]] | None = None,
+        tick_count: tuple[int, int] | None = None,
     ) -> None:
         self._fn = fn
         self._locate = locate
         self._trace = trace
+        self.tick_count = tick_count
+        """``(argument, element)`` of the tick count, for a counted step: the
+        translator lowers a branch on it alone (a sample hit) and no other."""
         self.__name__ = "step"
 
     def block_operations(self) -> dict[str, dict[str, int]]:
@@ -244,6 +291,187 @@ def _live_invars(jaxpr: Jaxpr, live_out: list[bool]) -> list[bool]:
     return [v in live for v in jaxpr.invars]
 
 
+def _leaf_source(sys: Any, port: int) -> tuple[Any, int]:
+    """The leaf output a diagram's output port (or a leaf's own) comes from."""
+    while getattr(sys, "nodes", None) is not None:
+        inner = {index: loc for loc, index in sys.exported_output_ports.items()}
+        sys, port = inner[port]
+    return sys, port
+
+
+def _leaf_readers(sys: Any, port: int) -> list[tuple[Any, int]]:
+    """The leaf inputs a diagram's input port (or a leaf's own) feeds."""
+    if getattr(sys, "nodes", None) is None:
+        return [(sys, port)]
+    found = []
+    for (inner, inner_port), index in sys.exported_input_ports.items():
+        if index == port:
+            found += _leaf_readers(inner, inner_port)
+    return found
+
+
+def _leaf_wires(system: Any) -> list[tuple[Any, Any]]:
+    """``(source leaf, reading leaf)`` for every wire between two leaves, at
+    every level of nesting (a wire into or out of a subsystem is followed to
+    the leaves at its ends). The system's own inputs are no wire."""
+    wires, stack = [], [system]
+    while stack:
+        diagram = stack.pop()
+        nodes = getattr(diagram, "nodes", None)
+        if nodes is None:
+            continue
+        stack += list(nodes)
+        for (dst, dst_port), (src, src_port) in diagram.connection_map.items():
+            source, _ = _leaf_source(src, src_port)
+            wires += [(source, reader) for reader, _ in _leaf_readers(dst, dst_port)]
+    return wires
+
+
+def _own_period(leaf: Any) -> float | None:
+    events = leaf.periodic_events.events if leaf.periodic_events.has_events else ()
+    periods = {float(e.event_data.period) for e in events}
+    return min(periods) if periods else None
+
+
+def _rate_crossings(
+    system: Any, leaves: list[Any]
+) -> list[tuple[Any, Any, float, float]]:
+    """Each wire between blocks of two rates that no rate transition bridges.
+
+    A block with no periodic event of its own and inputs (a gain, an adder)
+    takes the fastest rate it reads, as jaxonomy's rate report does; one that
+    reads nothing with a rate (a constant, the system's inputs) has none and
+    crosses nothing. A crossing is bridged by a rate transition at the slower
+    rate, by the single-tasking norm: the block at the crossing's slower end
+    is a ``ZeroOrderHold`` (fast to slow: it samples the fast signal) or a
+    ``UnitDelay`` (slow to fast: it holds the slow one), with that block's own
+    period the slower one; or either end is jaxonomy's ``RateTransition`` or
+    ``Decimator``.
+    """
+    from jaxonomy import library
+
+    wires = _leaf_wires(system)
+    sources: dict[Any, list[Any]] = {}
+    for src, dst in wires:
+        sources.setdefault(dst.system_id, []).append(src)
+    rate: dict[Any, float | None] = {}
+
+    def rate_of(leaf: Any, seen: frozenset[Any] = frozenset()) -> float | None:
+        if leaf.system_id in rate:
+            return rate[leaf.system_id]
+        own = _own_period(leaf)
+        if own is None and leaf.system_id not in seen:
+            read = [
+                rate_of(s, seen | {leaf.system_id})
+                for s in sources.get(leaf.system_id, [])
+            ]
+            own = min((r for r in read if r is not None), default=None)
+        rate[leaf.system_id] = own
+        return own
+
+    holds = (library.ZeroOrderHold, library.UnitDelay)
+    found = []
+    for src, dst in wires:
+        a, b = rate_of(src), rate_of(dst)
+        if a is None or b is None or a == b:
+            continue
+        if any(getattr(x, "_jaxonomy_rate_transition", False) for x in (src, dst)):
+            continue
+        slower = src if a > b else dst
+        if isinstance(slower, holds) and _own_period(slower) == max(a, b):
+            continue
+        found.append((src, dst, a, b))
+    return found
+
+
+def _int_time(seconds: float) -> int:
+    """``seconds`` as jaxonomy's integer time at its default scale, as its
+    simulation converts a period or an offset (truncated toward zero)."""
+    from jaxonomy.framework.event import DEFAULT_TIME_SCALE
+
+    return int(np.asarray(seconds * (1.0 / DEFAULT_TIME_SCALE), dtype=np.int64))
+
+
+def _counted(
+    system: Any,
+    ctx: Any,
+    name: str,
+    timings: list[tuple[float, float]],
+    params: tuple[str, ...],
+    n_inputs: int,
+) -> tuple[SampleClock, np.ndarray, Callable[[Any], Any], Callable[..., Any]]:
+    """The step at the base rate with a tick count as its state's last element.
+
+    At count ``k`` the step applies the events whose pair hits there, to a
+    context at ``t = k * dt`` holding the whole context state (each block's
+    held outputs included), exactly as the simulation's update at that time.
+    Returns the clock, the initial state, its unravel and the step.
+    """
+    from jaxonomy.framework.event import DEFAULT_TIME_SCALE, is_event_data
+
+    if float(ctx.time) != 0.0:
+        raise _refuse(
+            f"{name!r}'s context is at t = {float(ctx.time)!r}; a step with a tick "
+            "count starts its count, and its time, at t = 0",
+            "jaxonomy[start-time]",
+            "build the step from a context at t = 0 (the default context is).",
+        )
+    ints = [(_int_time(p), _int_time(o)) for p, o in timings]
+    base = min(p for p, _ in ints)
+    fastest = min(p for p, _ in timings)
+    off = [
+        pair for pair, (p, o) in zip(timings, ints) if base <= 0 or p % base or o % base
+    ]
+    if off:
+        raise _refuse(
+            f"{name!r} has an event whose period or offset is no whole multiple of "
+            f"its fastest period, {fastest!r} s: (period, offset) pairs {off}. One "
+            "step at the fastest rate cannot hit it",
+            "jaxonomy[rate-ratio]",
+            "make every period and offset a whole multiple of the fastest period "
+            "(the step's own), or lower each rate's subsystem as its own step.",
+        )
+    rates = tuple(
+        (p, o, pi // base, oi // base) for (p, o), (pi, oi) in zip(timings, ints)
+    )
+    hits = {(p, o): (every, start) for p, o, every, start in rates}
+    raveled, unravel_state = ravel_pytree(ctx.state)
+    flat = np.concatenate([np.asarray(raveled, dtype=np.float64), [0.0]])
+    index = int(flat.shape[0] - 1)
+    events = system.periodic_events
+
+    def fn(state: Any, *args: Any) -> tuple[Any, ...]:
+        inputs, values = args[:n_inputs], args[n_inputs:]
+        k = state[index]
+        # A pair that hits at every tick from the first is active as a
+        # constant: the fastest rate's events stay unconditional.
+        on = {
+            pair: True
+            if (every, start) == (1, 0)
+            else (k >= start) & (jnp.fmod(k - start, float(every)) == 0.0)
+            for pair, (every, start) in hits.items()
+        }
+        marked = jax.tree_util.tree_map(
+            lambda d: replace(d, active=on[(float(d.period), float(d.offset))]),
+            events,
+            is_leaf=is_event_data,
+        )
+        # jaxonomy's integer time at the count, as a float: the simulation's.
+        time = (k * float(base)) * DEFAULT_TIME_SCALE
+        c = ctx.with_time(time).with_state(unravel_state(state[:index]))
+        for p, value in zip(params, values):
+            c = c.with_parameter(p, value)
+        with ExitStack() as stack:
+            for port, value in zip(system.input_ports, inputs):
+                stack.enter_context(port.fixed(value))
+            c = system.handle_discrete_update(marked, c)
+            outputs = tuple(port.eval(c) for port in system.output_ports)
+        return (jnp.concatenate([ravel_pytree(c.state)[0], (k + 1.0)[None]]), *outputs)
+
+    clock = SampleClock(period=fastest, index=index, rates=rates)
+    return clock, flat, lambda state: unravel_state(state[:index]), fn
+
+
 def discrete_step(
     system: Any,
     *,
@@ -257,9 +485,10 @@ def discrete_step(
     ----
     system
         A jaxonomy ``LeafSystem`` with discrete state (``PIDController2DOF``,
-        ``DiscreteTimeLinearQuadraticRegulator``, ...) or a ``Diagram`` whose
-        blocks update at one rate. Its input ports are the step's inputs, its
-        output ports the step's outputs.
+        ``DiscreteTimeLinearQuadraticRegulator``, ...) or a ``Diagram`` of
+        discrete blocks, at one rate or several (then one step at the fastest,
+        with a tick count: :attr:`DiscreteStep.clock`). Its input ports are the
+        step's inputs, its output ports the step's outputs.
     input_shapes
         The shape of each input port, in port order (jaxonomy ports carry
         no static shape).
@@ -280,10 +509,11 @@ def discrete_step(
     ------
     CoverageError
         The system is not a jaxonomy system; it has continuous state, or
-        zero-crossing events on a block with state or a mode (named); its
-        periodic events run at more than one rate
-        or start after t = 0; its update or outputs read the time; or
-        ``input_shapes`` does not match its input ports.
+        zero-crossing events on a block with state or a mode (named); a
+        signal crosses rates with no rate transition at the slower rate (both
+        blocks named); a period or offset is no whole multiple of the fastest
+        period; a step with a tick count is asked from a context not at
+        t = 0; or ``input_shapes`` does not match its input ports.
     """
     for attr in ("create_context", "periodic_events", "handle_discrete_update"):
         # On the type: ``periodic_events`` needs the context built first.
@@ -349,27 +579,37 @@ def discrete_step(
             "express the switching as a discrete update at the sample rate.",
         )
     events = system.periodic_events
-    timings = {
-        (float(e.event_data.period), float(e.event_data.offset)) for e in events.events
-    }
-    if len({period for period, _ in timings}) > 1:
-        raise _refuse(
-            f"{name!r} updates at more than one rate: (period, offset) pairs "
-            f"{sorted(timings)}",
-            "jaxonomy[multi-rate]",
-            "lower each rate's subsystem as its own step function.",
-        )
-    if any(offset != 0.0 for _, offset in timings):
-        raise _refuse(
-            f"{name!r} has a periodic event offset from t = 0 (jaxonomy's "
-            f"UnitDelay updates first at t = dt): (period, offset) pairs "
-            f"{sorted(timings)}. A step function applies every event at every "
-            "sample, so its first samples would differ from the simulation",
-            "jaxonomy[offset]",
-            "use blocks whose events start at t = 0, or start the deployed loop "
-            "at the first sample where every event is active.",
-        )
-    period = next(iter(timings))[0] if timings else None
+    timings = sorted(
+        {
+            (float(e.event_data.period), float(e.event_data.offset))
+            for e in events.events
+        }
+    )
+    periods = sorted({period for period, _ in timings})
+    if len(periods) > 1:
+        crossings = _rate_crossings(system, leaves)
+        if crossings:
+            listed = "; ".join(
+                f"{src.name!r} (every {a!r} s) feeds {dst.name!r} (every {b!r} s)"
+                for src, dst, a, b in crossings
+            )
+            named = tuple(
+                dict.fromkeys(
+                    path
+                    for src, dst, *_ in crossings
+                    for path in (src.name_path_str, dst.name_path_str)
+                )
+            )
+            raise _refuse(
+                f"{name!r} has a signal that crosses rates with no rate transition: "
+                f"{listed}",
+                "jaxonomy[rate-crossing]",
+                "put a rate transition at the slower rate on the wire: a "
+                "ZeroOrderHold at the slower rate where a fast signal goes to a "
+                "slower block, a UnitDelay at the slower rate where a slow signal "
+                "goes to a faster one (or jaxonomy's RateTransition).",
+                blocks=named,
+            )
 
     raveled, unravel = ravel_pytree(ctx.discrete_state)
     flat_state = np.asarray(raveled, dtype=np.float64)
@@ -391,17 +631,20 @@ def discrete_step(
     sample = [jnp.zeros(flat_state.shape), *(jnp.zeros(s) for s in input_shapes)]
     sample += [jnp.asarray(v, dtype=jnp.float64) for v in param_values]
     closed = jax.make_jaxpr(step_at)(jnp.asarray(0.0), *sample)
-    if _live_invars(closed.jaxpr, [True] * len(closed.jaxpr.outvars))[0]:
-        raise _refuse(
-            f"{name!r} reads the time in its update or outputs",
-            "jaxonomy[time-varying]",
-            "a step function has no clock; feed the time in as an input port.",
+    reads_time = _live_invars(closed.jaxpr, [True] * len(closed.jaxpr.outvars))[0]
+
+    clock: SampleClock | None = None
+    if len(periods) > 1 or any(offset != 0.0 for _, offset in timings) or reads_time:
+        clock, flat_state, unravel, fn = _counted(
+            system, ctx, name, timings, params, n_inputs
         )
+        period: float | None = clock.period
+    else:
+        period = periods[0] if periods else None
+        time0 = ctx.time
 
-    time0 = ctx.time
-
-    def fn(state: Any, *args: Any) -> tuple[Any, ...]:
-        return step_at(time0, state, *args)
+        def fn(state: Any, *args: Any) -> tuple[Any, ...]:
+            return step_at(time0, state, *args)
 
     def blocks_of(leaf: Any) -> Callable[..., Any]:
         """The leaf's own outputs and updates, its inputs held: nothing upstream."""
@@ -431,7 +674,12 @@ def discrete_step(
         return found
 
     return DiscreteStep(
-        fn=_StepFunction(fn, locate, trace),
+        fn=_StepFunction(
+            fn,
+            locate,
+            trace,
+            tick_count=None if clock is None else (0, clock.index),
+        ),
         in_shapes=(
             tuple(flat_state.shape),
             *(tuple(s) for s in input_shapes),
@@ -443,4 +691,5 @@ def discrete_step(
         param_names=tuple(params),
         param_values=param_values,
         system=system,
+        clock=clock,
     )

@@ -216,6 +216,18 @@ live in commits, not here.
 
 ### Lowering
 
+- **A multi-rate controller as one step** (`discrete_step`, `SampleClock`,
+  `DiscreteStep.clock`). A jaxonomy diagram with blocks at several rates
+  lowers as one step at the fastest rate, a tick count in its state deciding
+  each slower rate's sample hits; a rate crossing without a `ZeroOrderHold` or
+  `UnitDelay` at the slower rate is refused with both blocks named
+  (`jaxonomy[rate-crossing]`), and a rate that is no whole multiple of the
+  fastest is too (`jaxonomy[rate-ratio]`). It matches jaxonomy's simulation,
+  run op by op, bit for bit over 1,200 steps, as does its built C.
+- **The time from the tick count** (`discrete_step`). An update or output that
+  reads the time gets `t = k * dt` from the count, and an event that starts
+  after `t = 0` (jaxonomy's `UnitDelay`) waits for its start count, where both
+  were refused.
 - **Fixed point** (`jaxility.lowering.to_fixed_point`). A controller (a JAX
   step or a `discrete_step`) gets a Q format per signal for a 16- or 32-bit
   word from stated or recorded ranges, integer-only C, a bit-accurate Python

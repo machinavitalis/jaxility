@@ -98,7 +98,9 @@ instead of going through MJX.
 
 ### `lax.cond` / `jnp.where` over **traced** predicates
 
-Non-smooth branches do not survive the CasADi → acados pipeline.
+Non-smooth branches do not survive the CasADi → acados pipeline. One branch
+lowers: a step with a tick count's sample hit, a branch on the count alone,
+which is exact (`cond[sample-hit]`; see "jaxonomy systems as step functions").
 
 **Coverage rows:** `lax.cond[traced]`, `jnp.where[traced]`.
 **Workaround:** smoothing approximation (sigmoid/softmax with a named
@@ -162,25 +164,46 @@ beyond the `1e-15` bar the other element-wise rows meet.
 ### jaxonomy systems as step functions
 
 `jaxility.lowering.discrete_step` turns a jaxonomy discrete-time block, or
-a diagram of blocks at one rate, into `step(state, *inputs, *params)` that
-`translate` lowers. It refuses, naming each case: continuous state
+a diagram of blocks, into `step(state, *inputs, *params)` that `translate`
+lowers. A diagram at several rates is one step at the fastest rate, by the
+single-tasking norm: a tick count kept as the state's last element
+(`DiscreteStep.clock`) decides each slower rate's sample hits, an update or
+output that reads the time gets `t = k * dt` from the count, and an event
+that starts after `t = 0` (jaxonomy's `UnitDelay` first updates at `t = dt`)
+waits for its start count. It refuses, naming each case: continuous state
 (`jaxonomy[continuous-state]`), zero-crossing events on a block with state or
 a mode (`jaxonomy[zero-crossing]`, naming the block's path; a block with
 neither, such as `DeadZone`, gives the same outputs at every sample and is
-taken), more than one rate (`jaxonomy[multi-rate]`),
-an event that starts after `t = 0` (`jaxonomy[offset]`; jaxonomy's
-`UnitDelay` first updates at `t = dt`), and an update or output that reads
-the time (`jaxonomy[time-varying]`). Input shapes come from the caller
-(jaxonomy ports carry none). Parameters are fixed at their context values
-unless named in `params=`. The state is the discrete state flattened in
-`ravel_pytree` order (`DiscreteStep.unravel` maps it back). When `translate`
-refuses the step, each operation names its block (`UnsupportedOp.block`),
-found by tracing each block alone with its inputs held; two blocks of one
-kind that hold the same operation are both named (`a or b`).
+taken), a signal that crosses rates with no rate transition at the slower
+rate (`jaxonomy[rate-crossing]`, naming both blocks: a `ZeroOrderHold` at the
+slower rate takes a fast signal to a slower block, a `UnitDelay` at the
+slower rate a slow signal to a faster one, or jaxonomy's `RateTransition`; a
+hold at the faster rate is none, and a memoryless block takes the fastest
+rate it reads), a period or offset that is no whole multiple of the fastest
+period (`jaxonomy[rate-ratio]`: one step at the fastest rate cannot hit it),
+and a step with a tick count from a context whose time is not 0
+(`jaxonomy[start-time]`). Input shapes come from the caller (jaxonomy ports
+carry none). Parameters are fixed at their context values unless named in
+`params=`. A one-rate step's state is the discrete state flattened in
+`ravel_pytree` order (`DiscreteStep.unravel` maps it back); a step with a
+tick count holds the whole context state (each block's held outputs too) and
+then the count. When `translate` refuses the step, each operation names its
+block (`UnsupportedOp.block`), found by tracing each block alone with its
+inputs held; two blocks of one kind that hold the same operation are both
+named (`a or b`).
 
-**Workaround:** lower each rate's subsystem as its own step; feed the
-time in as an input port; start the deployed loop at the first sample
-where every event is active.
+A step with a tick count computes every rate's update at every tick and
+keeps the one its hit selects (a CasADi `if_else`), so its time is its
+worst case at every tick, not only at the ticks where every rate hits. The
+count is a float64, exact for 2^53 ticks; the time follows jaxonomy's
+integer time at its default scale (1e-12 s), as its simulations up to about
+25 hours long do. Such a step has no fixed-point form yet
+(`fixed-point[multi-rate]`). Each rate as its own task, preempting the
+slower ones, is `jaxility.schedule`'s model, not this step's.
+
+**Workaround:** put a `ZeroOrderHold` or `UnitDelay` at the slower rate on
+each crossing; make every period a whole multiple of the fastest, or lower
+each rate's subsystem as its own step.
 
 ### jaxonomy plants as OCP dynamics
 

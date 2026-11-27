@@ -249,6 +249,15 @@ _SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
         (),
     ),
     "split": ("static-size slices along axis 0 or 1 (jnp.split).", ()),
+    "sample-hit": (
+        "a counted step's sample hit (discrete_step of a diagram with several "
+        "rates, a start count or the time): a lax.cond or jnp.where on the tick "
+        "count alone, and the comparisons, remainder and Booleans of it, lower "
+        "exactly (CasADi if_else, fmod, logic operations), so each slower "
+        "block updates only on its hit. A branch on anything else is refused "
+        "(lax.cond[traced], jnp.where[traced], compare[traced]).",
+        (),
+    ),
     "compare[static]": (
         "a comparison (lt, le, gt, ge, eq, ne) of values known at trace time "
         "folds to its result, as JAX computes it; with the select_n it feeds, "
@@ -409,6 +418,13 @@ _PRIMITIVE_ROWS: dict[str, str] = {
     "cond[static]": "lax.cond[static]",
     "split": "split",
     **{p: "compare[static]" for p in ("lt", "le", "gt", "ge", "eq", "ne")},
+    **{
+        f"{p}[sample-hit]": "sample-hit"
+        for p in (
+            *("cond", "select_n", "rem", "and", "or", "not"),
+            *("lt", "le", "gt", "ge", "eq", "ne"),
+        )
+    },
 }
 
 _PRIMITIVE_HINTS: dict[str, str] = {

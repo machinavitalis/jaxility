@@ -36,7 +36,12 @@ from jaxility.targets.registry import is_mock
 jax.config.update("jax_enable_x64", True)
 
 REAL_FAMILIES = sorted({t.family for t in ALL_TARGETS.values() if not is_mock(t)})
-LOWERED = {*j2c._PRIMITIVE_HANDLERS, *j2c._SHAPED_HANDLERS, "cond[static]"}
+LOWERED = {
+    *j2c._PRIMITIVE_HANDLERS,
+    *j2c._SHAPED_HANDLERS,
+    "cond[static]",
+    *j2c.SAMPLE_HIT_FORMS,
+}
 
 
 def _rows(family: str, dtype: str = "float64") -> dict[str, object]:

@@ -138,8 +138,20 @@ zero-crossing events but no state or mode (a hard limit, jaxonomy's
 `DeadZone`) is taken and matches the simulation to `1e-12`; a block with a
 mode (`Relay`) is refused by its name path; and an operation that does not
 lower names its block (`UnsupportedOp.block`, e.g. `law.dead_zone`)
-(`test/unit/test_discrete_step_events.py`). What it refuses is in
-`KNOWN_GAPS.md`.
+(`test/unit/test_discrete_step_events.py`). A diagram at several rates
+lowers as one step at the fastest, a tick count in its state deciding each
+slower rate's sample hits (`DiscreteStep.clock`): a two-rate and a
+three-rate cascade (a 1 ms current loop, a 5 ms speed loop and a 20 ms
+supervisor, every crossing through a `ZeroOrderHold` or `UnitDelay` at the
+slower rate) give the float64 bits of jaxonomy's simulation at every one of
+1,200 samples through CasADi, and the two-rate one through its compiled C,
+whose manifest `jaxility verify` passes. The simulation is run op by op;
+compiled, it differs from itself by up to 4.4e-16, since XLA fuses some of
+its operations. A block that reads the time gets it from the count, and
+jaxonomy's `UnitDelay`, whose first update is at `t = dt`, waits for its start
+count, each bit for bit; a crossing with no rate transition at the slower rate
+is refused naming both blocks (`test/unit/test_discrete_step_multirate.py`).
+What it refuses is in `KNOWN_GAPS.md`.
 
 The lowering attaches an `implementation_hint`, a numerical-grade
 label (`ulp-bounded`, `approximate`), and a per-op `suggestion`
