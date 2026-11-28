@@ -275,7 +275,10 @@ _SPECIFIC_ROWS: dict[str, tuple[str, tuple[str, ...]]] = {
         "applied while its condition holds, and a caller's bound reached with the "
         "condition still true is flagged (CasadiFunction.flags); a function with "
         "its own "
-        "derivative rule lowers as its forward (a step takes no derivative). "
+        "derivative rule lowers as its forward (a step takes no derivative); a "
+        "linear solve of one unknown (jnp.linalg.solve of a 1x1 system, the "
+        "Newton step of jaxonomy's ImplicitLoopSolve on a scalar loop) is its LU, "
+        "the matrix itself, and XLA's triangular solve, b * (1 / a), exactly. "
         "Values of rank 3 on the way are taken element by element. The OCP lane "
         "refuses them.",
         (
@@ -403,6 +406,23 @@ REFUSAL_ROWS: dict[str, tuple[str, str]] = {
         "use ``jax.lax.dynamic_slice`` with literal start indices (the "
         "``dynamic_slice[static]`` row) or a plain ``operand[a:b]`` slice.",
     ),
+    "linear_solve[n x n]": (
+        "a linear solve of more than one unknown: LU factorisation pivots on "
+        "the values (a row exchange chosen as the step runs), and a solve "
+        "written for CasADi rounds differently from XLA's, so it would match "
+        "simulate within a tolerance, not bit for bit. The step lane solves a "
+        "1x1 system (custom_linear_solve[step]).",
+        "solve a scalar system (a loop on one signal), or write a small "
+        "system's solve in closed form (the adjugate over the determinant).",
+    ),
+    "linear_solve[ocp]": (
+        "a linear solve (lu, its triangular solves, custom_linear_solve) is "
+        "outside the OCP lane's smooth-op subset: LU pivots on the values. The "
+        "step lane lowers a 1x1 solve (custom_linear_solve[step]).",
+        "in a step function, translate(..., lane='step'); in an OCP's dynamics "
+        "write the inverse of a small matrix in closed form (the adjugate over "
+        "the determinant).",
+    ),
     "dynamic_shape": (
         "dynamic array shapes are incompatible with embedded codegen.",
         "fix the shape at trace time, or move the dynamic-shape code outside "
@@ -484,6 +504,7 @@ _PRIMITIVE_ROWS: dict[str, str] = {
         for p in (
             *("gather", "dynamic_slice", "argmax", "argmin", "reduce_or"),
             *("reduce_and", "scan", "while", "custom_jvp_call", "custom_vjp_call"),
+            "custom_linear_solve",
         )
     },
     **{
@@ -511,6 +532,15 @@ _PRIMITIVE_HINTS: dict[str, str] = {
     "dynamic_slice": (
         "a slice at a start known at trace time (dynamic_slice[static]); a "
         "traced start is refused (dynamic_slice[traced])."
+    ),
+    "add_any": "the sum of two tangents (jax.jacfwd's), lowered as add.",
+    "lu": (
+        "the LU factorisation of a 1x1 matrix, in the step lane: the matrix "
+        "itself, no row exchanged (linear_solve[n x n] for a larger one)."
+    ),
+    "triangular_solve": (
+        "a 1x1 triangular solve, in the step lane: b * (1 / a), as XLA "
+        "computes it (linear_solve[n x n] for a larger one)."
     ),
     "iota": ("a constant, each element its index (jnp.arange, jnp.eye, jnp.diag)."),
     "pad": (

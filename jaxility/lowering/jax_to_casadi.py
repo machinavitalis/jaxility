@@ -288,6 +288,7 @@ def _bcast(ca: Any, a: Any, b: Any) -> tuple[Any, Any]:
     return a, b
 
 
+@_register("add_any")  # a sum of tangents (jax.jacfwd's), the same addition
 @_register("add")
 def _add(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     a, b = _bcast(ca, xs[0], xs[1])
@@ -827,6 +828,50 @@ def _gather(
     return [_pick(ca, operand, in_shape, sources, None)]
 
 
+# A 1x1 linear solve, as jnp.linalg.solve takes one (a Newton step on a scalar
+# loop): its LU is the matrix itself, and XLA's triangular solve of it is
+# b * (1 / a), reproduced exactly. Lowered in the step lane; a larger system is
+# refused by name.
+_STEP_LINALG = frozenset({"lu", "triangular_solve", "custom_linear_solve"})
+
+
+def _one_by_one(name: str, shape: tuple[int, ...]) -> None:
+    if tuple(shape[-2:]) != (1, 1) or len(shape) != 2:
+        raise CoverageError(
+            f"{name} of a {'x'.join(map(str, shape))} matrix is not supported: the "
+            "step lane solves a 1x1 system only",
+            op=f"{name}[n x n]",
+            dtype="float64",
+            target_family="host",
+            suggestion=(
+                "solve a scalar system (a loop on one signal), or write a small "
+                "system's solve in closed form (the adjugate over the determinant)."
+            ),
+        )
+
+
+@_register_shaped("lu")
+def _lu(ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes) -> list[Any]:
+    _one_by_one("lu", tuple(shapes.in_avals[0].shape))
+    zero = np.zeros((1,), dtype=np.int32)
+    return [_as_casadi(ca, xs[0]), zero, zero.copy()]
+
+
+@_register_shaped("triangular_solve")
+def _triangular_solve(
+    ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
+) -> list[Any]:
+    _one_by_one("triangular_solve", tuple(shapes.in_avals[0].shape))
+    a, b = _as_casadi(ca, xs[0]), _as_casadi(ca, xs[1])
+    if params.get("unit_diagonal"):
+        return [b]
+    # XLA multiplies by the reciprocal; CasADi folds b * (1 / a) to b / a, which
+    # rounds differently, so the reciprocal is kept as copysign(1 / a, a), the
+    # same value for every a (its sign is a's), which CasADi does not fold.
+    a0 = a[0, 0]
+    return [b * ca.copysign(1.0 / a0, a0)]
+
+
 @_register_shaped("reshape")
 def _reshape(
     ca: Any, xs: list[Any], params: dict[str, Any], shapes: _Shapes
@@ -1170,6 +1215,8 @@ def _row_of(primitive: str, op: str) -> str:
         return op
     if op == "gather[traced]":
         return "dynamic_slice[traced]"
+    if primitive in _STEP_LINALG:
+        return "linear_solve[n x n]" if op.endswith("[n x n]") else "linear_solve[ocp]"
     if primitive == "convert_element_type":
         return "convert_element_type[narrowing]"
     if primitive in _FLOAT_ONLY:
@@ -1259,6 +1306,7 @@ STEP_FORMS = frozenset(
         *(f"{p}[step]" for p in ("gather", "dynamic_slice", "argmax", "argmin")),
         *(f"{p}[step]" for p in ("reduce_or", "reduce_and", "scan", "while")),
         *(f"{p}[step]" for p in ("custom_jvp_call", "custom_vjp_call")),
+        "custom_linear_solve[step]",
     }
 )
 """How :attr:`CasadiFunction.primitives_used` names a branch on a traced value
@@ -2024,15 +2072,22 @@ def _while_bound(ca: Any, eqn: JaxprEqn, in_vals: list[Any]) -> int | None:
             counters[j] = (start, step)
     tested = {o: e for e in cjx.eqns for o in e.outvars}
 
-    def conjuncts(var: Any) -> list[Any]:
+    def made_by(var: Any) -> Any:
+        # Through a cast to Boolean (jaxonomy's `(k < n) & ...` casts the term).
         e = tested.get(var)
+        while e is not None and e.primitive.name == "convert_element_type":
+            e = tested.get(e.invars[0])
+        return e
+
+    def conjuncts(var: Any) -> list[Any]:
+        e = made_by(var)
         if e is not None and e.primitive.name == "and":
             return conjuncts(e.invars[0]) + conjuncts(e.invars[1])
         return [var]
 
     best: int | None = None
     for term in conjuncts(cjx.outvars[0]):
-        e = tested.get(term)
+        e = made_by(term)
         if e is None or e.primitive.name not in ("lt", "le", "gt", "ge"):
             continue
         x, y = e.invars
@@ -2238,6 +2293,42 @@ def _walk(
             out_vals = _unrolled_scan(walk, eqn, in_vals, source)
         elif prim_name == "while" and walk.lane == "step":
             out_vals = _bounded_while(walk, eqn, in_vals, source)
+        elif prim_name == "custom_linear_solve" and walk.lane == "step":
+            # A linear solve with its own derivative rule: its value is its
+            # solve's, which the step takes (a 1x1 system's LU, two triangular
+            # solves); its matvec and transposes are a derivative's.
+            lengths = eqn.params["const_lengths"]
+            closed_solve: ClosedJaxpr = eqn.params["jaxprs"].solve
+            start = int(lengths.matvec) + int(lengths.vecmat)
+            consts = in_vals[start : start + int(lengths.solve)]
+            rhs = in_vals[sum(int(n) for n in lengths) :]
+            solve_env: dict[Var, Any] = dict(env)
+            for inner_var, in_val in zip(closed_solve.jaxpr.invars, [*consts, *rhs]):
+                solve_env[inner_var] = in_val
+            for constvar, constval in zip(
+                closed_solve.jaxpr.constvars, closed_solve.consts
+            ):
+                solve_env[constvar] = np.asarray(constval)
+            walk.primitives_used.add("custom_linear_solve[step]")
+            _walk(walk, list(closed_solve.jaxpr.eqns), solve_env, source)
+            out_vals = [_resolve_var(solve_env, v) for v in closed_solve.jaxpr.outvars]
+        elif prim_name in _STEP_LINALG and walk.lane != "step":
+            walk.fail(
+                eqn,
+                CoverageError(
+                    f"{prim_name!r} (a linear solve) lowers in the step lane only",
+                    op=prim_name,
+                    dtype=walk.dtype,
+                    target_family=walk.target_family,
+                    suggestion=(
+                        "a step function built as plain C takes a 1x1 solve "
+                        "(translate(..., lane='step')); in an OCP's dynamics write "
+                        "the inverse of a small matrix in closed form."
+                    ),
+                ),
+                source,
+            )
+            out_vals = unknown
         elif prim_name in _CUSTOM_DERIVATIVE and walk.lane == "step":
             # A function with its own derivative rule: its values are its
             # forward's, and a step function built as C takes no derivative.

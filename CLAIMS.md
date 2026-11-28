@@ -182,7 +182,13 @@ counter) gives the float64 values of jaxonomy's simulation, run op by op, at
 every one of 1,200 samples through CasADi and through its compiled C, whose
 manifest `jaxility verify` passes; given a bound by the caller instead, the
 same solve stops there and flags the sample it cut short; a loop with no bound
-is refused (`test/unit/test_step_lane_loops.py`). What it refuses is in
+is refused (`test/unit/test_step_lane_loops.py`). A PI whose error passes
+through an algebraic loop that jaxonomy solves implicitly (`ImplicitLoopSolve`,
+Newton's method each sample with a 1x1 linear solve) lowers too: at every one
+of 1,200 samples, through CasADi and through its compiled C, it gives the bits
+of its step's jaxpr run one operation at a time, and is within 1e-15 of
+`simulate` (a command spanning 3.7), whose Newton loop XLA runs compiled with
+a fused multiply-add (same file). What it refuses is in
 `KNOWN_GAPS.md`.
 
 The lowering attaches an `implementation_hint`, a numerical-grade

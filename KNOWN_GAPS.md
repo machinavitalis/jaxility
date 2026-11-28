@@ -110,6 +110,19 @@ own but the loop unrolled to its bound, each iteration a select on the
 condition, so its time is the bound's at every sample, and its code grows with
 the bound (at most 10,000 iterations).
 
+A loop jaxonomy solves implicitly (`ImplicitLoopSolve`) is such a loop, bounded
+by its own counter (`max_iterations`), and lowers in the step lane when it has
+one unknown. Its step matches the step's own jaxpr run one operation at a time,
+not `simulate` bit for bit: `lax.custom_root` traces the engine's solve, so the
+simulation runs its Newton loop compiled, even under `jax.disable_jit()`, and
+XLA's CPU backend fuses a multiply and an add in it (`r - 0.2 e**3` there). The
+step and its C round each operation once, as C99 does, and stay within 1e-15
+of the simulation over 1,200 samples (a command spanning 3.7). Each algebraic cycle is solved by its own
+Newton loop: a block that reads the loop's signal on several inputs makes
+several cycles, which the engine nests, and the unrolled C grows with the
+product of their bounds; one input per cycle (`Power(3)`, not a `Product` of
+three copies) keeps one loop.
+
 **Coverage rows:** `lax.while_loop` (the OCP lane), `lax.while_loop[unbounded]`
 (the step lane); `while[step]` lowers.
 **Workaround:** in an OCP's dynamics, bound the loop statically (Python
@@ -312,8 +325,12 @@ family, as does a plant drawn with `Product`, `MinMax`, `SumOfElements` and
 
 - **A linear solve or inverse** (`Acrobot` and `QubeServoModel`, whose
   derivatives call `jnp.linalg.inv` / `solve`; the `MatrixInversion`
-  block): `lu`, `custom_linear_solve` and `stop_gradient` have no handler.
-  LU factorisation pivots on the values, so it is not a static rewrite.
+  block): `lu` and `custom_linear_solve` are refused in the OCP lane
+  (`linear_solve[ocp]`), and `stop_gradient` has no handler there. LU
+  factorisation pivots on the values, so it is not a static rewrite. The step
+  lane solves a system of one unknown only (`linear_solve[n x n]` refuses a
+  larger one): a solve written for CasADi rounds differently from XLA's, so it
+  would match within a tolerance, not bit for bit.
   **Workaround:** write the inverse of a small matrix in closed form (the
   adjugate over the determinant, for the 2 x 2 mass matrix of these models),
   or for a chain of bodies the articulated-body algorithm the `so100` zoo

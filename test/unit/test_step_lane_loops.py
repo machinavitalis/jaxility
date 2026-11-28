@@ -17,6 +17,12 @@ how to give one.
 A controller that solves its command by Newton's method, inside a jaxonomy
 block, gives the float64 values of jaxonomy's simulation, run op by op, at
 every one of 1,200 samples, through CasADi and through its built C.
+
+So does a loop jaxonomy solves implicitly (``ImplicitLoopSolve``), each Newton
+step a linear solve of one unknown, held against its step's jaxpr run one
+operation at a time: the simulation runs that Newton loop compiled
+(``lax.custom_root`` traces it), where XLA fuses a multiply and an add, and is
+held within 1e-15. A system of more unknowns is refused by name.
 """
 
 from __future__ import annotations
@@ -245,3 +251,183 @@ def test_the_ocp_lane_still_refuses_a_loop() -> None:
     with pytest.raises(CoverageError) as excinfo:
         translate(lambda x: _newton(x, 0.0), in_shapes=((),))
     assert "lax.while_loop" in {row.op for row in excinfo.value.unsupported}
+
+
+def _looped():
+    """A PI on an error shaped by an algebraic loop: e = r - 0.2 e**3, which
+    jaxonomy solves implicitly each sample (``ImplicitLoopSolve``: Newton's
+    method, at most 50 steps, a 1x1 linear solve each). A cubic, not a tanh:
+    XLA's tanh is its own approximation, not C's, so a loop through it matches
+    within an ulp, never bit for bit. One Power block, not a product of three
+    copies: each copy would be a cycle of its own, which the engine solves
+    inside the first one's residual, nested."""
+    from jaxonomy.framework.diagram import ImplicitLoopSolve
+
+    b = jaxonomy.DiagramBuilder()
+    hold = b.add(lib.ZeroOrderHold(dt=DT, name="r sample"))
+    error = b.add(lib.Adder(2, operators="+-", name="error"))
+    soft = b.add(lib.Power(3, name="cube"))
+    gain = b.add(lib.Gain(0.2, name="fifth"))
+    pi = b.add(lib.PIDDiscrete(dt=DT, kp=1.0, ki=2.0, kd=0.0, name="pi"))
+    b.connect(hold.output_ports[0], error.input_ports[0])
+    b.connect(error.output_ports[0], soft.input_ports[0])
+    b.connect(soft.output_ports[0], gain.input_ports[0])
+    b.connect(gain.output_ports[0], error.input_ports[1])
+    b.connect(error.output_ports[0], pi.input_ports[0])
+    b.export_input(hold.input_ports[0], "r")
+    b.export_output(pi.output_ports[0], "u")
+    return b.build(name="looped", implicit_loops=ImplicitLoopSolve())
+
+
+def _looped_simulated(n: int = N) -> tuple[np.ndarray, np.ndarray]:
+    """The looped controller in jaxonomy's simulation under a sine from 0: its
+    reference and command at each sample (after its update), compiled (its loop
+    solve runs compiled either way). From 0: a context made with the sine holds
+    the hold's first value from it, and the step's own context from zero; a sine
+    from 0 starts both alike."""
+    b = jaxonomy.DiagramBuilder()
+    c = b.add(_looped())
+    x = b.add(lib.Sine(amplitude=3.0, frequency=20.0, name="x"))
+    b.connect(x.output_ports[0], c.input_ports[0])
+    d = b.build()
+    res = jaxonomy.simulate(
+        d,
+        d.create_context(),
+        (0.0, (n - 1) * DT + DT / 4),
+        recorded_signals={"y": c.output_ports[0], "x": x.output_ports[0]},
+    )
+    t = np.asarray(res.time)
+    last = [
+        np.flatnonzero(np.isclose(t, k * DT, rtol=0, atol=1e-12))[-1] for k in range(n)
+    ]
+    xs, ys = np.asarray(res.outputs["x"]), np.asarray(res.outputs["y"])
+    return xs[last].astype(np.float64), ys[last].astype(np.float64)
+
+
+def _op_by_op(closed, *args):
+    """A jaxpr run one operation at a time: each primitive bound alone, its
+    loops, branches and calls evaluated here, so every operation rounds once.
+    ``jax.disable_jit`` does not give that for jaxonomy's loop solve:
+    ``lax.custom_root`` traces its solve, and the ``while`` in it then runs as
+    one compiled XLA loop, which may fuse a multiply and an add."""
+
+    def run(jaxpr, consts, values):
+        env = dict(zip(jaxpr.constvars, consts))
+        env.update(zip(jaxpr.invars, values))
+
+        def read(v):
+            return v.val if type(v).__name__ == "Literal" else env[v]
+
+        for eqn in jaxpr.eqns:
+            ins = [read(v) for v in eqn.invars]
+            name, p = eqn.primitive.name, eqn.params
+            if name == "while":
+                nc, nb = p["cond_nconsts"], p["body_nconsts"]
+                cc, bc, carry = ins[:nc], ins[nc : nc + nb], ins[nc + nb :]
+                cj, bj = p["cond_jaxpr"], p["body_jaxpr"]
+                while bool(run(cj.jaxpr, cj.consts, [*cc, *carry])[0]):
+                    carry = run(bj.jaxpr, bj.consts, [*bc, *carry])
+                outs = carry
+            elif name == "cond":
+                branch = p["branches"][int(ins[0])]
+                outs = run(branch.jaxpr, branch.consts, ins[1:])
+            elif name == "custom_linear_solve":
+                n = p["const_lengths"]
+                start = n.matvec + n.vecmat
+                solve = p["jaxprs"].solve
+                consts = ins[start : start + n.solve]
+                outs = run(solve.jaxpr, solve.consts, [*consts, *ins[sum(n) :]])
+            elif "jaxpr" in p or "call_jaxpr" in p:
+                inner = p.get("jaxpr", p.get("call_jaxpr"))
+                outs = run(inner.jaxpr, inner.consts, ins)
+            else:
+                out = eqn.primitive.bind(*ins, **p)
+                outs = out if eqn.primitive.multiple_results else [out]
+            env.update(zip(eqn.outvars, outs))
+        return [read(v) for v in jaxpr.outvars]
+
+    return run(closed.jaxpr, closed.consts, list(args))
+
+
+def _looped_by_op(step, xs: np.ndarray) -> np.ndarray:
+    closed = jax.make_jaxpr(step.fn)(*(jnp.zeros(s) for s in step.in_shapes))
+    return _stepped(
+        lambda state, x: _op_by_op(closed, jnp.asarray(state), jnp.asarray(x)),
+        step.initial_state,
+        xs,
+    )[:, 0]
+
+
+@pytest.mark.unit
+def test_a_loop_solved_implicitly_inside_a_controller_lowers_bit_for_bit() -> None:
+    # jaxonomy's implicit loop solve is a Newton while_loop bounded by its own
+    # counter, each step a 1x1 linear solve (its LU the matrix, two triangular
+    # solves), lowered in the step lane as XLA computes them (b * (1 / a)). The
+    # step gives the bits of its own jaxpr run op by op at all 1,200 samples.
+    # The simulation runs the Newton loop compiled (custom_root's solve), where
+    # XLA fuses r - 0.2 e**3 into one multiply-add: within 1e-15 of it.
+    step = discrete_step(_looped(), input_shapes=((),))
+    cf = translate(step.fn, in_shapes=step.in_shapes, name="looped_step")
+    lowered = {"while[step]", "custom_linear_solve[step]", "lu", "triangular_solve"}
+    assert lowered <= cf.primitives_used, sorted(cf.primitives_used)
+    assert cf.flags == ()
+    xs, simulated = _looped_simulated()
+    got = _stepped(cf, step.initial_state, xs)[:, 0]
+    np.testing.assert_array_equal(got, _looped_by_op(step, xs))
+    np.testing.assert_allclose(got, simulated, rtol=0, atol=1e-15)
+    assert np.ptp(simulated) > 3.0  # the command moves with its reference
+
+
+@pytest.mark.unit
+@_CC
+def test_the_built_c_of_a_loop_solved_implicitly_matches_and_verifies(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from jaxility.cli import main as cli_main
+
+    step = discrete_step(_looped(), input_shapes=((),))
+    built = build_function(
+        step, target="host", name="looped", out_dir=tmp_path, build_timestamp_utc=1
+    )
+    xs, _ = _looped_simulated()
+    _, (u,) = built.run_steps(step.initial_state, [(x,) for x in xs])
+    np.testing.assert_array_equal(np.asarray(u).ravel(), _looped_by_op(step, xs))
+    code = cli_main(
+        ["verify", str(built.manifest_path), "--artifact", str(built.artifact_path)]
+    )
+    capsys.readouterr()
+    assert code == 0
+
+
+@pytest.mark.unit
+def test_a_linear_solve_lowers_for_one_unknown_only_and_in_the_step_lane() -> None:
+    one = lambda a, b: jnp.linalg.solve(a.reshape(1, 1), b.reshape(1))  # noqa: E731
+    two = lambda a, b: jnp.linalg.solve(a, b)  # noqa: E731
+    with pytest.raises(CoverageError) as excinfo:
+        translate(two, in_shapes=((2, 2), (2,)), lane="step")
+    assert {("lu[n x n]", "linear_solve[n x n]")} <= {
+        (row.op, row.row) for row in excinfo.value.unsupported
+    }
+    with pytest.raises(CoverageError) as excinfo:
+        translate(one, in_shapes=((), ()))
+    rows = {(row.op, row.row) for row in excinfo.value.unsupported}
+    assert {
+        ("lu", "linear_solve[ocp]"),
+        ("custom_linear_solve", "linear_solve[ocp]"),
+    } <= rows
+    solves = [r for r in excinfo.value.unsupported if r.row == "linear_solve[ocp]"]
+    assert solves and all("lane='step'" in r.suggestion for r in solves)
+    cf = translate(one, in_shapes=((), ()), lane="step")
+    rng = np.random.default_rng(5)
+    for a, b in zip(
+        rng.normal(size=300) * 10 ** rng.uniform(-3, 3, 300), rng.normal(size=300)
+    ):
+        with jax.disable_jit():
+            want = float(np.asarray(one(jnp.asarray(a), jnp.asarray(b)))[0])
+        got = float(np.asarray(cf(np.array(a), np.array(b))[0]).ravel()[0])
+        assert np.float64(got).view(np.int64) == np.float64(want).view(np.int64), (
+            a,
+            b,
+            got,
+            want,
+        )

@@ -223,6 +223,13 @@ live in commits, not here.
 
 ### Lowering
 
+- **A loop solved implicitly as a step** (`lu`, `triangular_solve`,
+  `custom_linear_solve[step]`; refusal rows `linear_solve[n x n]`,
+  `linear_solve[ocp]`). In the step lane a linear solve of one unknown lowers,
+  its LU the matrix and its triangular solve `b * (1 / a)` as XLA computes it,
+  so a controller whose algebraic loop jaxonomy solves implicitly
+  (`ImplicitLoopSolve`, Newton's method each sample) builds to C. A system of
+  more unknowns is refused by name.
 - **A loop with a static bound as a step** (`translate(..., max_iterations=)`,
   `discrete_step(..., max_iterations=)`, `build_function(..., max_iterations=)`,
   `CasadiFunction.flags`). In the step lane a `lax.while_loop` lowers when its
