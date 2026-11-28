@@ -10,7 +10,11 @@ live in commits, not here.
 
 ---
 
-## [Unreleased]
+## [1.2.0] - 2026-11-28
+
+The step-lane release: jaxonomy controllers with charts, bounded loops,
+implicit loop solves and several rates lower to C as one step, alongside fixed
+point with error bounds, FMU export, live tuning and MCP tools for the API.
 
 ### Command line and build
 
@@ -524,6 +528,16 @@ live in commits, not here.
   (`CrossCompilePlan.compile_steps`) and partial-links them into the one
   `.o`, leaving out acados' hosted `main_*.c`. `cross_build_for_target`
   refuses these targets with a `TargetError` before code generation.
+
+### Packaging & CI
+
+- **Jaxonomy is a direct dependency** (`jaxonomy>=3.6,<4`), and `jaxterity`
+  floors at `>=1.3`. Jaxility imports jaxonomy itself, and the diagrams the
+  step lane lowers (implicit loop solves, multi-output chart actions) need 3.6.
+- **Python 3.11 or newer**, the floor of the Jaxterity releases Jaxility
+  depends on.
+
+---
 
 ## [1.1.0] - 2026-07-22
 

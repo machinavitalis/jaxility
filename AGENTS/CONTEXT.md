@@ -38,8 +38,8 @@ separate repository (`jaxility-enterprise`).
 Jaxility is the third and most opinionated package of the stack:
 
 - **Jaxonomy** — the engine. Hybrid dynamical simulation in JAX.
-  Jaxility imports it transitively through Jaxterity but rarely
-  touches its API directly.
+  Jaxility depends on it directly: the step lane and FMU export
+  lower and run jaxonomy diagrams.
 - **Jaxterity** — the robotics layer. Produces calibrated robots.
   Jaxility consumes `CalibratedRobot` objects and their attestation
   handles.
@@ -353,8 +353,8 @@ These extend, not replace, the Jaxonomy and Jaxterity invariants.
 ## Supported versions and dependencies
 
 - Python: 3.11+
-- Jaxonomy: pinned through Jaxterity
-- Jaxterity: pinned to current minor (`>=0.2,<0.3` at v0.1 of Jaxility)
+- Jaxonomy: direct dependency, `>=3.6,<4`
+- Jaxterity: floored at the release Jaxility is tested against (`>=1.3`)
 - CasADi: pinned tight (v3.7.x at v0.1)
 - acados: pinned tight (latest stable at v0.1)
 - JAX: inherited from Jaxonomy
