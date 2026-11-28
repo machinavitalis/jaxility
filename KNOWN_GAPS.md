@@ -256,10 +256,7 @@ A block's branches (a `Switch`, a mode, a hysteresis) lower in the step lane
 (`accelerate_with_jax`): a switch on its state, each exit's guard tested in its
 order, as chart code generation emits it. Still refused: a chart whose guards
 run in Python (`accelerate_with_jax=False`: `pure_callback`); a chart on zero
-crossings (no sample time), which settles on entry through a `while_loop`; and
-a traced chart whose actions do not all assign the same outputs, which
-jaxonomy cannot trace (it takes one of the actions by a `lax.switch`, whose
-branches need one structure: each action assigns every output).
+crossings (no sample time), whose guards read its input between samples.
 
 A block whose zero crossings switch a state or a mode lowers on a sample: its
 guards read only what the samples hold (jaxonomy's `Relay` fed by a

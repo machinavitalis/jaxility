@@ -119,12 +119,9 @@ def _heater():
 def _tank():
     """A tank's level controller as a four-state chart: idle, filling, draining
     and an alarm. A state's exits are tested in their order (filling raises the
-    alarm over 0.95 before it stops over 0.7), an exit can run two actions (the
-    last one's assignment is what the chart keeps, each computed from the
-    outputs before the exit), and the actions compute from the level and from
-    the outputs. jaxonomy's traced chart takes one action of all its actions by
-    a ``lax.switch``, so each assigns every output (one structure for all)."""
-    keep = "pump = pump; valve = valve; count = count"
+    alarm before it goes idle, while its count is low), an exit runs several
+    actions in order, each assigning the outputs it names while the others keep
+    their values, and the actions compute from the level and from the outputs."""
     return _chart(
         "tank",
         ["level"],
@@ -133,18 +130,11 @@ def _tank():
             (
                 "idle",
                 [
-                    (
-                        "level < 0.3",
-                        1,
-                        ["pump = 1.0; valve = valve; count = count + 1"],
-                    ),
+                    ("level < 0.3", 1, ["pump = 1.0", "count = count + 1"]),
                     (
                         "level > 0.8",
                         2,
-                        [
-                            keep,
-                            "pump = pump; valve = 2.0 * level - 0.6; count = count + 1",
-                        ],
+                        ["valve = 2.0 * level - 0.6", "count = count + 1"],
                     ),
                 ],
             ),
@@ -154,39 +144,25 @@ def _tank():
                     (
                         "level > 0.9 and count < 4",
                         3,
-                        ["pump = 0.0; valve = 1.0; count = count + 10"],
+                        ["pump = 0.0", "valve = 1.0", "count = count + 10"],
                     ),
-                    ("level > 0.9", 0, ["pump = 0.0; valve = valve; count = count"]),
+                    ("level > 0.9", 0, ["pump = 0.0"]),
                 ],
             ),
             (
                 "draining",
                 [
-                    (
-                        "level < 0.4 and count < 3",
-                        3,
-                        ["pump = 0.5; valve = 0.0; count = count"],
-                    ),
-                    (
-                        "level < 0.4",
-                        0,
-                        ["pump = pump; valve = valve * 0.5; count = count + 1"],
-                    ),
+                    ("level < 0.4 and count < 3", 3, ["valve = 0.0", "pump = 0.5"]),
+                    ("level < 0.4", 0, ["valve = valve * 0.5", "count = count + 1"]),
                 ],
             ),
             (
                 "alarm",
-                [
-                    (
-                        "level > 0.3 and level < 0.6",
-                        0,
-                        ["pump = 0.0; valve = 0.0; count = count"],
-                    )
-                ],
+                [("level > 0.3 and level < 0.6", 0, ["pump = 0.0", "valve = 0.0"])],
             ),
         ],
         initial=0,
-        entry=["pump = 0.0; valve = 0.0; count = 0.0"],
+        entry=["pump = 0.0", "valve = 0.0", "count = 0.0"],
     )
 
 
