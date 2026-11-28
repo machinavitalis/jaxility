@@ -132,7 +132,11 @@ class DiscreteStep:
     """Whether the state holds the context's held block outputs (its cache)
     with the discrete state: a one-rate step does when its next sample reads
     one before rewriting it (a hold read by the block after it), as the
-    simulation carries them; otherwise its state is the discrete state alone."""
+    simulation carries them; otherwise its state is the discrete state alone.
+    A held output whose first value the step's own context inferred (no
+    default given, the inputs then held at zero) is inferred again from the
+    first sample's inputs, as a context made with its sources infers it: a
+    one-rate step's state then ends in a flag, 1 until that sample, 0 after."""
 
     clock: SampleClock | None = None
     """The tick count of a step that needs one: more than one rate, an event
@@ -571,32 +575,91 @@ def _update(system: Any, events: Any, c: Any, crossings: bool) -> Any:
     return c
 
 
+Holds = list[tuple[Any, list[Any]]]
+"""Each leaf with the cached callbacks whose first value a context infers as
+it is made (no default given), in the diagram's order."""
+
+
+def _inferred_holds(leaves: list[Any]) -> Holds:
+    """The held block outputs a context infers as it is made: read before the
+    step's own context is, which infers them from no source (its inputs held
+    at zero)."""
+    holds = []
+    for leaf in leaves:
+        cache = getattr(leaf, "_default_cache", None) or []
+        inferred = [
+            cb
+            for cb in leaf.callbacks
+            if cb.cache_index is not None and cache[cb.cache_index] is None
+        ]
+        if inferred:
+            holds.append((leaf, inferred))
+    return holds
+
+
+def _first_holds(c: Any, holds: Holds, first: Any) -> Any:
+    """At the first sample, ``c`` with the inferred held outputs inferred again
+    from the step's inputs (held by the caller), each leaf in order, as a
+    context made with its sources infers them (jaxonomy's
+    ``initialize_static_data``); otherwise ``c``."""
+    from jaxonomy.framework.port import OutputPort
+    from jaxonomy.framework.system_base import UpstreamEvalError
+
+    fresh = c
+    for leaf, callbacks in holds:
+        for cb in callbacks:
+            i = cb.cache_index
+            evaluate = cb.event.callback if isinstance(cb, OutputPort) else cb.eval
+            try:
+                value = evaluate(fresh).cache[i]
+            except UpstreamEvalError:
+                continue
+            local = fresh[leaf.system_id].with_cached_value(i, value)
+            fresh = fresh.with_subcontext(leaf.system_id, local)
+    state = jax.tree_util.tree_map(
+        lambda new, old: jnp.where(first, jnp.asarray(new, jnp.result_type(old)), old),
+        fresh.state,
+        c.state,
+    )
+    return c.with_state(state)
+
+
 def _carried(
     system: Any,
     ctx: Any,
     params: tuple[str, ...],
     n_inputs: int,
     crossings: bool = False,
+    holds: Holds | None = None,
 ) -> tuple[np.ndarray, Callable[[Any], Any], Callable[..., Any]]:
     """A one-rate step holding the whole context state (its held block outputs
-    and modes with its discrete state), every event applied at every sample."""
-    flat, unravel_state = _flat(ctx.state)
+    and modes with its discrete state), every event applied at every sample.
+    With held outputs the context inferred (``holds``), its state's last
+    element is 1 at the first sample, when they are inferred from its inputs,
+    and 0 after."""
+    raveled, unravel_state = _flat(ctx.state)
+    index = int(raveled.shape[0])
+    flat = np.concatenate([raveled, [1.0]]) if holds else raveled
     active = system.periodic_events.mark_all_active()
     time0 = ctx.time
 
     def fn(state: Any, *args: Any) -> tuple[Any, ...]:
         inputs, values = args[:n_inputs], args[n_inputs:]
-        c = ctx.with_time(time0).with_state(unravel_state(state))
+        c = ctx.with_time(time0).with_state(unravel_state(state[:index]))
         for p, value in zip(params, values):
             c = c.with_parameter(p, value)
         with ExitStack() as stack:
             for port, value in zip(system.input_ports, inputs):
                 stack.enter_context(port.fixed(value))
+            if holds:
+                c = _first_holds(c, holds, state[index] == 1.0)
             c = _update(system, active, c, crossings)
             outputs = tuple(port.eval(c) for port in system.output_ports)
+        if holds:
+            return (jnp.concatenate([_float_state(c.state), jnp.zeros(1)]), *outputs)
         return (_float_state(c.state), *outputs)
 
-    return flat, unravel_state, fn
+    return flat, lambda state: unravel_state(state[:index]), fn
 
 
 def _counted(
@@ -607,6 +670,7 @@ def _counted(
     params: tuple[str, ...],
     n_inputs: int,
     crossings: bool = False,
+    holds: Holds | None = None,
 ) -> tuple[SampleClock, np.ndarray, Callable[[Any], Any], Callable[..., Any]]:
     """The step at the base rate with a tick count as its state's last element.
 
@@ -672,6 +736,8 @@ def _counted(
         with ExitStack() as stack:
             for port, value in zip(system.input_ports, inputs):
                 stack.enter_context(port.fixed(value))
+            if holds:  # the first sample, count 0, infers them from its inputs
+                c = _first_holds(c, holds, k == 0.0)
             c = _update(system, marked, c, crossings)
             outputs = tuple(port.eval(c) for port in system.output_ports)
         return (jnp.concatenate([_float_state(c.state), (k + 1.0)[None]]), *outputs)
@@ -748,7 +814,11 @@ def discrete_step(
             "jaxonomy[input-shapes]",
             "give one shape per input port, in port order.",
         )
+    holds: Holds = []
     if context is None:
+        # Inferred as the context is made, from no source: inferred again from
+        # the first sample's inputs (a context the caller gives is its own).
+        holds = _inferred_holds(list(getattr(system, "leaf_systems", None) or [system]))
         # A diagram's exported inputs are unconnected; hold them while the
         # context (and the dependency graph the events need) is built.
         with ExitStack() as stack:
@@ -880,7 +950,7 @@ def discrete_step(
     held_outputs = False
     if len(periods) > 1 or any(offset != 0.0 for _, offset in timings) or reads_time:
         clock, flat_state, unravel, fn = _counted(
-            system, ctx, name, timings, params, n_inputs, sampled_crossings
+            system, ctx, name, timings, params, n_inputs, sampled_crossings, holds
         )
         period: float | None = clock.period
     else:
@@ -891,7 +961,7 @@ def discrete_step(
         )
         if held_outputs:
             flat_state, unravel, fn = _carried(
-                system, ctx, params, n_inputs, sampled_crossings
+                system, ctx, params, n_inputs, sampled_crossings, holds
             )
         else:
             time0 = ctx.time

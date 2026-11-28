@@ -280,7 +280,11 @@ guards read the time or the step's input directly switches between samples
 and is refused (`jaxonomy[zero-crossing]`, naming what it reads). A one-rate
 step whose next sample reads a block's held output before rewriting it (a
 hold read by the block after it) holds the context's held outputs with its
-discrete state, as the simulation does (`DiscreteStep.held_outputs`).
+discrete state, as the simulation does (`DiscreteStep.held_outputs`). A held
+output whose first value the step's own context inferred (no default given) is
+inferred again from the first sample's inputs, as a context made with its
+sources infers it; one from a context the caller gives keeps that context's
+value.
 
 A step with a tick count computes every rate's update at every tick and
 keeps the one its hit selects (a CasADi `if_else`), so its time is its

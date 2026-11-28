@@ -223,6 +223,12 @@ live in commits, not here.
 
 ### Lowering
 
+- **A held output's first sample, as the simulation takes it**
+  (`discrete_step`, `DiscreteStep.held_outputs`). A hold or another held block
+  output whose first value the step's own context inferred is inferred again
+  from the first sample's inputs, as a context made with its sources infers
+  it, so a step's first output matches `simulate` when its first input is not
+  zero (a one-rate step's state ends in a first-sample flag).
 - **A loop solved implicitly as a step** (`lu`, `triangular_solve`,
   `custom_linear_solve[step]`; refusal rows `linear_solve[n x n]`,
   `linear_solve[ocp]`). In the step lane a linear solve of one unknown lowers,

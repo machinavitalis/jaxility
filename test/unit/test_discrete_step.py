@@ -221,13 +221,19 @@ def _held_into_pid():
 
 
 @pytest.mark.unit
-def test_a_one_rate_step_carries_a_held_output_the_next_sample_reads() -> None:
+@pytest.mark.parametrize("bias", [0.0, 0.5])
+def test_a_one_rate_step_carries_a_held_output_the_next_sample_reads(
+    bias: float,
+) -> None:
+    # From a bias of 0.5 the first input is not 0: a context made with the sine
+    # holds the hold's (and the PI's) first value from it, and so does the step
+    # at its first sample, though its own context was made with no source.
     step = discrete_step(_held_into_pid(), input_shapes=((),))
     assert step.held_outputs and step.clock is None
     cf = translate(step.fn, in_shapes=step.in_shapes, name="held_step")
     builder = jaxonomy.DiagramBuilder()
     c = builder.add(_held_into_pid())
-    y = builder.add(lib.Sine(frequency=FREQ, name="y"))
+    y = builder.add(lib.Sine(frequency=FREQ, bias=bias, name="y"))
     builder.connect(y.output_ports[0], c.input_ports[0])
     diagram = builder.build()
     with jax.disable_jit():  # op by op, as the lowered step computes
