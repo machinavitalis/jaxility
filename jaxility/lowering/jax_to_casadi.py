@@ -2056,7 +2056,7 @@ def _while_bound(ca: Any, eqn: JaxprEqn, in_vals: list[Any]) -> int | None:
             return None
         return int(arr.reshape(()))
 
-    made = {o: e for e in bjx.eqns for o in e.outvars}
+    made: dict[Any, JaxprEqn] = {o: e for e in bjx.eqns for o in e.outvars}
     counters: dict[int, tuple[int, int]] = {}
     for j, (inner, outer) in enumerate(zip(b_carry, bjx.outvars)):
         start = (
@@ -2070,7 +2070,7 @@ def _while_bound(ca: Any, eqn: JaxprEqn, in_vals: list[Any]) -> int | None:
         step = integer(other.val) if isinstance(other, Literal) else None
         if step is not None and step > 0:
             counters[j] = (start, step)
-    tested = {o: e for e in cjx.eqns for o in e.outvars}
+    tested: dict[Any, JaxprEqn] = {o: e for e in cjx.eqns for o in e.outvars}
 
     def made_by(var: Any) -> Any:
         # Through a cast to Boolean (jaxonomy's `(k < n) & ...` casts the term).

@@ -1231,7 +1231,7 @@ def _walk(
         where = _source(eqn) or fallback
         ins = [_read(env, v) for v in eqn.invars]
         if name in _CALLS and ("jaxpr" in eqn.params or "call_jaxpr" in eqn.params):
-            body = eqn.params.get("jaxpr", eqn.params.get("call_jaxpr"))
+            body = eqn.params["jaxpr" if "jaxpr" in eqn.params else "call_jaxpr"]
             if isinstance(body, Jaxpr):
                 outs = _walk(graph, body, (), ins, where)
             else:

@@ -313,6 +313,15 @@ def _walk(
             env[var] = oname
 
 
+def _array_type(var: Any) -> jax.core.ShapedArray:
+    """The shape and dtype of a graph input or output (a policy maps arrays to
+    arrays, so every one of them is a ``ShapedArray``)."""
+    aval = var.aval
+    if not isinstance(aval, jax.core.ShapedArray):
+        raise TypeError(f"policy graph value {var} is not an array: {aval}")
+    return aval
+
+
 def export_policy_to_onnx(
     fn: Callable[..., Any],
     *,
@@ -358,9 +367,10 @@ def export_policy_to_onnx(
         iname = f"{name}_in_{i}"
         env[invar] = iname
         input_names.append(iname)
+        in_type = _array_type(invar)
         inputs_vi.append(
             helper.make_tensor_value_info(
-                iname, _np_dtype_to_onnx(invar.aval.dtype), list(invar.aval.shape)
+                iname, _np_dtype_to_onnx(in_type.dtype), list(in_type.shape)
             )
         )
 
@@ -376,12 +386,13 @@ def export_policy_to_onnx(
         # Identity-tie the graph output name to the producing tensor.
         b.nodes.append(helper.make_node("Identity", [src], [oname]))
         output_names.append(oname)
+        out_type = _array_type(outvar)
         outputs_vi.append(
             helper.make_tensor_value_info(
-                oname, _np_dtype_to_onnx(outvar.aval.dtype), list(outvar.aval.shape)
+                oname, _np_dtype_to_onnx(out_type.dtype), list(out_type.shape)
             )
         )
-        out_shapes.append(tuple(int(d) for d in outvar.aval.shape))
+        out_shapes.append(tuple(int(d) for d in out_type.shape))
 
     graph = helper.make_graph(
         b.nodes, name, inputs_vi, outputs_vi, initializer=b.initializers

@@ -9,7 +9,7 @@ agree your contributions are licensed under the same terms.
 
 ## Development setup
 
-Jaxility requires **Python 3.10+**. It sits at the bottom of the stack and is
+Jaxility requires **Python 3.11+**. It sits at the bottom of the stack and is
 installed against sibling checkouts of jaxterity/jaxonomy:
 
 ```bash

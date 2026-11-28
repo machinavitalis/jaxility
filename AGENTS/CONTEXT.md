@@ -352,7 +352,7 @@ These extend, not replace, the Jaxonomy and Jaxterity invariants.
 
 ## Supported versions and dependencies
 
-- Python: 3.10+
+- Python: 3.11+
 - Jaxonomy: pinned through Jaxterity
 - Jaxterity: pinned to current minor (`>=0.2,<0.3` at v0.1 of Jaxility)
 - CasADi: pinned tight (v3.7.x at v0.1)

@@ -1,25 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The Jaxility Authors
 #
-# Jaxility CI. T-002 / ADR-015.
+# Jaxility CI. T-002.
 #
-# Two-step install routes around the OQ-6 problem that Jaxonomy and
-# Jaxterity are private GitHub repos not on PyPI:
+# Jaxility installs with its declared dependencies, so Jaxterity and
+# Jaxonomy (and through Jaxonomy, the JAX it pins) resolve from PyPI.
 #
-# 1. ``pip install -e . --no-deps`` registers the Jaxility editable
-#    install without trying to resolve jaxterity / jaxonomy from a
-#    package index.
-# 2. The explicit dev-tools list pulls every PyPI-resolvable
-#    dependency the suite needs to import and run.
-#
-# Tests that need jaxterity (``test_jaxterity_chain.py``, parts of
-# ``test_zoo.py``) gate on ``pytest.importorskip("jaxterity")`` and
-# skip cleanly. Tests that need acados / tera_renderer also skip
-# cleanly because their fixtures gate on ``ACADOS_SOURCE_DIR`` and
+# Tests that need acados / tera_renderer skip cleanly because their
+# fixtures gate on ``ACADOS_SOURCE_DIR`` and
 # ``$ACADOS_SOURCE_DIR/bin/t_renderer`` (neither is set in CI).
-#
-# A nightly Jaxterity-installed job is the natural next step once
-# the upstream repos either turn public or a PAT secret lands.
 
 name: CI
 
@@ -41,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
 
@@ -56,25 +45,10 @@ jobs:
           path: ~/.cache/jax
           key: jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}
 
-      - name: Install Jaxility (--no-deps) + explicit dev tools
+      - name: Install Jaxility with its dependencies + dev tools
         run: |
           python -m pip install --upgrade pip
-          # Step 1: register Jaxility editable, but skip upstream resolution
-          # (jaxterity / jaxonomy are private GH repos not on PyPI; ADR-015).
-          pip install -e . --no-deps
-          # Step 2: pull every PyPI-resolvable dependency the suite needs.
-          pip install \
-            "ruff>=0.6" \
-            "mypy>=1.8" \
-            "pytest>=8.0" \
-            "hypothesis>=6.0" \
-            "numpy" \
-            "jax[cpu]" \
-            "casadi>=3.7,<3.8" \
-            "pydantic>=2.6" \
-            "blake3>=0.4" \
-            "cryptography>=42" \
-            "fastmcp>=0.2"
+          pip install -e ".[dev]"
 
       # Pi 5 Tier-B install: Arm GNU Toolchain 15.2.Rel1 linux-x86_64
       # host build of aarch64-none-linux-gnu. Arm doesn't ship a
@@ -156,9 +130,8 @@ jobs:
         run: mypy jaxility/
 
       - name: Pytest
-        # Tests that need jaxterity, acados, or tera_renderer skip
-        # cleanly via importorskip / env-var presence checks. The CI
-        # job exercises the pure-Python contracts on every push / PR.
+        # Tests that need acados or tera_renderer skip cleanly via
+        # env-var presence checks.
         # The Pi 5 Tier-B real-cross-compile test now lights up here
         # because aarch64-none-linux-gnu-gcc is on PATH.
         run: pytest test/ -q

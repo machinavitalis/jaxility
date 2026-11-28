@@ -908,10 +908,9 @@ and unknown fields are an error.
 
 ## What runs on every CI
 
-GitHub Actions: `lint + types + tests` on Python 3.10 / 3.11 / 3.12
-on Ubuntu, plus the macOS local dev path. ADR-015 documents the
-two-step `--no-deps` install path that gets Jaxterity / Jaxonomy
-through CI without their private upstreams.
+GitHub Actions: `lint + types + tests` on Python 3.11 / 3.12 on
+Ubuntu, with Jaxterity and Jaxonomy installed from PyPI as declared
+dependencies, plus the macOS local dev path.
 
 ---
 
