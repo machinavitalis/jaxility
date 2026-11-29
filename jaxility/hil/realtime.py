@@ -65,6 +65,9 @@ class priority_raised(AbstractContextManager[str]):
     for, for a ``with`` block, then restore what it had (macOS; elsewhere a
     no-op). A process started inside it starts with that class."""
 
+    _libc: Any
+    """The C library, loaded only on macOS."""
+
     def __enter__(self) -> str:
         import ctypes
         import ctypes.util
