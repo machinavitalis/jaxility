@@ -93,6 +93,25 @@ def _as_casadi(
     )
 
 
+_CASE_RETURN = re.compile(r"^(\s*case \d+:) return (.+);$")
+
+
+def _stacked_cases(c_source: str) -> str:
+    """``c_source`` with each run of consecutive ``case N: return X;`` lines
+    that return the same ``X`` written as stacked labels over one return.
+
+    CasADi writes one case per port, so ports with the same sparsity return
+    the same pattern from consecutive cases, which clang-tidy reports as
+    cloned branches. Each label keeps its line, so findings keep theirs.
+    """
+    lines = c_source.split("\n")
+    for i in range(len(lines) - 1):
+        this, after = _CASE_RETURN.match(lines[i]), _CASE_RETURN.match(lines[i + 1])
+        if this and after and this.group(2) == after.group(2):
+            lines[i] = this.group(1)
+    return "\n".join(lines)
+
+
 def generate_c(cf: CasadiFunction, out_dir: Path) -> Path:
     """Write ``cf``'s CasADi C (``<name>.c`` and ``<name>.h``) into ``out_dir``."""
     import casadi
@@ -102,7 +121,9 @@ def generate_c(cf: CasadiFunction, out_dir: Path) -> Path:
     gen = casadi.CodeGenerator(f"{cf.name}.c", {"with_header": True})
     gen.add(cf.fn)
     gen.generate(f"{out_dir}/")
-    return out_dir / f"{cf.name}.c"
+    c_path = out_dir / f"{cf.name}.c"
+    c_path.write_text(_stacked_cases(c_path.read_text()))
+    return c_path
 
 
 def _host_compiler_version(target: Target) -> str:

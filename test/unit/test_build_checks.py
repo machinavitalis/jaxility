@@ -21,8 +21,9 @@ import numpy as np
 import pytest
 
 from jaxility import build_fixed_point, build_function
+from jaxility.builder_function import generate_c
 from jaxility.errors import ToolchainError
-from jaxility.lowering import to_fixed_point
+from jaxility.lowering import to_fixed_point, translate
 
 jax.config.update("jax_enable_x64", True)
 
@@ -67,6 +68,19 @@ def test_justified_findings_and_checker_versions_are_in_the_manifest(
     findings = [v for k, v in entries.items() if k.startswith("static-check-finding:")]
     assert findings and all(" | justified: " in v for v in findings)
     assert built.manifest.artifact_content_hash == built.artifact.content_hash
+
+
+def test_ports_with_one_sparsity_share_one_case(tmp_path: Path) -> None:
+    """Inputs (or outputs) with the same sparsity are stacked case labels
+    over one return in the generated C, not consecutive identical branches
+    (clang-tidy's ``bugprone-branch-clone``)."""
+    c_source = generate_c(translate(_pi, in_shapes=((), ())), tmp_path).read_text()
+    cases = [re.match(r"\s*case \d+: return (.+);$", ln) for ln in c_source.split("\n")]
+    assert not any(
+        this and after and this.group(1) == after.group(1)
+        for this, after in zip(cases, cases[1:])
+    )
+    assert re.search(r"case 0:\n\s*case 1: return casadi_s0;", c_source)
 
 
 def test_fixed_point_build_records_formats_and_passes_the_checks(
