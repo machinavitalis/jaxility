@@ -57,6 +57,13 @@ def _call(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     return asyncio.run(go())
 
 
+def _t_renderer() -> bool:
+    root = os.environ.get("ACADOS_SOURCE_DIR")
+    if root and (Path(root) / "bin" / "t_renderer").exists():
+        return True
+    return shutil.which("t_renderer") is not None
+
+
 @pytest.fixture(scope="module")
 def motor_pi(tmp_path_factory) -> Path:
     """The DC motor's speed PI built for the host: a build directory."""
@@ -135,6 +142,7 @@ def test_bench_and_hil_run_a_build_directory(motor_pi) -> None:
 
 
 @pytest.mark.slow
+@pytest.mark.skipif(not _t_renderer(), reason="acados' t_renderer required")
 def test_build_writes_a_manifest_the_verify_tool_checks(tmp_path) -> None:
     """The cartpole built for the host through the build tool; its manifest
     verified through the verify tool."""
@@ -200,13 +208,6 @@ _ONE_LINK_URDF = """<?xml version="1.0"?>
     <limit lower="-2" upper="2" effort="5" velocity="5"/></joint>
 </robot>
 """
-
-
-def _t_renderer() -> bool:
-    root = os.environ.get("ACADOS_SOURCE_DIR")
-    if root and (Path(root) / "bin" / "t_renderer").exists():
-        return True
-    return shutil.which("t_renderer") is not None
 
 
 @pytest.mark.skipif(not _t_renderer(), reason="acados' t_renderer required")
