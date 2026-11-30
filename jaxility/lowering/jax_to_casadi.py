@@ -420,27 +420,48 @@ def _numbers(a: Any, b: Any) -> Any:
     return (a <= b) + (b < a)
 
 
-# Saturation: ``jnp.maximum`` / ``jnp.minimum`` / ``jnp.clip``. C's
-# fmax/fmin return the non-NaN operand where JAX (XLA) propagates NaN, so
-# a NaN operand is put back by subtracting ``sqrt(numbers - 1)``: ``+0`` for
-# two numbers, ``sqrt(-1)``, a NaN, otherwise. Subtracting ``+0`` keeps the
-# sign of a zero result, and the guard's derivative is structurally zero (it
-# reads comparisons only), so the derivative is CasADi's fmax/fmin one: 0.5
-# to each operand at a tie, as in JAX.
-def _nan_propagating(ca: Any, fn: Any, a: Any, b: Any) -> Any:
-    return fn(a, b) - ca.sqrt(_numbers(a, b) - 1)
+# Saturation: ``jnp.maximum`` / ``jnp.minimum`` / ``jnp.clip``, as XLA
+# computes them: a NaN operand gives NaN and -0 is below +0.
+#
+# C's fmax/fmin return the non-NaN operand, so a NaN operand is put back by
+# subtracting ``sqrt(numbers - 1)``: ``+0`` for two numbers, ``sqrt(-1)``, a
+# NaN, otherwise. Subtracting ``+0`` keeps the sign of a zero result.
+#
+# C leaves the sign of fmax(-0, +0) and fmin(-0, +0) to the library, so a
+# zero result gets its sign from a signed zero added to it: a sum of zeros
+# is -0 only when both terms are. max adds ``-0`` only when both operands
+# are negative or -0 (fmax of their ``copysign(1, x)``), which leaves fmax's
+# -0 there and makes any other zero +0. min is the mirror image, computed
+# on the negated result: ``-(zero - m)``.
+#
+# The guard and the signed zero read only comparisons and the operands'
+# signs, so their derivative is structurally zero and the derivative is
+# CasADi's fmax/fmin one: 0.5 to each operand at a tie, as in JAX.
+def _nan_guard(ca: Any, a: Any, b: Any) -> Any:
+    return ca.sqrt(_numbers(a, b) - 1)
+
+
+def _xla_max(ca: Any, a: Any, b: Any) -> Any:
+    signs = ca.fmax(ca.copysign(1.0, a), ca.copysign(1.0, b))
+    return ca.fmax(a, b) + ca.copysign(0.0, signs) - _nan_guard(ca, a, b)
+
+
+def _xla_min(ca: Any, a: Any, b: Any) -> Any:
+    signs = ca.fmin(ca.copysign(1.0, a), ca.copysign(1.0, b))
+    m = ca.fmin(a, b) - _nan_guard(ca, a, b)
+    return -(ca.copysign(0.0, -signs) - m)
 
 
 @_register("max")
 def _max(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     a, b = _bcast(ca, _as_casadi(ca, xs[0]), _as_casadi(ca, xs[1]))
-    return [_nan_propagating(ca, ca.fmax, a, b)]
+    return [_xla_max(ca, a, b)]
 
 
 @_register("min")
 def _min(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     a, b = _bcast(ca, _as_casadi(ca, xs[0]), _as_casadi(ca, xs[1]))
-    return [_nan_propagating(ca, ca.fmin, a, b)]
+    return [_xla_min(ca, a, b)]
 
 
 @_register("clamp")
@@ -448,9 +469,9 @@ def _clamp(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
     # lax.clamp(lo, x, hi): XLA's min(max(x, lo), hi), a NaN propagated as there.
     lo, x, hi = (_as_casadi(ca, v) for v in xs)
     x, lo = _bcast(ca, x, lo)
-    above = _nan_propagating(ca, ca.fmax, x, lo)
+    above = _xla_max(ca, x, lo)
     above, hi = _bcast(ca, above, hi)
-    return [_nan_propagating(ca, ca.fmin, above, hi)]
+    return [_xla_min(ca, above, hi)]
 
 
 # Reductions over a static number of terms: the terms in order, combined
@@ -460,8 +481,8 @@ def _clamp(ca: Any, xs: list[Any], params: dict[str, Any]) -> list[Any]:
 _REDUCTIONS: dict[str, Callable[[Any, Any, Any], Any]] = {
     "reduce_prod": lambda ca, a, b: a * b,
     "reduce_sum": lambda ca, a, b: a + b,
-    "reduce_max": lambda ca, a, b: _nan_propagating(ca, ca.fmax, a, b),
-    "reduce_min": lambda ca, a, b: _nan_propagating(ca, ca.fmin, a, b),
+    "reduce_max": _xla_max,
+    "reduce_min": _xla_min,
 }
 
 

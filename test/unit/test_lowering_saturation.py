@@ -67,6 +67,59 @@ def test_maximum_minimum_match_jax_on_nan_inf_and_signed_zero() -> None:
                 assert _same(g, w), (a, b, got, want)
 
 
+def _returning_at_a_zero_tie(ca, fn, operand):
+    """``fn`` (fmax or fmin) returning ``operand(a, b)``'s zero at a tie of
+    -0 and +0, as C allows; every other result as ``fn``'s."""
+
+    def tied(a, b):
+        m = fn(a, b)
+        tie = (a == b) * (m == 0)
+        sign = ca.copysign(1.0, m) * (1 - tie) + ca.copysign(1.0, operand(a, b)) * tie
+        return ca.copysign(m, sign)
+
+    return tied
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tie", ["first", "second"])
+def test_signed_zero_matches_jax_whichever_zero_the_c_library_returns(
+    tie: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C lets fmax(-0, +0) and fmin(-0, +0) return either zero; the lowered
+    max, min, clip and reductions match JAX with a library that returns
+    the first operand at a tie and with one that returns the second."""
+    import casadi as ca
+
+    operand = (lambda a, b: a) if tie == "first" else (lambda a, b: b)
+    for name in ("fmax", "fmin"):
+        fn = _returning_at_a_zero_tie(ca, getattr(ca, name), operand)
+        monkeypatch.setattr(ca, name, fn)
+        x, y = ca.SX.sym("x"), ca.SX.sym("y")
+        at = ca.Function(name, [x, y], [fn(x, y)])
+        for a, b in ((-0.0, 0.0), (0.0, -0.0)):
+            assert _same(float(at(a, b)), operand(a, b)), (name, tie, a, b)
+
+    def f(a, b, c):
+        pair = jnp.stack([a, b])
+        return (
+            jnp.maximum(a, b),
+            jnp.minimum(a, b),
+            jnp.clip(c, a, b),
+            jnp.max(pair),
+            jnp.min(pair),
+        )
+
+    cf = translate(f, in_shapes=((), (), ()))
+    vals = [np.nan, -np.inf, -1.0, -0.0, 0.0, 1.0, np.inf]
+    for a in vals:
+        for b in vals:
+            for c in (-0.0, 0.0, 2.0):
+                got = [float(v) for v in cf(np.array(a), np.array(b), np.array(c))]
+                want = [float(v) for v in f(*map(jnp.asarray, (a, b, c)))]
+                for g, w in zip(got, want):
+                    assert _same(g, w), (tie, a, b, c, got, want)
+
+
 @pytest.mark.unit
 def test_maximum_lowers_elementwise_on_vectors() -> None:
     def f(x, y):
