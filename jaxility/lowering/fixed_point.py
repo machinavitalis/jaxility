@@ -67,11 +67,11 @@ from typing import Literal as PyLiteral
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.extend import source_info_util
 from jax.extend.core import Jaxpr, JaxprEqn, Literal
 
 from ..errors import CoverageError, FixedPointBoundError
 from .discrete import DiscreteStep
+from .source_lines import user_source_line
 
 __all__ = [
     "FixedPointController",
@@ -932,11 +932,7 @@ def _map(fn: Callable[..., Any], *arrays: np.ndarray) -> np.ndarray:
 
 
 def _source(eqn: JaxprEqn) -> str | None:
-    summary = source_info_util.summarize(eqn.source_info)
-    match = re.match(r"^(.*?):(\d+)(?::\d+)?(?: \(.*\))?$", summary)
-    if match is None:
-        return None
-    return f"{match.group(1)}:{match.group(2)}"
+    return user_source_line(eqn.source_info)
 
 
 def _located(exc: CoverageError, where: str | None) -> CoverageError:

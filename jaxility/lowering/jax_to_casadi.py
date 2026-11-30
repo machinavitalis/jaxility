@@ -53,7 +53,6 @@ result.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -62,11 +61,11 @@ from typing import Literal as PyLiteral
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.extend import source_info_util
 from jax.extend.core import ClosedJaxpr, Jaxpr, JaxprEqn, Literal, Var
 
 from ..errors import CoverageError
 from .coverage import REFUSAL_ROWS, add_lowering_rows, assert_supported, lookup
+from .source_lines import user_source_line
 
 Lane = PyLiteral["ocp", "step"]
 """Which lane a function is lowered for (:func:`translate`'s ``lane``)."""
@@ -1144,11 +1143,8 @@ def _source_line(eqn: JaxprEqn, fallback: str | None) -> str | None:
     Equations inside a ``jit`` body (``jnp.clip``'s, say) carry no user
     frame; they inherit the line of the call that contains them.
     """
-    summary = source_info_util.summarize(eqn.source_info)
-    match = re.match(r"^(.*?):(\d+)(?::\d+)?(?: \(.*\))?$", summary)
-    if match is None:
-        return fallback
-    return f"{match.group(1)}:{match.group(2)}"
+    line = user_source_line(eqn.source_info)
+    return fallback if line is None else line
 
 
 @dataclass
