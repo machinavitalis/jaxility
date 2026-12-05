@@ -9,9 +9,10 @@ commands [rad/s] back on every call: the solver tracks the caller's setpoint
 brought within reach of the vehicle and trimmed for a steady push. A call with
 no solve (it failed, or its answer is not trusted) is answered from the last
 plan and then by a law that needs no solver; in an upset (tilted or turning past
-the guard), by the law at once. It is written among the solver's generated
-sources, so :func:`jaxility.export_project` carries it and the project's
-Makefile compiles it into the solver's library.
+the guard), by the law at once. While the solver flies, the wrapper learns the
+thrust the vehicle has for its weight, and the law asks accordingly. It is
+written among the solver's generated sources, so :func:`jaxility.export_project`
+carries it and the project's Makefile compiles it into the solver's library.
 """
 
 from __future__ import annotations
@@ -91,7 +92,8 @@ _HEADER = """\
  * which drops the plan), a law that needs no solver: level out, brake the
  * horizontal speed asking for at most FALLBACK_TILT_RAD of tilt, and descend at
  * DESCENT_M_S (0 holds the height), pushing up with as much as 1.5 times the
- * weight to slow a faster fall. A vehicle already past 90 degrees and rolling
+ * weight to slow a faster fall, and braking the horizontal speed only with
+ * the thrust that leaves over. A vehicle already past 90 degrees and rolling
  * or pitching away from level fast is turned on round, not back. With no usable
  * state and no plan left, all four rotors at the hover speed, which steers
  * nothing. Every call with a state the solver is given tries it again, and its
@@ -111,6 +113,31 @@ _HEADER = """\
 #endif
 
 /*
+ * The law's thrusts rest on nominal values, and a vehicle with less thrust for
+ * its weight (a parcel on, a tired battery) falls further under it. So while
+ * the solver flies, step learns the lift: the acceleration along the body's z
+ * axis, gravity taken back out, over the one the last command asked for (1 is
+ * nominal), low-passed with LIFT_TIME_S and kept within LIFT_MIN and
+ * LIFT_MAX. The law divides the collective and the moments it asks for by it,
+ * and may then take all four rotors for the collective. The lift starts at 1,
+ * moves only on the call after a solved command and never on a call in an
+ * upset, and is counted in calls of PERIOD_S. It takes the vehicle to be in
+ * the air: stepped while it stands on the ground, it learns from what is
+ * commanded there. As built only a shortfall is learned: the law already stops
+ * a vehicle with thrust to spare sooner. LIFT_MIN = LIFT_MAX = 1 switches the
+ * estimate off.
+ */
+#ifndef {upper}_CONTROLLER_LIFT_MIN
+#define {upper}_CONTROLLER_LIFT_MIN 0.6 /* ratio to nominal */
+#endif
+#ifndef {upper}_CONTROLLER_LIFT_MAX
+#define {upper}_CONTROLLER_LIFT_MAX 1.0 /* ratio to nominal */
+#endif
+#ifndef {upper}_CONTROLLER_LIFT_TIME_S
+#define {upper}_CONTROLLER_LIFT_TIME_S 0.5 /* s, time constant */
+#endif
+
+/*
  * What is not trusted, and answered as a call with no solve. A vehicle in an
  * upset is not given to the solver, which from near inverted can report success
  * while it falls: its body z axis more than GUARD_TILT_RAD from the world's up,
@@ -118,14 +145,18 @@ _HEADER = """\
  * not counted). It is given back only with the tilt under RESUME_TILT_RAD and
  * those rates under RESUME_RATE_RAD_S, and then once it sinks no more than
  * RESUME_SINK_M_S faster than DESCENT_M_S, so that the law slows the fall
- * first, or after RESUME_WAIT_S of such calls, for a fall the law cannot slow
- * (counted in calls of PERIOD_S). The last plan is not trusted there either: it
- * was solved for another motion, so it is dropped and the law that needs no
- * solver answers from the first such call. A tilt guard above pi, or a rate
- * guard no vehicle reaches, switches that half off. Nor is a solve used whose
- * quadratic program stopped at its iteration limit, which acados reports as a
- * success, or whose answer is not a number: those are answered from the last
- * plan first, like any failed solve. Nothing here looks at the position.
+ * first, or after RESUME_WAIT_S of such calls, for a fall the law cannot slow.
+ * Short of thrust (the lift under RESUME_YAW_LIFT) and still yawing faster
+ * than RESUME_YAW_RAD_S, it is given back only after RESUME_YAW_WAIT_S of them:
+ * the solver, on nominal values, would spend on stopping the turn thrust that
+ * the fall needs. Both waits are counted in calls of PERIOD_S. The last plan
+ * is not trusted there either: it was solved for another motion, so it is
+ * dropped and the law that needs no solver answers from the first such call.
+ * A tilt guard above pi, or a rate guard no vehicle reaches, switches that
+ * half off. Nor is a solve used whose quadratic program stopped at its
+ * iteration limit, which acados reports as a success, or whose answer is not a
+ * number: those are answered from the last plan first, like any failed solve.
+ * Nothing here looks at the position.
  */
 #ifndef {upper}_CONTROLLER_GUARD_TILT_RAD
 #define {upper}_CONTROLLER_GUARD_TILT_RAD 1.2 /* rad from level */
@@ -144,6 +175,15 @@ _HEADER = """\
 #endif
 #ifndef {upper}_CONTROLLER_RESUME_WAIT_S
 #define {upper}_CONTROLLER_RESUME_WAIT_S 1.0 /* s, for the fall to slow */
+#endif
+#ifndef {upper}_CONTROLLER_RESUME_YAW_LIFT
+#define {upper}_CONTROLLER_RESUME_YAW_LIFT 0.9 /* ratio to nominal */
+#endif
+#ifndef {upper}_CONTROLLER_RESUME_YAW_RAD_S
+#define {upper}_CONTROLLER_RESUME_YAW_RAD_S 1.0 /* rad/s */
+#endif
+#ifndef {upper}_CONTROLLER_RESUME_YAW_WAIT_S
+#define {upper}_CONTROLLER_RESUME_YAW_WAIT_S 2.0 /* s, for the yaw to stop */
 #endif
 
 /* Where the last step's command came from ({model}_controller_source). */
@@ -224,8 +264,15 @@ _SOURCE = """\
 #define BODY_RATE_GAIN 15.0
 
 /* The fallback law's collective at most, in rotors' worth of thrust: what is
- * left of the four turns the vehicle. */
+ * left of the four turns the vehicle. Short of thrust, this is divided by the
+ * lift like the rest, up to all four. */
 #define MOST_COLLECTIVE 3.6
+/* Its least, of the weight, so that the rotors can be told apart to turn the
+ * vehicle. A command under it is too small to learn the lift from. */
+#define LEAST_COLLECTIVE 0.3
+/* One call's reading of the lift counts for at most this far from the present
+ * estimate: a knock is not the thrust. */
+#define LIFT_STEP 0.25
 /* Past 90 degrees and turning away from level faster than this, the law goes
  * on round: stopping the turn to bring it back costs more height. Not while
  * yawing faster than the second, which moves the axis it turns about. */
@@ -264,6 +311,9 @@ struct {model}_controller {{
     int warm;  /* the last solve left an iterate to start from */
     int upset; /* past the guard and not yet back */
     int waited; /* calls level and turning slowly, still falling too fast */
+    double lift; /* the thrust for the weight, as a ratio to nominal */
+    double was_v[3], was_up[3]; /* at the last command, if it was solved */
+    double was_asked; /* m/s^2 of thrust it asked for; 0: it was not */
 }};
 
 static double clamp(double value, double low, double high)
@@ -402,8 +452,49 @@ static void to_speeds(const double thrust[NU], double rotor_speed[NU])
     }}
 }}
 
+/* The body's z axis in world axes, for a unit quaternion. */
+static void body_up(const double q[4], double up[3])
+{{
+    up[0] = 2.0 * (q[1] * q[3] + q[0] * q[2]);
+    up[1] = 2.0 * (q[2] * q[3] - q[0] * q[1]);
+    up[2] = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
+}}
+
+/* Take the state `x` as the answer to the last command: the thrust it got, over
+ * the thrust it asked for. Drag acts across the rotors' axis, not along it. */
+static void learn_lift({model}_controller *c, const double x[NX])
+{{
+    const double period = {upper}_CONTROLLER_PERIOD_S;
+    const double share =
+        fmin(period / ({upper}_CONTROLLER_LIFT_TIME_S), 1.0);
+    double up[3], got = 0.0;
+    int i;
+    if (c->was_asked < LEAST_COLLECTIVE * gravity) return;
+    body_up(x + 3, up);
+    for (i = 0; i < 3; i++)
+        got += ((x[7 + i] - c->was_v[i]) / period + (i == 2 ? gravity : 0.0)) *
+               0.5 * (up[i] + c->was_up[i]);
+    c->lift = clamp(
+        c->lift + share * clamp(got / c->was_asked - c->lift, -LIFT_STEP,
+                                LIFT_STEP),
+        {upper}_CONTROLLER_LIFT_MIN, {upper}_CONTROLLER_LIFT_MAX);
+}}
+
+/* Keep what the next call needs to learn from a solved command. */
+static void remember({model}_controller *c, const double x[NX],
+                     const double rotor_speed[NU])
+{{
+    int i;
+    for (i = 0; i < 3; i++) c->was_v[i] = x[7 + i];
+    body_up(x + 3, c->was_up);
+    c->was_asked = 0.0;
+    for (i = 0; i < NU; i++)
+        c->was_asked +=
+            thrust_coefficient * rotor_speed[i] * rotor_speed[i] / mass;
+}}
+
 /* Level out, brake and descend, with no solver; -1 if it cannot be computed. */
-static int fallback(const double x[NX], double thrust[NU])
+static int fallback(const double x[NX], double lift, double thrust[NU])
 {{
     const double w = x[3], qx = x[4], qy = x[5], qz = x[6];
     const double *v = x + 7, *rate = x + 10;
@@ -418,7 +509,7 @@ static int fallback(const double x[NX], double thrust[NU])
     const double highest = thrust_coefficient * max_speed * max_speed;
     const double half_turn = acos(-1.0);
     double f[3], want[3], moment[3], error[2], wanted[2], yaw[NU];
-    double length, lean, angle, total, room = 1.0;
+    double length, lean, angle, total, most, over, room = 1.0;
     int i;
 
     /* The force per mass wanted, in world axes. */
@@ -426,7 +517,11 @@ static int fallback(const double x[NX], double thrust[NU])
     f[1] = -VELOCITY_GAIN * v[1];
     f[2] = gravity + CLIMB_GAIN * (-({upper}_CONTROLLER_DESCENT_M_S) - v[2]);
     f[2] = clamp(f[2], 0.5 * gravity, 1.5 * gravity);
-    clamp_horizontal(f, f[2] * tan({upper}_CONTROLLER_FALLBACK_TILT_RAD));
+    /* Never at the climb's expense: only what all four rotors have over it. */
+    most = lift * NU * highest / mass;
+    over = sqrt(fmax(most * most - f[2] * f[2], 0.0));
+    clamp_horizontal(
+        f, fmin(f[2] * tan({upper}_CONTROLLER_FALLBACK_TILT_RAD), over));
     length = sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
 
     /* Its direction in body axes, and the turn that takes the body's z there. */
@@ -445,8 +540,9 @@ static int fallback(const double x[NX], double thrust[NU])
 
     /* The wanted force along the present axis, never so little that the rotors
      * cannot be told apart to turn the vehicle. */
-    total = clamp(mass * length * want[2], 0.3 * mass * gravity,
-                  MOST_COLLECTIVE * highest);
+    total = clamp(mass * length * want[2] / lift,
+                  LEAST_COLLECTIVE * mass * gravity,
+                  fmin(MOST_COLLECTIVE / lift, NU) * highest);
 
     /* The roll and pitch rates wanted. The turn they make is fixed in the
      * world, so in body axes they go round against the yaw rate: the moments
@@ -460,6 +556,8 @@ static int fallback(const double x[NX], double thrust[NU])
                               rate[2] * wanted[0]) +
                 (inertia[0] - inertia[2]) * rate[2] * rate[0];
     moment[2] = -inertia[2] * BODY_RATE_GAIN * rate[2];
+    /* Rotors that give less turn the vehicle less too. */
+    for (i = 0; i < 3; i++) moment[i] /= lift;
 
     /* Collective, roll and pitch first; yaw in the room that is left. */
     for (i = 0; i < NU; i++) {{
@@ -494,9 +592,16 @@ static int in_upset({model}_controller *c, const double x[NX])
         c->waited = 0;
     }} else if (c->upset && tilt < {upper}_CONTROLLER_RESUME_TILT_RAD &&
                turning < {upper}_CONTROLLER_RESUME_RATE_RAD_S) {{
-        /* Level again: wait for the fall to slow, but not for ever. */
-        if (x[9] > slowest || c->waited >= ({upper}_CONTROLLER_RESUME_WAIT_S) /
-                                               ({upper}_CONTROLLER_PERIOD_S))
+        /* Level again: wait for the fall to slow, and short of thrust for the
+         * yaw to stop, but not for ever. */
+        const double period = {upper}_CONTROLLER_PERIOD_S;
+        int turn_done =
+            c->lift >= {upper}_CONTROLLER_RESUME_YAW_LIFT ||
+            fabs(x[12]) < {upper}_CONTROLLER_RESUME_YAW_RAD_S;
+        if (turn_done
+                ? x[9] > slowest ||
+                      c->waited >= {upper}_CONTROLLER_RESUME_WAIT_S / period
+                : c->waited >= {upper}_CONTROLLER_RESUME_YAW_WAIT_S / period)
             c->upset = 0;
         else
             c->waited++;
@@ -511,6 +616,7 @@ static int without_solve({model}_controller *c, int status, const double *x,
     double thrust[NU];
     int i, stage;
     if (c->missed <= {upper}_CONTROLLER_PLAN_CALLS) c->missed++;
+    c->was_asked = 0.0;
     /* The next solve starts from its state, not from an iterate left behind. */
     c->warm = 0;
 
@@ -519,7 +625,7 @@ static int without_solve({model}_controller *c, int status, const double *x,
                       1e-9);
         to_speeds(c->plan[stage < NH ? stage : NH - 1], rotor_speed);
         c->source = {upper}_CONTROLLER_PLAN;
-    }} else if (x != NULL && fallback(x, thrust) == 0) {{
+    }} else if (x != NULL && fallback(x, c->lift, thrust) == 0) {{
         to_speeds(thrust, rotor_speed);
         c->source = {upper}_CONTROLLER_FALLBACK;
     }} else {{
@@ -549,6 +655,9 @@ static int without_solve({model}_controller *c, int status, const double *x,
     c->in = {model}_acados_get_nlp_in(c->capsule);
     c->out = {model}_acados_get_nlp_out(c->capsule);
     c->solver = {model}_acados_get_nlp_solver(c->capsule);
+    /* Nominal, until it is learned. */
+    c->lift = clamp(1.0, {upper}_CONTROLLER_LIFT_MIN,
+                    {upper}_CONTROLLER_LIFT_MAX);
     /* The build's own, until one is set. */
     if (unit_state(build_setpoint, c->setpoint) != 0) {{
         {model}_controller_free(c);
@@ -580,6 +689,7 @@ int {model}_controller_step({model}_controller *c, const double state[NX],
         c->have_plan = 0;
         return without_solve(c, -1, x, rotor_speed);
     }}
+    learn_lift(c, x);
 
     /* The iterate carries a quaternion sign: keep the state on its side, so a
      * source that flips between q and -q does not upset the next solve. */
@@ -637,6 +747,7 @@ int {model}_controller_step({model}_controller *c, const double state[NX],
     c->warm = 1;
     c->source = {upper}_CONTROLLER_SOLVER;
     to_speeds(c->plan[0], rotor_speed);
+    remember(c, x, rotor_speed);
     return 0;
 }}
 

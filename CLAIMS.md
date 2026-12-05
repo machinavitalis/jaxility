@@ -252,6 +252,15 @@ in simulation.
   roll, pitch or both lose under 2.5 m and are level from 3 s on; upsets yawing
   at 8, 12 and 18 rad/s with up to 12 rad/s of roll and pitch and 80° of tilt
   lose under 4.5 m — `test/unit/test_x500_controller.py`.
+- While the solver flies it learns the thrust the vehicle has for its weight
+  (0.6 to 1 of nominal), and the law without a solver asks accordingly. In
+  simulation, knocked from a hover to 150° with 75, 70 and 65 % of the nominal
+  thrust, it loses under 2.8, 4.15 and 7.7 m of height (nominal vehicle: under
+  2 m), and with 0.5 kg more under 1.75 m; steps of up to 3 m on 65 % and with
+  the 0.5 kg never leave the solver. Short of thrust, a vehicle still yawing is
+  held from the solver for up to 2 s, and four upsets drawn at random that
+  yawed, on 65 and 70 %, lose under 4 to 11 m —
+  `test/unit/test_x500_controller.py`.
 - A solve whose quadratic program stopped at its iteration limit (which acados
   reports as a success), or whose answer is not a number, is not used —
   `test/unit/test_x500_controller.py`.

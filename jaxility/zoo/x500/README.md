@@ -104,6 +104,12 @@ more than `X500_CONTROLLER_RESUME_SINK_M_S` faster than
 `X500_CONTROLLER_DESCENT_M_S`, or after `X500_CONTROLLER_RESUME_WAIT_S` of such
 calls, for a fall the law cannot slow.
 
+Short of thrust (the lift below, under `X500_CONTROLLER_RESUME_YAW_LIFT`) there
+is one more condition: while the vehicle yaws faster than
+`X500_CONTROLLER_RESUME_YAW_RAD_S` it is not given back until
+`X500_CONTROLLER_RESUME_YAW_WAIT_S` of such calls. The solver, on nominal
+values, spends on stopping the turn thrust that the fall needs.
+
 | Name                                 | Default   |                                  |
 |--------------------------------------|-----------|----------------------------------|
 | `X500_CONTROLLER_GUARD_TILT_RAD`     | 1.2 rad   | tilted past it, no solve         |
@@ -112,6 +118,9 @@ calls, for a fall the law cannot slow.
 | `X500_CONTROLLER_RESUME_RATE_RAD_S`  | 2.0 rad/s | and under this                   |
 | `X500_CONTROLLER_RESUME_SINK_M_S`    | 1.3 m/s   | and sinking at most this faster than the descent |
 | `X500_CONTROLLER_RESUME_WAIT_S`      | 1.0 s     | or this long after the first two |
+| `X500_CONTROLLER_RESUME_YAW_LIFT`    | 0.9       | short of thrust: lift under this |
+| `X500_CONTROLLER_RESUME_YAW_RAD_S`   | 1.0 rad/s | then yawing under this too       |
+| `X500_CONTROLLER_RESUME_YAW_WAIT_S`  | 2.0 s     | or this long                     |
 
 ### How an upset is recovered
 
@@ -120,11 +129,40 @@ then hand back to the solver, which returns to the setpoint. Besides levelling,
 braking and descending, the law:
 
 - pushes up with as much as 1.5 times the weight to slow a fall (at most 3.6 of
-  the four rotors' thrust, so that some is left to turn with);
+  the four rotors' thrust, so that some is left to turn with; more as the
+  vehicle gives less, see below);
 - past 90°, with the vehicle rolling or pitching away from level faster than
   8 rad/s and yawing under 4 rad/s, goes on round instead of back;
 - leads the roll and pitch moments against the yaw rate: without that, a fast
   yaw leaves them behind the turn they ask for.
+
+### The thrust it has
+
+The law's thrusts rest on nominal values. A vehicle with less thrust for its
+weight (a parcel on, a tired battery) falls further under them, so while the
+solver flies `step` learns the **lift**: the acceleration along the body's z
+axis, gravity taken back out, over the one the last command asked for (1 is
+nominal). Rotor drag acts across that axis and does not enter. This follows the
+hover thrust estimate of flight stacks. An integrator in the law was not used:
+the law runs for a second or two, and an integrator would start from nothing
+and move during the upset itself.
+
+The law divides the collective and the moments it asks for by the lift, may
+then take all four rotors for the collective, and brakes the horizontal speed
+only with the thrust the climb leaves over. The solver's commands are not
+touched.
+
+| Name                          | Default |                                          |
+|-------------------------------|---------|------------------------------------------|
+| `X500_CONTROLLER_LIFT_MIN`    | 0.6     | least; below it the weight is not held   |
+| `X500_CONTROLLER_LIFT_MAX`    | 1.0     | most: a surplus is not learned           |
+| `X500_CONTROLLER_LIFT_TIME_S` | 0.5 s   | the estimate's time constant             |
+
+It starts at 1, so an upset before anything is learned is flown as with no
+estimate. It moves only on the call after a solved command and never on a call
+in an upset, by at most 0.01 a call at the default period and time constant,
+and not on a command under 0.3 of the weight. It takes the vehicle to be in the
+air. `LIFT_MIN = LIFT_MAX = 1` switches it off.
 
 ### Where the numbers come from
 
@@ -161,6 +199,31 @@ the worst loses 1.9 m, and 3.9 m if the law never goes on round. Yawing at 8 to
 3.6 m; without the lead some are never levelled and lose over 50 m. A tilt guard anywhere from
 1.0 to 1.75 rad leaves the worst tumble as it is and moves the nine in ten by
 0.1 m.
+
+**Lift.** Knocked over from a hover, height lost in metres ("under way": 1 s
+into a 3 m step):
+
+| Rotors and mass        | 100° | 150° | 180° | 150° under way | 150°, estimate off |
+|------------------------|------|------|------|----------------|--------------------|
+| 65 % of nominal thrust | 3.1  | 7.5  | 10.1 | 8.0            | 12.1               |
+| 70 %                   | 1.7  | 4.0  | 5.4  | 4.2            | 6.2                |
+| 75 %                   | 1.2  | 2.7  | 3.7  | 2.9            | 4.1                |
+| 85 %                   | 0.8  | 1.6  | 2.3  | 1.8            | 1.9                |
+| nominal                | 0.6  | 1.2  | 1.7  | 1.3            | 1.2                |
+| 115 %                  | 0.5  | 0.9  | 1.3  | 1.0            | 0.9                |
+| 0.5 kg more            | 0.8  | 1.6  | 2.3  | 1.8            | 2.0                |
+| 0.5 kg less            | 0.5  | 0.9  | 1.3  | 1.0            | 0.9                |
+
+What is left at 65 % is mostly the rotors: they lift 1.1 times the weight, so
+the 3 m/s gathered while turning takes about 5 m to stop. Each part of the law
+counts there (150°): with the collective held at 3.6 rotors it lost 10.4 m, with
+the moments not divided 9.5 m, braking sideways regardless 7.8 m.
+
+From a cold start on 65 % the estimate reads 0.70 after 1 s and 0.656 after 2 s
+(a time constant of 1 s: 0.78 and 0.70; shorter ones wander more under sensor
+noise). Without the bound on what one call counts for, a 2 m/s knock drives it
+to its floor. Learning a surplus only cost height (150° at 115 %: 1.1 m instead
+of 0.9), so it stops at 1.
 
 ### When there is no solve
 
@@ -225,8 +288,23 @@ sensor noise:
   from the first call, under 2.5 m lost, level from 3 s on, one change;
 - yawing at 8, 12 and 18 rad/s with up to 12 rad/s of roll and pitch and 80° of
   tilt: under 4.5 m lost, level from 5 s on, at most five changes;
-- rotors giving 70 % of their nominal thrust, knocked to 150°: the solver is
-  back within 2 s and stops the fall, under 8 m lost;
+- rotors giving 70 % of their nominal thrust, knocked to 150° from a cold
+  start: the solver is back within 2 s and stops the fall, under 8 m lost;
+- the lift learned from a hover on 65, 85 and 115 % of the thrust, with 0.5 kg
+  more and less, within 0.003 of its value inside the bounds; also tilted and
+  moving; unmoved by velocities no thrust made while in an upset or with no
+  solve; moved by 0.01 by a 2 m/s knock;
+- knocked from a hover to 100, 150 and 180°, and to 150° under way, on 65, 70,
+  75, 85 and 115 % of the thrust and with 0.5 kg more and less: one change of
+  path, level from 3.5 s on, the height lost within a few per cent to a third
+  over the table above, back within 0.4 m of the setpoint;
+- steps of 1 m up and 3 m along on 65 % and with 0.5 kg more never leave the
+  solver;
+- a cold start into an upset on 70 % commands what the build with the estimate
+  off does;
+- short of thrust, a yaw past 1 rad/s holds the solver back, 2 s at most, and a
+  fall alone no longer than before; four random upsets that yawed, on 65 and
+  70 %, lose under 4 to 11 m (50 m or more with no such wait);
 - the largest steps and the wind cases stay under 4 rad/s of roll and pitch;
 - no iterations left to the quadratic program, and a step made not a number:
   the plan, then the fallback, with 2 and -1 returned.
@@ -238,7 +316,7 @@ checked against Jaxterity in `test/unit/test_jaxterity_chain.py`.
 
 1. Wind is not estimated: only the position it costs is learned, while holding.
 2. Motor speed lag, rotor drag and the battery are not in the controller's
-   model.
+   model. The lift it learns is used by the law without a solver only.
 3. The quaternion error is penalised component by component, which holds near
    level; past the guard it is the fallback law that rights the vehicle.
 4. The fallback neither holds a position nor detects the ground.

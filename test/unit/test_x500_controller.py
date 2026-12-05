@@ -443,6 +443,12 @@ LIMIT_DEFAULTS = {
     "RESUME_RATE_RAD_S": 2.0,
     "RESUME_SINK_M_S": 1.3,
     "RESUME_WAIT_S": 1.0,
+    "LIFT_MIN": 0.6,
+    "LIFT_MAX": 1.0,
+    "LIFT_TIME_S": 0.5,
+    "RESUME_YAW_LIFT": 0.9,
+    "RESUME_YAW_RAD_S": 1.0,
+    "RESUME_YAW_WAIT_S": 2.0,
 }
 
 
@@ -1191,6 +1197,371 @@ def test_the_fallback_slows_a_fall_with_half_again_the_weight(built) -> None:
     weights = x500.K_F * (speeds**2).sum() / (x500.MASS * 9.81)
     assert controller.source() == FALLBACK
     assert 1.45 < weights < 1.51
+
+
+@pytest.fixture(scope="module")
+def laden():
+    """``laden(state, speeds, share, extra)``: the plant with rotors giving
+    ``share`` of their nominal thrust and a mass ``extra`` kg above nominal,
+    held at the centre of mass."""
+    import jax
+    import jax.numpy as jnp
+    from jaxterity.zoo import x500
+
+    jax.config.update("jax_enable_x64", True)
+    f = x500.rotor_dynamics()
+    h = PERIOD_S / SUBSTEPS
+    down = jnp.array([0.0, 0.0, 9.81])
+
+    def derivative(x, w, share, extra):
+        d = f(x, w * jnp.sqrt(share))
+        scale = x500.MASS / (x500.MASS + extra)
+        return d.at[7:10].set((d[7:10] + down) * scale - down)
+
+    def substep(_, carried):
+        x, w, share, extra = carried
+        k1 = derivative(x, w, share, extra)
+        k2 = derivative(x + h / 2 * k1, w, share, extra)
+        k3 = derivative(x + h / 2 * k2, w, share, extra)
+        k4 = derivative(x + h * k3, w, share, extra)
+        y = x + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+        return y.at[3:7].set(y[3:7] / jnp.linalg.norm(y[3:7])), w, share, extra
+
+    period = jax.jit(
+        lambda *carried: jax.lax.fori_loop(0, SUBSTEPS, substep, carried)[0]
+    )
+    return lambda x, w, share, extra: np.asarray(
+        period(jnp.asarray(x), jnp.asarray(w), share, extra)
+    )
+
+
+@pytest.fixture(scope="module")
+def estimate_off(built, tmp_path_factory: pytest.TempPathFactory):
+    """The same project with the lift held at 1."""
+    copy = tmp_path_factory.mktemp("x500_estimate_off") / "project"
+    flags = "-DX500_CONTROLLER_LIFT_MIN=1.0 -DX500_CONTROLLER_LIFT_MAX=1.0"
+    return _compiled_with(built, copy, flags)
+
+
+def _flown(controller, laden, state, share, extra, seconds):
+    """The state after ``seconds`` on the solver, on the laden plant."""
+    for _ in range(round(seconds / PERIOD_S)):
+        status, speeds = controller.step(state)
+        assert (status, controller.source()) == (0, SOLVER)
+        state = laden(state, speeds, share, extra)
+    return state
+
+
+def _hovered(lib, laden, share=1.0, extra=0.0, seconds=6.0):
+    """A controller that has flown the hover that long, and the state."""
+    controller = _Controller(lib)
+    return controller, _flown(controller, laden, HOVER, share, extra, seconds)
+
+
+def _lift(controller) -> float:
+    """The lift the law divides by, read off its command for a level vehicle at
+    rest, where it asks for 9.81 - 3 x 0.7 m/s^2 of thrust. Nothing is learned
+    after a call with no solve, so reading does not move it."""
+    from jaxterity.zoo import x500
+
+    controller.step(_at((np.nan, 0, 0)))
+    controller.break_solver()
+    for _ in range(10):  # the plan first, where there is one
+        _, speeds = controller.step(HOVER)
+    assert controller.source() == FALLBACK
+    controller.break_solver(False)
+    asked = x500.K_F * (speeds**2).sum() / x500.MASS
+    return float((9.81 - 3.0 * 0.7) / asked)
+
+
+@pytest.mark.parametrize(
+    "share,extra,lift",
+    [
+        (1.0, 0.0, 1.0),
+        (0.65, 0.0, 0.65),
+        (0.85, 0.0, 0.85),
+        (1.0, 0.5, 0.805),  # 2.064 kg of thrust for 2.564 kg
+        (0.5, 0.0, 0.6),  # LIFT_MIN
+        (1.15, 0.0, 1.0),  # LIFT_MAX
+        (1.0, -0.5, 1.0),
+    ],
+)
+def test_the_lift_is_learned_while_the_solver_flies(
+    built, laden, share: float, extra: float, lift: float
+) -> None:
+    """Hovering with drag: the thrust got over the thrust asked for, within
+    its bounds."""
+    controller, _ = _hovered(built[1], laden, share, extra, seconds=4.0)
+
+    assert _lift(controller) == pytest.approx(lift, abs=0.003)
+
+
+def test_the_lift_comes_within_a_second_or_two(built, laden) -> None:
+    """From a cold start on 65 %: 0.70 after 1 s, 0.65 after 2 s."""
+    for seconds, lift in ((1.0, 0.70), (2.0, 0.656)):
+        controller, _ = _hovered(built[1], laden, 0.65, seconds=seconds)
+        assert _lift(controller) == pytest.approx(lift, abs=0.005)
+
+
+def test_the_lift_is_read_along_the_rotors_axis(built, laden) -> None:
+    """0.3 s into a 10 m step, tilted some 25 degrees and moving: gravity
+    counts only as far as the axis is upright, and drag acts across it."""
+    controller, state = _hovered(built[1], laden, 0.75)
+    assert controller.set_reference(_at((10, 0, 0))) == 0
+    state = _flown(controller, laden, state, 0.75, 0.0, 0.3)
+    assert _tilt(state) > np.radians(20.0) and state[7] > 0.8
+
+    assert _lift(controller) == pytest.approx(0.75, abs=0.003)
+
+
+def test_ordinary_flight_off_nominal_stays_with_the_solver(built, laden) -> None:
+    """Steps of 1 m up and down and 3 m along, short of thrust: every call a
+    solve, and the lift stays what it is."""
+    for share, extra, lift in ((0.65, 0.0, 0.65), (1.0, 0.5, 0.805)):
+        controller, state = _hovered(built[1], laden, share, extra)
+        for target in ((0, 0, 1), (0, 0, 0), (3, 0, 0), (0, 0, 0)):
+            assert controller.set_reference(_at(target)) == 0
+            state = _flown(controller, laden, state, share, extra, 4.0)
+        assert _lift(controller) == pytest.approx(lift, abs=0.003)
+
+
+def test_the_lift_moves_only_after_a_solved_command(built, laden) -> None:
+    """Velocities no thrust made, in an upset or with no solve: not read."""
+    controller, state = _hovered(built[1], laden, 0.75)
+
+    over = _at(state[:3], q=_about(0, 2.0))
+    for k in range(50):
+        over[9] = -10.0 if k % 2 == 0 else 10.0
+        assert controller.step(over)[0] == -1
+    assert _lift(controller) == pytest.approx(0.75, abs=0.002)
+
+    state = _flown(controller, laden, state, 0.75, 0.0, 2.0)
+    controller.break_solver()
+    controller.step(state)  # the last solved command's answer: read
+    for k in range(50):
+        status, _ = controller.step(_at(velocity=(0, 0, -10.0 if k % 2 else 0.0)))
+        assert status > 0
+    controller.break_solver(False)
+    assert _lift(controller) == pytest.approx(0.75, abs=0.002)
+
+
+def test_one_knock_moves_the_lift_little(built, laden) -> None:
+    """2 m/s of downward speed appears between two calls: the reading counts
+    for 0.25 at most, and 0.04 of that is taken."""
+    controller, state = _hovered(built[1], laden)
+    state = state.copy()
+    state[9] -= 2.0
+    assert controller.step(state)[0] == 0
+
+    assert _lift(controller) == pytest.approx(0.99, abs=0.002)
+
+
+def test_a_command_too_small_to_read_the_lift_from(built, laden) -> None:
+    """Under 0.3 of the weight asked for, as in braking a climb: whatever the
+    vehicle does next says nothing about its thrust."""
+    from jaxterity.zoo import x500
+
+    controller, _ = _hovered(built[1], laden, 0.75)
+    assert controller.set_reference(_at((0, 0, -100))) == 0
+    climbing = _at(velocity=(0, 0, 8))
+    controller.step(_at((np.nan, 0, 0)))  # the jump to this state is not read
+    status, speeds = controller.step(climbing)
+    assert (status, controller.source()) == (0, SOLVER)
+    assert x500.K_F * (speeds**2).sum() < 0.3 * x500.MASS * 9.81
+    climbing[9] -= 0.5  # the next state is 25 m/s^2 slower upwards
+    controller.step(climbing)
+
+    assert _lift(controller) == pytest.approx(0.75, abs=0.002)
+
+
+def _yaw_moment(speeds: np.ndarray) -> float:
+    """Front-left and rear-right's thrust less the other two's, as speeds
+    squared."""
+    squared = speeds**2
+    return float(squared[2] + squared[3] - squared[0] - squared[1])
+
+
+def _law(controller, state) -> np.ndarray:
+    """The law's command for ``state``, learning nothing on the way."""
+    controller.step(_at((np.nan, 0, 0)))
+    controller.break_solver()
+    for _ in range(10):
+        _, speeds = controller.step(state)
+    assert controller.source() == FALLBACK
+    return speeds
+
+
+def test_the_law_asks_more_of_rotors_that_give_less(built, laden) -> None:
+    """With 0.75 learned: the same attitude and turn draw a third more moment,
+    a fast fall takes all four rotors, and nothing is left to brake sideways
+    with."""
+    leaning = _at(q=_about(0, 0.2), rate=(0, 0, 0.1))
+    short = _law(_hovered(built[1], laden, 0.75)[0], leaning)
+    nominal = _law(_Controller(built[1]), leaning)
+    for moment in (_roll_moment, _yaw_moment):
+        assert moment(short) / moment(nominal) == pytest.approx(1 / 0.75, abs=0.01)
+
+    falling = _at(velocity=(5, 0, -2))
+    short = _law(_hovered(built[1], laden, 0.75)[0], falling)
+    nominal = _law(_Controller(built[1]), falling)
+    np.testing.assert_allclose(short, 1000.0)
+    # Nominal rotors have thrust to spare, and brake: nose up.
+    assert nominal[[0, 2]].min() > nominal[[1, 3]].max() + 1.0
+
+
+def test_with_no_estimate_an_upset_is_flown_as_at_nominal(
+    built, estimate_off, laden
+) -> None:
+    """A cold start straight into an upset, rotors at 70 %: command for command
+    that of the build with the estimate off, until the solver is back."""
+    start = _at(q=_about(0, np.radians(150)))
+    flights = []
+    for lib in (built[1], estimate_off):
+        controller, state, commands = _Controller(lib), start, []
+        while True:
+            _, speeds = controller.step(state)
+            if controller.source() == SOLVER:
+                break
+            commands.append(speeds)
+            state = laden(state, speeds, 0.7, 0.0)
+        flights.append(np.array(commands))
+
+    assert len(flights[0]) > 50
+    np.testing.assert_allclose(flights[0], flights[1], rtol=0.0, atol=1e-9)
+    # And with the estimate off nothing is ever learned.
+    assert _lift(_hovered(estimate_off, laden, 0.7)[0]) == pytest.approx(1.0)
+
+
+def test_short_of_thrust_the_yaw_has_to_stop_too(built, laden) -> None:
+    """With 0.75 learned, and level, slow in roll and pitch and no longer
+    falling fast: not given back while yawing faster than 1 rad/s, for two
+    seconds at most. A calm yaw is waited for no longer than before."""
+    controller, _ = _hovered(built[1], laden, 0.75)
+
+    assert not _answered(controller, rate=(9, 0, 0))
+    assert not _answered(controller, rate=(0, 0, 1.1))
+    assert _answered(controller, rate=(0, 0, 0.9))
+
+    controller, _ = _hovered(built[1], laden, 0.75)
+    assert not _answered(controller, rate=(9, 0, 0))
+    assert not any(_answered(controller, rate=(0, 0, -5)) for _ in range(100))
+    assert _answered(controller, rate=(0, 0, -5))  # the 101st such call
+
+    # Falling too fast: one second with the yaw calm, as with nominal thrust,
+    # and the calls spent yawing count towards it.
+    controller, _ = _hovered(built[1], laden, 0.75)
+    assert not _answered(controller, rate=(9, 0, 0))
+    assert not any(_answered(controller, sink=5.0) for _ in range(50))
+    assert _answered(controller, sink=5.0)
+
+    controller, _ = _hovered(built[1], laden, 0.75)
+    assert not _answered(controller, rate=(9, 0, 0))
+    assert not any(_answered(controller, rate=(0, 0, 5), sink=5.0) for _ in range(60))
+    assert _answered(controller, sink=5.0)
+
+    # With the thrust it should have, the yaw is not looked at.
+    controller, _ = _hovered(built[1], laden, 0.95)
+    assert not _answered(controller, rate=(9, 0, 0))
+    assert _answered(controller, rate=(0, 0, 5))
+
+
+# name: (share of the rotors' nominal thrust, attitude, body rate [rad/s],
+# velocity [m/s], most height lost [m]), drawn at random
+YAWING_SHORT = {
+    "65 %, first": (
+        0.65,
+        (0.903, -0.188, -0.018, 0.385),
+        (5.55, 7.55, 2.22),
+        (1.49, -1.13, -0.9),
+        5.0,
+    ),
+    "65 %, second": (
+        0.65,
+        (0.932, -0.314, 0.083, -0.162),
+        (7.96, -5.69, 2.94),
+        (-1.82, 1.6, -1.25),
+        4.5,
+    ),
+    "70 %, first": (
+        0.70,
+        (0.474, 0.836, -0.243, -0.133),
+        (7.82, -1.79, -2.5),
+        (-1.55, -0.98, -0.88),
+        11.0,
+    ),
+    "70 %, second": (
+        0.70,
+        (0.644, -0.596, -0.04, -0.478),
+        (4.51, -6.18, -2.49),
+        (-1.74, 1.54, -0.63),
+        4.0,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", YAWING_SHORT)
+def test_short_of_thrust_a_yawing_upset_is_recovered(built, laden, name: str) -> None:
+    """Handed back while it still yawed, the solver, on nominal values, spent on
+    the turn the thrust the fall needed, and each of these lost 45 m or more."""
+    share, q, rate, velocity, most = YAWING_SHORT[name]
+    controller, state = _hovered(built[1], laden, share, seconds=4.0)
+    state = state.copy()
+    state[3:7] = np.array(q) / np.linalg.norm(q)
+    state[7:10], state[10:13] = velocity, rate
+    states, sources = [state], []
+    for _ in range(round(8.0 / PERIOD_S)):
+        _, speeds = controller.step(states[-1])
+        sources.append(controller.source())
+        states.append(laden(states[-1], speeds, share, 0.0))
+    states, sources = np.array(states), np.array(sources)
+
+    assert _changes(sources) == 1 and sources[-1] == SOLVER
+    assert _height_lost(states) < most
+    assert abs(states[-1, 9]) < 2.0
+
+
+# name: ((share of the rotors' nominal thrust, kg added), most height lost [m]
+# knocked from the hover to 100, 150 and 180 degrees, and to 150 degrees 1 s
+# into a 3 m step)
+OFF_NOMINAL = {
+    "thrust 65 %": ((0.65, 0.0), (3.4, 7.7, 10.4, 8.0)),
+    "thrust 70 %": ((0.70, 0.0), (1.9, 4.15, 5.7, 4.24)),
+    "thrust 75 %": ((0.75, 0.0), (1.4, 2.8, 3.8, 2.9)),
+    "thrust 85 %": ((0.85, 0.0), (0.9, 1.75, 2.45, 1.9)),
+    "thrust 115 %": ((1.15, 0.0), (0.7, 1.1, 1.5, 1.2)),
+    "parcel on": ((1.0, 0.5), (0.9, 1.75, 2.4, 1.85)),
+    "parcel off": ((1.0, -0.5), (0.7, 1.1, 1.5, 1.2)),
+}
+
+
+@pytest.mark.parametrize("name", OFF_NOMINAL)
+def test_an_upset_off_nominal_thrust(built, laden, name: str) -> None:
+    """Knocked over in flight with the lift learned: the law has it from the
+    first call, hands it back once, and it is level within 3.5 s, the height
+    lost inside the bound and the vehicle back near its setpoint."""
+    (share, extra), bounds = OFF_NOMINAL[name]
+    cases = ((100, False), (150, False), (180, False), (150, True))
+    for (degrees, moving), most in zip(cases, bounds, strict=True):
+        controller, state = _hovered(built[1], laden, share, extra)
+        target = np.array((3.0, 0.0, 0.0) if moving else (0.0, 0.0, 0.0))
+        assert controller.set_reference(_at(target)) == 0
+        if moving:
+            state = _flown(controller, laden, state, share, extra, 1.0)
+        state = state.copy()
+        state[3:7] = _about(0, np.radians(degrees))
+        states, sources = [state], []
+        for _ in range(round(12.0 / PERIOD_S)):
+            _, speeds = controller.step(states[-1])
+            sources.append(controller.source())
+            states.append(laden(states[-1], speeds, share, extra))
+        states, sources = np.array(states), np.array(sources)
+
+        assert sources[0] == FALLBACK and not (sources == PLAN).any()
+        assert _changes(sources) == 1 and sources[-1] == SOLVER
+        assert _last_outside(_tilt(states), np.radians(5.0)) <= 3.5
+        assert _height_lost(states) < most, (degrees, moving)
+        # At 65 % the trim's 0.3 m on an axis does not take up all of the sag.
+        assert np.linalg.norm(states[-1, :3] - target) < 0.4
 
 
 def test_a_quadratic_program_at_its_iteration_limit_is_not_used(built) -> None:

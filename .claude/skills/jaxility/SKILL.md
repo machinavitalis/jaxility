@@ -130,8 +130,10 @@ writes four rotor speed commands [rad/s] on every call. The setpoint
 it brought within reach of the vehicle (`X500_CONTROLLER_*` limits in the
 header). The solver is not given a vehicle in an upset, tilted past 1.2 rad or
 rolling and pitching past 8 rad/s: the fallback law answers at once and hands
-back when the vehicle is level and slow again. A solve whose quadratic program
-stopped at its iteration limit is not used. The return
+back when the vehicle is level and slow again. While the solver flies, `step`
+learns the thrust the vehicle has for its weight (`X500_CONTROLLER_LIFT_*`),
+which the fallback law uses; it takes the vehicle to be in the air. A solve
+whose quadratic program stopped at its iteration limit is not used. The return
 is non-zero when there was no solve to use, and `x500_controller_source` then
 says whether the command is the last plan, the fallback law (level, brake,
 descend) or, with no usable state, the hover speed (KNOWN_GAPS "The `x500`

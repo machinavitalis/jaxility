@@ -406,11 +406,25 @@ not run on a board, driven a motor or flown.
   upsets tested (up to 8 rad/s about each axis and 3 m/s along each, and yaw to
   18 rad/s with up to 12 of roll and pitch); no test covers faster ones, nor an
   upset with the motors' lag, delay, sensor noise or gusts.
-- **Less thrust than nominal costs more.** The law has no integral action, so
-  with a heavier vehicle or weaker rotors it slows a fall less, and the solver
-  is given back a second after the vehicle is level and slow whether or not it
-  still falls. In simulation an upset from 150° lost 4 m with 75 % of the
-  thrust, 6 m with 70 % and 12 m with 65 %.
+- **Less thrust than nominal still costs height.** The law learns the thrust
+  for the weight and uses what there is, but rotors at 65 % of nominal lift only
+  1.1 times the weight: in simulation an upset from 150° lost 1.2 m at nominal,
+  2.7 m with 75 % of the thrust, 4.0 m with 70 % and 7.5 m with 65 %.
+- **The thrust estimate takes time and assumptions.** It is nominal until the
+  solver has flown for a second or two: a cold start straight into an upset on
+  65 % of the thrust lost 12 m. It takes the vehicle to be in the air (stepped
+  while standing on the ground, it learns from what is commanded there) and
+  `step` to be called every `X500_CONTROLLER_PERIOD_S`. It is one number for
+  four rotors, so one weak rotor is not what it describes. No test covers it
+  with motor lag, delay, sensor noise, gusts, or a load hung off the centre of
+  mass.
+- **The solver does not know the thrust.** Only the law without a solver uses
+  the estimate. Of 600 random states in simulation (tilted any way, up to 8
+  rad/s of roll and pitch, 3 of yaw and 2 m/s per axis), 16 on 65 % of the
+  thrust and 7 on 70 % are still falling after 8 s, and 71 and 15 lose over
+  10 m. Several of those still falling never trip the guard: the solver, on
+  nominal values, flies them throughout and the fall runs on. No test holds
+  these counts.
 - **The guard looks at tilt and roll and pitch rate only.** Not at yaw rate,
   speed or position: a vehicle level and not turning is given to the solver
   however fast it falls. Nothing detects the ground.
