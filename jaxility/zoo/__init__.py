@@ -3,10 +3,9 @@
 
 """Reference robot zoo: per-robot Jaxility deployment configurations.
 
-Mirrors Jaxterity's zoo (cartpole, so100) with two additional
-deployment configurations for robots Jaxility documents but Jaxterity
-has not yet promoted to its zoo (crazyflie, berkeley_humanoid_lite).
-Each entry pins:
+Deployment configurations for robots of Jaxterity's zoo (cartpole,
+so100, crazyflie, unitree_g1, x500) and one stub for a robot that zoo does
+not have (berkeley_humanoid_lite). Each entry pins:
 
 * a source factory — what the lowering pipeline consumes,
 * the canonical target the entry exercises,
@@ -15,12 +14,11 @@ Each entry pins:
 * a documented upstream status and the remaining work to land the
   real deployment.
 
-The mock pipeline runs end-to-end on every config in CI — this is the
-regression suite for the full contract surface (T-017
-acceptance criterion). Later work swaps the synthetic simulate
-for real Jaxonomy-driven dynamics, and promotes Crazyflie /
-Berkeley Humanoid Lite from stubs to real Robots once Jaxterity ships
-their zoo entries.
+The mock pipeline runs end-to-end on every config whose robot the
+installed jaxterity has — this is the regression suite for the full
+contract surface. Later work swaps the synthetic simulate for real
+Jaxonomy-driven dynamics, and promotes Berkeley Humanoid Lite from a stub
+to a real Robot once Jaxterity ships its zoo entry.
 """
 
 from __future__ import annotations
@@ -49,7 +47,7 @@ for :func:`jaxility.lowering.translate`. The factory is lazy because
 realising the dynamics for a real robot triggers Jaxterity loading
 which we keep off the import path.
 
-Stub zoo entries (Crazyflie, Berkeley Humanoid Lite) have ``None`` for
+The stub entry (Berkeley Humanoid Lite) has ``None`` for
 :attr:`ZooDeploymentConfig.jax_dynamics_factory`; the CLI surfaces
 that as a structured "stub upstream" error.
 """
@@ -82,10 +80,10 @@ class ZooDeploymentConfig:
     jax_dynamics_factory: DynamicsFactory | None = None
     """Dynamics hook: lazily extract a JAX dynamics function from the source.
 
-    ``None`` for stub entries (Crazyflie, Berkeley Humanoid Lite). Real
-    entries (Cartpole, SO-100) supply a factory that calls
-    :func:`jaxility.cli.dynamics_adapter.jax_dynamics_from_robot` against
-    the upstream Jaxterity Robot.
+    ``None`` for the stub entry (Berkeley Humanoid Lite) and for entries
+    that use :attr:`casadi_dynamics_factory`. The others supply a factory
+    returning closed-form dynamics parameterised by the upstream Jaxterity
+    Robot (ADR-016).
     """
 
     casadi_dynamics_factory: CasadiDynamicsFactory | None = None

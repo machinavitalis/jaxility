@@ -61,7 +61,8 @@ degradation during contact phases, and upstream coordination cost.
 **Workaround:** per-robot **closed-form** dynamics function. The zoo
 entries in `jaxility/zoo/` follow this contract: `cartpole` uses an
 analytical four-state model, `crazyflie` (T-110) a 13-state Newton-Euler
-floating-base model (both matching the MJX reference to ~ULP), and
+floating-base model (both matching the MJX reference to ~ULP), `x500` the
+same rigid body with its four rotor thrusts as controls, and
 `so100` (T-111) a Featherstone **Articulated Body Algorithm** — a
 manipulator needs `M(q)⁻¹`, which the coverage table has no solve for,
 and ABA computes `q̈` in O(n) using only spatial matmuls and scalar
@@ -376,6 +377,30 @@ schedule has length 1; the controller cannot plan a heel-strike or a
 toe-off. Multi-contact lands later.
 
 ---
+
+## The `x500` controller
+
+`jaxility build x500` generates a rotor speed controller from nominal values
+that are **not calibrated**. It has been exercised in simulation only: it has
+not run on a board, driven a motor or flown.
+
+- **The setpoint is not limited.** In simulation a large horizontal step costs
+  height on the way (0.7 m for a 10 m step, 1.7 m for 12 m, 4 m for 15 m,
+  which also passed the setpoint by 2 m), and from 17 m a solve failed. Hand
+  it setpoints near the vehicle.
+- **A failed solve gives no command.** `x500_controller_step` returns non-zero
+  and leaves the commands as they were; there is no fallback law.
+- **Near level only.** The quaternion error is penalised component by
+  component, and the solver takes one real-time iteration per call; a start
+  rolled 179° was not recovered.
+- **No integral action**, so wind leaves a steady offset: about 7 cm at 3 m/s
+  and 14 cm at 6 m/s in simulation.
+- **Not in the controller's model:** the motors' speed lag, rotor drag, wind,
+  the battery, idle speed, sensor noise and estimation delay.
+- **Its closed-loop numbers are one host's.** The solve time on a Pi 5 has not
+  been measured.
+- **jaxterity 1.4.0 does not have the robot.** The entry needs a newer one; its
+  tests skip without it, and the released-jaxterity CI does not run them.
 
 ## Build / deployment gaps
 

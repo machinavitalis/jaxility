@@ -10,6 +10,18 @@ live in commits, not here.
 
 ---
 
+## [Unreleased]
+
+### Zoo
+
+- **`jaxility build x500`: a quadrotor with its rotors as the controls.** The
+  solver commands four bounded rotor thrusts (TrackingMPC, `host` and `pi5`),
+  and the build writes `x500_controller.c`: state in, four rotor speed
+  commands out. Nominal values, not calibrated; exercised in simulation only.
+  Needs a jaxterity newer than 1.4.0, and says so when it is missing.
+
+---
+
 ## [1.2.0] - 2026-11-28
 
 The step-lane release: jaxonomy controllers with charts, bounded loops,

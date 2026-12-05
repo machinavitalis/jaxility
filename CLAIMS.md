@@ -216,6 +216,30 @@ so100 via a joint-space WBC (T-024), and crazyflie via a hover-regulating
 tracking MPC (T-110b; the quaternion is penalized in the tangent sense, valid
 near identity — large-attitude geodesic cost is a documented follow-on).
 
+**A quadrotor commanded at its rotors (`x500`).** Jaxterity's X500 (nominal
+values, not calibrated; newer than jaxterity 1.4.0) is a fourth closed-form
+entry: the Crazyflie entry's rigid-body equations behind the X500's rotor
+geometry, with the four rotor thrusts as the solver's controls, each bounded between zero and
+`k_f · max_speed²`. All of this is generated code exercised in simulation.
+
+- The lowered dynamics agree with Jaxterity's `thrust_dynamics` and drag-free
+  `rotor_dynamics` at hover and ten random states within `1e-9`, and the
+  thrusts of Jaxterity's allocation give back a hover, roll, pitch and yaw
+  demand — `test/unit/test_jaxterity_chain.py`.
+- The generated C controller (state in, four rotor speed commands out), run
+  against `rotor_dynamics` (rotor drag included; no motor lag, no noise) at
+  50 Hz: holds hover; recovers from 0.3 m and 10° off to within 5 cm in
+  1.5 s; a 1 m step in x and in z is within 5 % in 1.5 s with under 2 %
+  overshoot; demands no rotor set can meet end at 0 or the highest speed;
+  a state it cannot use, or a failed solve, gives no command —
+  `test/unit/test_x500_controller.py`.
+- `jaxility build x500 --target host --project DIR` carries the controller in
+  the project — `test/unit/test_cli_zoo_build.py`.
+- A `pi5` build's project compiles with the pinned toolchain in its image and
+  the controller answers there; the container is not a Cortex-A76 and nothing
+  has run on a board — `test/hil/test_x500_in_image.py` (skips without the
+  local image).
+
 ## What we generate
 
 - **acados OCP**. `jaxility.lowering.build_ocp(dynamics, spec)` takes

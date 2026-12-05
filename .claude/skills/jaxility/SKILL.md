@@ -59,7 +59,7 @@ When the user asks for help with Jaxility, route through this tree:
 
 3. **What controller?**
    - LQR (Cartpole-class) → `jaxility.templates.LQR`.
-   - Trajectory-tracking MPC (Crazyflie-class) →
+   - Trajectory-tracking MPC (quadrotors: zoo `crazyflie`, `x500`) →
      `jaxility.templates.TrackingMPC`.
    - Task-space WBC (manipulator-class) →
      `jaxility.templates.WBC`.
@@ -119,6 +119,16 @@ closed-loop HIL program `<model>_hil` (run it on the board, or in the
 toolchain image's container with a `ContainerRunner`). Exit codes: `2` bad name, `10` coverage, `20` toolchain (acados or
 the pinned compiler; the message names the variable or install step), `50`
 target.
+
+The `x500` entry (a 2 kg quadrotor; nominal values, not calibrated; needs a
+jaxterity newer than 1.4.0) has the four rotor thrusts as the solver's
+controls, each bounded. Its build also writes `x500_controller.c` and `.h`
+beside the solver, which `--project` compiles into the solver library:
+`x500_controller_step(c, state, speeds)` takes the 13-element state and
+writes four rotor speed commands [rad/s], or returns non-zero and leaves them
+untouched when the state cannot be used or the solve fails. Keep its setpoint
+near the vehicle: nothing limits it (KNOWN_GAPS "The `x500` controller").
+Generated code, exercised in simulation only.
 
 The Python API mirror:
 

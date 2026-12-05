@@ -157,9 +157,10 @@ Its scope includes:
     pipeline.
 - **acados problem template library**
   - Pre-built problem templates for common robot classes: LQR
-    stabilizer (Cartpole-class), trajectory-tracking MPC (Crazyflie-
-    class), task-space WBC (manipulator-class), centroidal MPC
-    (humanoid-class).
+    stabilizer (Cartpole-class), trajectory-tracking MPC (quadrotors:
+    the zoo's `crazyflie` with a body wrench as control, its `x500`
+    with the four rotor thrusts), task-space WBC (manipulator-class),
+    centroidal MPC (humanoid-class).
   - Templates parametrize over the calibrated robot, the horizon,
     the sample rate, and the cost weights. Users supply the
     `CalibratedRobot` and the template fills in the rest.
