@@ -534,4 +534,4 @@ piecewise replacement gives up the property.
 - `CLAIMS.md` — what Jaxility actually does, measured.
 - `KNOWN_GAPS.md` — what it does not do.
 - `examples/` — a few end-to-end examples; not every zoo robot has one.
-- `docs/targets/<target>/` — per-target details, quirks, performance.
+- `jaxility/targets/` — the `Target` profiles: cores, flags, pinned toolchain.
