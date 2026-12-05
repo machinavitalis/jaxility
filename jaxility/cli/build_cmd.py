@@ -63,6 +63,7 @@ def run_build(
         canonical_template,
         source_handle,
         template_spec,
+        write_entry_sources,
         zoo_dynamics,
         zoo_source,
     )
@@ -101,13 +102,14 @@ def run_build(
         )
         return 1
 
-    handle, warning = source_handle(entry)
-    if warning is not None:
-        _emit({"warning": warning})
     # Generator-sourced entries hand back a CasadiFunction; the others have
     # their JAX dynamics translated.
     try:
         dynamics = zoo_dynamics(entry)
+    except TargetError as exc:
+        # What the entry needs is not installed: its own sentence says what.
+        _emit({"ok": False, "reason": str(exc), "error": "TargetError"})
+        return 1
     except Exception as exc:  # noqa: BLE001 - reported, never an uncaught crash
         what = (
             "generate dynamics"
@@ -116,6 +118,9 @@ def run_build(
         )
         _emit({"ok": False, "reason": f"failed to {what}: {exc!r}"})
         return 1
+    handle, warning = source_handle(entry)
+    if warning is not None:
+        _emit({"warning": warning})
     try:
         spec = template_spec(entry, dynamics, template)
     except Exception as exc:  # noqa: BLE001 - reported, never an uncaught crash
@@ -147,6 +152,7 @@ def run_build(
             source=zoo_source(entry),
             source_model=zoo_name,
         )
+        write_entry_sources(entry, spec, bundle)
     except ToolchainError as exc:
         _emit({"ok": False, "reason": str(exc), "error": "ToolchainError"})
         return 20

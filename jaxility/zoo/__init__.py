@@ -130,6 +130,7 @@ def _load_configs() -> dict[str, ZooDeploymentConfig]:
     from .crazyflie import config as crazyflie_config
     from .so100 import config as so100_config
     from .unitree_g1 import config as unitree_g1_config
+    from .x500 import config as x500_config
 
     entries = (
         cartpole_config(),
@@ -137,6 +138,7 @@ def _load_configs() -> dict[str, ZooDeploymentConfig]:
         crazyflie_config(),
         berkeley_config(),
         unitree_g1_config(),
+        x500_config(),
     )
     return {entry.name: entry for entry in entries}
 

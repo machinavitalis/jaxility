@@ -467,6 +467,143 @@ def test_crazyflie_closed_form_lowers_to_casadi() -> None:
 # independent recursive algorithm and MuJoCo's internal cinert CRB diverge by
 # ~1e-6 on this featherweight arm — a representational floor, not a bug
 # (ADR-016). 1e-4 is a comfortable, honest bound; measured ~1e-5.
+# X500 (zoo entry): rotor thrusts as the controls
+# ---------------------------------------------------------------------------
+
+
+def _has_x500() -> bool:
+    try:
+        from jaxterity.zoo import x500
+    except Exception:
+        return False
+    return hasattr(x500, "rotor_dynamics")
+
+
+_needs_x500 = pytest.mark.skipif(
+    not _has_x500(),
+    reason="installed jaxterity predates the X500 zoo entry (no zoo.x500)",
+)
+
+# Largest absolute difference allowed between the lowered X500 dynamics and
+# Jaxterity's, in SI units: float64 round-off.
+X500_DYNAMICS_ATOL = 1e-9
+
+
+def _x500_lowered():
+    import numpy as np
+
+    from jaxility.api import zoo_dynamics
+    from jaxility.zoo import load
+
+    fn = zoo_dynamics(load("x500")).fn
+    return lambda x, u: np.asarray(fn(x, u)).reshape(13)
+
+
+def _x500_states(count: int):
+    """Hover with hover thrusts, then ``count`` random states and thrusts."""
+    import numpy as np
+    from jaxterity.zoo import x500
+
+    hover = np.zeros(13)
+    hover[3] = 1.0
+    yield hover, np.full(4, x500.hover_thrust() / 4.0)
+    rng = np.random.default_rng(3)
+    for _ in range(count):
+        state = rng.normal(size=13)
+        state[3:7] /= np.linalg.norm(state[3:7])
+        yield state, rng.uniform(0.0, x500.K_F * x500.MAX_SPEED**2, size=4)
+
+
+@_needs_x500
+@pytest.mark.unit
+def test_x500_constants_are_jaxterity_s() -> None:
+    """The entry writes the nominal numbers out (the registry must load without
+    an X500); they are Jaxterity's, and the solver's bounds follow from them."""
+    from jaxterity.zoo import x500
+
+    from jaxility.zoo import load
+    from jaxility.zoo import x500 as entry
+
+    assert entry._MASS == x500.MASS
+    assert entry._K_F == x500.K_F
+    assert entry._MAX_SPEED == x500.MAX_SPEED
+    assert entry._GRAVITY == float(x500.load().gravity)
+    options = load("x500").template_options
+    assert options["input_bounds"] == ((0.0,) * 4, (x500.K_F * x500.MAX_SPEED**2,) * 4)
+    assert options["input_reference"] == pytest.approx([x500.hover_thrust() / 4.0] * 4)
+
+
+@_needs_x500
+@pytest.mark.unit
+def test_x500_lowered_dynamics_match_jaxterity() -> None:
+    """At hover and ten random states the CasADi function agrees with
+    ``thrust_dynamics`` driven by the wrench of the rotors at the speeds that
+    give those thrusts, and with ``rotor_dynamics`` without drag."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jaxterity.actuators import rotor_wrench
+    from jaxterity.zoo import x500
+
+    jax.config.update("jax_enable_x64", True)
+    lowered = _x500_lowered()
+    by_wrench = x500.thrust_dynamics()
+    by_speed = x500.rotor_dynamics(drag_coefficient=0.0)
+    rotors = x500.rotors()
+    for state, thrusts in _x500_states(10):
+        speeds = jnp.sqrt(jnp.asarray(thrusts) / x500.K_F)
+        force_moment = rotor_wrench(rotors, speeds)
+        wrench = jnp.concatenate([force_moment[2:3], force_moment[3:]])
+        got = lowered(state, thrusts)
+        for reference in (
+            by_wrench(jnp.asarray(state), wrench),
+            by_speed(jnp.asarray(state), speeds),
+        ):
+            np.testing.assert_allclose(
+                got, np.asarray(reference), rtol=0.0, atol=X500_DYNAMICS_ATOL
+            )
+
+
+@_needs_x500
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "moment,raised",
+    [
+        ((0.0, 0.0, 0.0), ()),
+        ((0.3, 0.0, 0.0), (1, 2)),  # roll: the left rotors
+        ((0.0, 0.3, 0.0), (1, 3)),  # pitch nose down: the rear rotors
+        ((0.0, 0.0, 0.1), (2, 3)),  # yaw: the clockwise rotors
+    ],
+    ids=["hover", "roll", "pitch", "yaw"],
+)
+def test_x500_mapping_is_jaxterity_s_allocation(moment, raised) -> None:
+    """The thrusts of Jaxterity's allocation for a demand give that demand back
+    through the lowered dynamics, and the expected rotors carry it."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jaxterity.flight.laws import allocate_yaw_last
+    from jaxterity.zoo import x500
+
+    jax.config.update("jax_enable_x64", True)
+    allocation, kept = allocate_yaw_last(
+        x500.rotors(), x500.hover_thrust(), jnp.asarray(moment)
+    )
+    assert float(kept) == 1.0 and not bool(allocation.saturated)
+    thrusts = x500.K_F * np.asarray(allocation.speeds) ** 2
+
+    hover = np.zeros(13)
+    hover[3] = 1.0
+    rate_dot = _x500_lowered()(hover, thrusts)[7:]
+    np.testing.assert_allclose(rate_dot[:3], 0.0, rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(
+        rate_dot[3:] * np.asarray(x500.INERTIA), moment, rtol=0.0, atol=1e-9
+    )
+    even = x500.hover_thrust() / 4.0
+    above = tuple(i for i in range(4) if thrusts[i] > even + 1e-9)
+    assert above == raised
+
+
 # ---------------------------------------------------------------------------
 
 SO100_MANIPULATOR_RTOL = 1e-4

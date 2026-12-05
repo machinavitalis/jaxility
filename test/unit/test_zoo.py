@@ -11,6 +11,7 @@ exposed, and each entry's README is present.
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
@@ -31,8 +32,20 @@ EXPECTED_ENTRIES = (
     "crazyflie",
     "so100",
     "unitree_g1",
+    "x500",
 )
 """The zoo entries; alphabetical."""
+
+# The X500 is newer than jaxterity 1.4.0.
+_HAS_X500 = find_spec("jaxterity") is not None and bool(find_spec("jaxterity.zoo.x500"))
+
+
+def _need_upstream(name: str) -> None:
+    """Skip when the installed jaxterity cannot supply ``name``'s robot."""
+    if load(name).upstream_status == "real-robot":
+        pytest.importorskip("jaxterity")
+    if name == "x500":
+        pytest.importorskip("jaxterity.zoo.x500")
 
 
 @pytest.fixture(scope="module")
@@ -49,7 +62,7 @@ def configs() -> dict[str, ZooDeploymentConfig]:
 def test_zoo_registers_expected_entries(
     configs: dict[str, ZooDeploymentConfig],
 ) -> None:
-    """The zoo ships exactly the four documented entries."""
+    """The zoo ships exactly the documented entries."""
     assert sorted(configs) == list(EXPECTED_ENTRIES)
     assert sorted(available()) == list(EXPECTED_ENTRIES)
 
@@ -73,14 +86,14 @@ def test_load_raises_on_unknown_entry() -> None:
 def test_real_and_stub_status_distinction(
     configs: dict[str, ZooDeploymentConfig],
 ) -> None:
-    """Cartpole + SO-100 + Crazyflie are real robots; only the humanoid is a stub."""
+    """Only the Berkeley humanoid is a stub; the others are real robots."""
     real = {name for name, c in configs.items() if c.upstream_status == "real-robot"}
     stub = {
         name
         for name, c in configs.items()
         if c.upstream_status == "stub-pending-jaxterity"
     }
-    assert real == {"cartpole", "so100", "crazyflie", "unitree_g1"}
+    assert real == {"cartpole", "so100", "crazyflie", "unitree_g1", "x500"}
     assert stub == {"berkeley_humanoid_lite"}
 
 
@@ -93,8 +106,7 @@ def test_real_and_stub_status_distinction(
 @pytest.mark.parametrize("name", EXPECTED_ENTRIES)
 def test_entry_mock_builds_passes_equivalence(name: str) -> None:
     """Each zoo entry mock-builds end-to-end and its equivalence check passes."""
-    if load(name).upstream_status == "real-robot":
-        pytest.importorskip("jaxterity")
+    _need_upstream(name)
 
     entry = load(name)
     bundle = mock_build(entry)
@@ -113,8 +125,7 @@ def test_entry_mock_builds_passes_equivalence(name: str) -> None:
 @pytest.mark.parametrize("name", EXPECTED_ENTRIES)
 def test_entry_manifest_verifies(name: str) -> None:
     """Each zoo entry's manifest verifies under the OSS signer."""
-    if load(name).upstream_status == "real-robot":
-        pytest.importorskip("jaxterity")
+    _need_upstream(name)
 
     bundle = mock_build(load(name))
     report = verify_manifest(bundle.manifest)
@@ -125,8 +136,7 @@ def test_entry_manifest_verifies(name: str) -> None:
 @pytest.mark.parametrize("name", EXPECTED_ENTRIES)
 def test_entry_propagates_target_profile_hash(name: str) -> None:
     """N8: ``bundle.manifest.target_profile_hash == config.target.hash``."""
-    if load(name).upstream_status == "real-robot":
-        pytest.importorskip("jaxterity")
+    _need_upstream(name)
 
     entry = load(name)
     bundle = mock_build(entry)
@@ -142,7 +152,9 @@ def test_every_zoo_entry_has_a_distinct_artifact_hash(
     pytest.importorskip("jaxterity")
 
     hashes = {
-        name: mock_build(entry).artifact.content_hash for name, entry in configs.items()
+        name: mock_build(entry).artifact.content_hash
+        for name, entry in configs.items()
+        if name != "x500" or _HAS_X500
     }
     assert len(set(hashes.values())) == len(hashes)
 
@@ -191,6 +203,14 @@ def test_crazyflie_targets_mock_cortex_m(
     assert configs["crazyflie"].target.family == "mock-cortex-m"
     assert configs["crazyflie"].template == "TrackingMPC"
     assert configs["crazyflie"].dtype == "float32"
+
+
+@pytest.mark.unit
+def test_x500_targets_mock_cortex_a(configs: dict[str, ZooDeploymentConfig]) -> None:
+    assert configs["x500"].target.family == "mock-cortex-a"
+    assert configs["x500"].template == "TrackingMPC"
+    assert configs["x500"].dtype == "float64"
+    assert "not calibrated" in configs["x500"].description
 
 
 @pytest.mark.unit

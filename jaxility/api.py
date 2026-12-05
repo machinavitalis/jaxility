@@ -250,7 +250,7 @@ def build(
         work_dir = (
             Path("~/.cache/jaxility/builds").expanduser() / entry.name / (resolved.name)
         )
-    return build_spec(
+    bundle = build_spec(
         dynamics,
         spec,
         target=resolved,
@@ -260,6 +260,23 @@ def build(
         source=zoo_source(entry),
         source_model=entry.name,
     )
+    write_entry_sources(entry, spec, bundle)
+    return bundle
+
+
+def write_entry_sources(entry: Any, spec: Any, bundle: BuildBundle) -> None:
+    """Write the C that zoo ``entry`` adds beside the solver's generated code.
+
+    An entry that has any (the ``x500``'s rotor speed controller) provides
+    ``controller_sources(spec)``; the project export picks the files up.
+    """
+    emit = getattr(entry, "controller_sources", None)
+    if emit is None:
+        return
+    from .project import _generated_dir
+
+    for name, text in emit(spec).items():
+        (_generated_dir(bundle) / name).write_text(text)
 
 
 def zoo_source(entry: Any) -> Callable[[Any, Any], Any] | None:

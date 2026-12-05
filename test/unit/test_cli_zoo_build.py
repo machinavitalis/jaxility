@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
+from importlib.util import find_spec
 from pathlib import Path
 
 import jax
@@ -26,6 +28,12 @@ def _tera_available() -> bool:
 
 
 _TERA = _tera_available()
+
+# The X500 is newer than jaxterity 1.4.0.
+_needs_x500 = pytest.mark.skipif(
+    find_spec("jaxterity") is None or find_spec("jaxterity.zoo.x500") is None,
+    reason="installed jaxterity predates the X500 zoo entry (no zoo.x500)",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +262,14 @@ def test_cli_build_manipulator_and_flyer_succeed_end_to_end(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name,nx,nu", [("so100", 12, 6), ("crazyflie", 13, 4)])
+@pytest.mark.parametrize(
+    "name,nx,nu",
+    [
+        ("so100", 12, 6),
+        ("crazyflie", 13, 4),
+        pytest.param("x500", 13, 4, marks=_needs_x500),
+    ],
+)
 def test_zoo_ocp_template_builds(name: str, nx: int, nu: int) -> None:
     """The OCP template constructs a valid acados OCP with the right dims —
     always-runnable evidence (no solver / libacados) that the template is wired."""
@@ -276,6 +291,62 @@ def test_zoo_ocp_template_builds(name: str, nx: int, nu: int) -> None:
     ocp = build_ocp(dynamics, _select_template_spec(entry, dynamics))
     assert ocp.model.x.rows() == nx
     assert ocp.model.u.rows() == nu
+
+
+@_needs_x500
+@pytest.mark.unit
+@pytest.mark.skipif(not _TERA, reason="t_renderer required for host build")
+def test_cli_build_x500_host_project_carries_the_controller(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The build's project holds the rotor speed controller beside the solver,
+    compiled into its library and listed in its lock."""
+    project = tmp_path / "project"
+    exit_code = cli_main(
+        ["build", "x500", "--target", "host", "--work-dir", str(tmp_path / "build")]
+        + ["--project", str(project)]
+    )
+    out = capsys.readouterr().out
+
+    assert exit_code == 0, out
+    report = json.loads(out.splitlines()[-1])
+    assert report["ok"] is True
+    assert report["validation_passed"] is True
+    files = dict(json.loads((project / "jaxility.lock.json").read_text())["files"])
+    assert {"src/x500_controller.c", "src/x500_controller.h"} <= set(files)
+    assert "src/x500_controller.c" in (project / "Makefile").read_text()
+
+
+@pytest.mark.unit
+def test_cli_build_x500_without_the_robot_says_which_jaxterity(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Against a jaxterity with no X500: one report, one sentence, no traceback."""
+    pytest.importorskip("jaxterity")
+    from jaxility.api import build
+    from jaxility.errors import TargetError
+
+    real = importlib.util.find_spec
+
+    def without_x500(name: str, *args: object) -> object:
+        return None if name == "jaxterity.zoo.x500" else real(name, *args)
+
+    monkeypatch.setattr(importlib.util, "find_spec", without_x500)
+
+    exit_code = cli_main(["build", "x500", "--target", "host"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 1
+    report = json.loads(captured.out)  # one object: no warning line before it
+    assert report["ok"] is False
+    # The sentence itself, not wrapped in a "failed to ..." around an exception.
+    assert report["reason"].startswith(
+        "the x500 entry needs a jaxterity newer than 1.4.0"
+    )
+    assert report["error"] == "TargetError"
+    assert "Traceback" not in captured.out + captured.err
+    with pytest.raises(TargetError, match="newer than 1.4.0"):
+        build("x500", target="host")
 
 
 @pytest.mark.unit
