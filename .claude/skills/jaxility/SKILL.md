@@ -125,10 +125,14 @@ jaxterity newer than 1.4.0) has the four rotor thrusts as the solver's
 controls, each bounded. Its build also writes `x500_controller.c` and `.h`
 beside the solver, which `--project` compiles into the solver library:
 `x500_controller_step(c, state, speeds)` takes the 13-element state and
-writes four rotor speed commands [rad/s], or returns non-zero and leaves them
-untouched when the state cannot be used or the solve fails. Keep its setpoint
-near the vehicle: nothing limits it (KNOWN_GAPS "The `x500` controller").
-Generated code, exercised in simulation only.
+writes four rotor speed commands [rad/s] on every call. The setpoint
+(`x500_controller_set_reference`) may be any distance away: the solver tracks
+it brought within reach of the vehicle (`X500_CONTROLLER_*` limits in the
+header). The return is non-zero when there was no solve, and
+`x500_controller_source` then says whether the command is the last plan, the
+fallback law (level, brake, descend) or, with no usable state, the hover speed
+(KNOWN_GAPS "The `x500` controller"). Generated code, exercised in simulation
+only.
 
 The Python API mirror:
 
@@ -525,7 +529,7 @@ piecewise replacement gives up the property.
 - `AGENTS/PATTERNS.md` — coding conventions.
 - `AGENTS/DECISIONS.md` — ADRs.
 - `AGENTS/TOOLCHAINS.md` — toolchain version pinning policy.
-- `docs/CLAIMS.md` — what Jaxility actually does, measured.
-- `docs/KNOWN_GAPS.md` — what it does not do.
-- `examples/` — end-to-end examples, one per zoo robot.
+- `CLAIMS.md` — what Jaxility actually does, measured.
+- `KNOWN_GAPS.md` — what it does not do.
+- `examples/` — a few end-to-end examples; not every zoo robot has one.
 - `docs/targets/<target>/` — per-target details, quirks, performance.

@@ -219,8 +219,9 @@ near identity — large-attitude geodesic cost is a documented follow-on).
 **A quadrotor commanded at its rotors (`x500`).** Jaxterity's X500 (nominal
 values, not calibrated; newer than jaxterity 1.4.0) is a fourth closed-form
 entry: the Crazyflie entry's rigid-body equations behind the X500's rotor
-geometry, with the four rotor thrusts as the solver's controls, each bounded between zero and
-`k_f · max_speed²`. All of this is generated code exercised in simulation.
+geometry, with the four rotor thrusts as the solver's controls, each bounded
+between zero and `k_f · max_speed²`. All of this is generated code exercised
+in simulation.
 
 - The lowered dynamics agree with Jaxterity's `thrust_dynamics` and drag-free
   `rotor_dynamics` at hover and ten random states within `1e-9`, and the
@@ -230,8 +231,17 @@ geometry, with the four rotor thrusts as the solver's controls, each bounded bet
   against `rotor_dynamics` (rotor drag included; no motor lag, no noise) at
   50 Hz: holds hover; recovers from 0.3 m and 10° off to within 5 cm in
   1.5 s; a 1 m step in x and in z is within 5 % in 1.5 s with under 2 %
-  overshoot; demands no rotor set can meet end at 0 or the highest speed;
-  a state it cannot use, or a failed solve, gives no command —
+  overshoot; a demand no rotor set can meet reaches 0 or the highest speed
+  and passes neither — `test/unit/test_x500_controller.py`.
+- It takes a setpoint at any distance: the tracked reference is brought within
+  reach of the state by named limits (1 m of position, and limits on
+  velocity, tilt, heading and body rate). Steps of 10, 20 and 50 m ahead and
+  10 m up and down arrive with no failed solve, height lost and overshoot
+  under 2 cm, tilt under 35° — `test/unit/test_x500_controller.py`.
+- It writes a command on every call. With no solve, the status says so and the
+  command is the last plan for 10 calls, then a law that needs no solver and
+  that, in simulation, levels the vehicle, brakes and descends at 0.7 m/s;
+  the solver's command returns with the first solve that succeeds —
   `test/unit/test_x500_controller.py`.
 - `jaxility build x500 --target host --project DIR` carries the controller in
   the project — `test/unit/test_cli_zoo_build.py`.

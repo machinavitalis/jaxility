@@ -17,8 +17,10 @@ live in commits, not here.
 - **`jaxility build x500`: a quadrotor with its rotors as the controls.** The
   solver commands four bounded rotor thrusts (TrackingMPC, `host` and `pi5`),
   and the build writes `x500_controller.c`: state in, four rotor speed
-  commands out. Nominal values, not calibrated; exercised in simulation only.
-  Needs a jaxterity newer than 1.4.0, and says so when it is missing.
+  commands out on every call. Any setpoint is tracked within named limits
+  (`X500_CONTROLLER_*`), and a failed solve is answered from the last plan,
+  then by a law with no solver (`x500_controller_source`). Nominal values, not
+  calibrated; exercised in simulation only. Needs a jaxterity newer than 1.4.0.
 
 ---
 

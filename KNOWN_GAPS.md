@@ -384,15 +384,28 @@ toe-off. Multi-contact lands later.
 that are **not calibrated**. It has been exercised in simulation only: it has
 not run on a board, driven a motor or flown.
 
-- **The setpoint is not limited.** In simulation a large horizontal step costs
-  height on the way (0.7 m for a 10 m step, 1.7 m for 12 m, 4 m for 15 m,
-  which also passed the setpoint by 2 m), and from 17 m a solve failed. Hand
-  it setpoints near the vehicle.
-- **A failed solve gives no command.** `x500_controller_step` returns non-zero
-  and leaves the commands as they were; there is no fallback law.
+- **The limits are on what is tracked, not on the vehicle.** The setpoint is
+  brought within reach of the present state; nothing constrains the state, so
+  a push or a bad start is not bounded in tilt or speed. The horizontal and
+  vertical parts are limited separately, so a slanted move is not a straight
+  line. The defaults were chosen in simulation on nominal values.
+- **The plan after a failed solve is not fed back.** For up to 10 calls (0.2 s
+  at 50 Hz) it is played as solved, on the assumption that `step` is called
+  every `X500_CONTROLLER_PERIOD_S`.
+- **What the fallback does not do.** It holds neither position nor heading,
+  has no integral action (wind carries it; rotor drag at 10 m/s added 3° to
+  its braking tilt), and does not limit the height it loses while righting. It
+  knows no ground: it keeps descending and never stops the motors. It trusts
+  the state; with an unusable one and no plan left, `step` commands the hover
+  speed on all four rotors, which steers nothing.
+- **Not every failure is reported.** acados returns success for a quadratic
+  program that stops at its iteration limit, and that answer is used. Nothing
+  switches to the fallback on the vehicle's attitude or position.
 - **Near level only.** The quaternion error is penalised component by
-  component, and the solver takes one real-time iteration per call; a start
-  rolled 179° was not recovered.
+  component, and the solver takes one real-time iteration per call. In
+  simulation a start rolled 150° lost 64 m of height before it was level, and
+  ones rolled 160° and more were not recovered, while each solve reported
+  success.
 - **No integral action**, so wind leaves a steady offset: about 7 cm at 3 m/s
   and 14 cm at 6 m/s in simulation.
 - **Not in the controller's model:** the motors' speed lag, rotor drag, wind,
