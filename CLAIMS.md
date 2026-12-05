@@ -238,14 +238,20 @@ in simulation.
   velocity, tilt, heading and body rate). Steps of 10, 20 and 50 m ahead and
   10 m up and down arrive with no failed solve, height lost and overshoot
   under 2 cm, tilt under 35° — `test/unit/test_x500_controller.py`.
-- It does not run the solver on a vehicle tilted past 1.2 rad, until the tilt
-  is back under 0.6 rad, and no call of a tilt trip is answered from the last
-  plan: the law that needs no solver answers. In simulation, from rest rolled or
-  pitched 90° to 180° it is within 5° of level from 2 s on with under 2 m of
-  height lost, changing path once. A tumbling start from inverted is level from
-  2 s on with under 3 m lost, and one upright and spinning at 15 rad/s from
-  3.5 s on with under 5 m, changing path twice. Hover, the steps and the wind
-  cases never leave the solver — `test/unit/test_x500_controller.py`.
+- It does not run the solver on a vehicle in an upset (tilted past 1.2 rad, or
+  rolling and pitching past 8 rad/s), and no call of an upset is answered from
+  the last plan: the law that needs no solver answers, and gives the solver
+  back once level, turning slowly and no longer falling fast, or a second
+  after the first two. In simulation, from rest rolled or pitched 90° to 180°
+  it is within 5° of level from 2 s on with under 2 m of height lost, changing
+  path once. Hover, the steps and the wind cases never leave the solver —
+  `test/unit/test_x500_controller.py`.
+- In simulation, of 200 random tumbles (up to 8 rad/s about each body axis and
+  3 m/s along each world axis) the worst loses under 7 m of height and nine in
+  ten under 3.3 m, all level from 4.5 s on; spins of 15, 18 and 21 rad/s in
+  roll, pitch or both lose under 2.5 m and are level from 3 s on; upsets yawing
+  at 8, 12 and 18 rad/s with up to 12 rad/s of roll and pitch and 80° of tilt
+  lose under 4.5 m — `test/unit/test_x500_controller.py`.
 - A solve whose quadratic program stopped at its iteration limit (which acados
   reports as a success), or whose answer is not a number, is not used —
   `test/unit/test_x500_controller.py`.
@@ -253,7 +259,7 @@ in simulation.
   offset: within 2 cm from 6, 6 and 9 s on in simulation —
   `test/unit/test_x500_controller.py`.
 - It writes a command on every call. With no solve, the status says so and the
-  command is the last plan for 10 calls (none on a tilt trip, above), then a law
+  command is the last plan for 10 calls (none in an upset, above), then a law
   that needs no solver and that, in simulation, levels the vehicle, brakes and
   descends at 0.7 m/s; the solver's command returns with the first solve that
   succeeds — `test/unit/test_x500_controller.py`.

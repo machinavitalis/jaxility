@@ -83,38 +83,84 @@ while moving.
 
 ### What is not trusted
 
-- **A vehicle tilted too far.** Past `X500_CONTROLLER_GUARD_TILT_RAD` (the
-  body's z axis that far from the world's up, at any heading) the solver is not
-  run; it is run again once the tilt is under
-  `X500_CONTROLLER_RESUME_TILT_RAD`. The return is -1, and here the last plan
-  is dropped: the fallback law answers from the first such call.
+- **A vehicle in an upset.** The solver is not run on a vehicle tilted past
+  `X500_CONTROLLER_GUARD_TILT_RAD` (the body's z axis that far from the world's
+  up, at any heading), or rolling and pitching faster than
+  `X500_CONTROLLER_GUARD_RATE_RAD_S` (the two rates together; yaw is not
+  counted). The return is -1, and the last plan is dropped: the fallback law
+  answers from the first such call.
 - **A quadratic program stopped at its iteration limit.** acados calls the
   solve a success; the program's own status says otherwise. The return is 2.
 - **An answer that is not a number.** The return is -1.
 
-The last two are answered like any failed solve, from the last plan first. A
-tilt trip is not, because the plan was solved for an attitude the vehicle no
-longer has: for upsets in flight to 100° to 180° in simulation, playing it for
-its 0.2 s lost 3 to 17 m of height, and going to the law at once 0.5 to 1.6 m.
-Not every start gains: spinning at 15 or 18 rad/s the plan carried the turn
-through and lost about 1.5 m, against up to 5 m; at 21 rad/s it lost 14 m and
-more, against under 5 m.
+The last two are answered like any failed solve, from the last plan first. An
+upset is not, because the plan was solved for a motion the vehicle no longer
+has.
 
-| Name                               | Default |                               |
-|------------------------------------|---------|-------------------------------|
-| `X500_CONTROLLER_GUARD_TILT_RAD`   | 1.2 rad | past it, no solve             |
-| `X500_CONTROLLER_RESUME_TILT_RAD`  | 0.6 rad | under it, the solver again    |
+The solver is run again once the tilt is under
+`X500_CONTROLLER_RESUME_TILT_RAD` and the roll and pitch rates under
+`X500_CONTROLLER_RESUME_RATE_RAD_S`, and then as soon as the vehicle sinks no
+more than `X500_CONTROLLER_RESUME_SINK_M_S` faster than
+`X500_CONTROLLER_DESCENT_M_S`, or after `X500_CONTROLLER_RESUME_WAIT_S` of such
+calls, for a fall the law cannot slow.
 
-Where the two come from, in simulation with the guard switched off (a value
-above π): from rest the solver righted the vehicle from tilts up to 140° within
+| Name                                 | Default   |                                  |
+|--------------------------------------|-----------|----------------------------------|
+| `X500_CONTROLLER_GUARD_TILT_RAD`     | 1.2 rad   | tilted past it, no solve         |
+| `X500_CONTROLLER_GUARD_RATE_RAD_S`   | 8.0 rad/s | rolling and pitching past it too |
+| `X500_CONTROLLER_RESUME_TILT_RAD`    | 0.6 rad   | to be given back: under this     |
+| `X500_CONTROLLER_RESUME_RATE_RAD_S`  | 2.0 rad/s | and under this                   |
+| `X500_CONTROLLER_RESUME_SINK_M_S`    | 1.3 m/s   | and sinking at most this faster than the descent |
+| `X500_CONTROLLER_RESUME_WAIT_S`      | 1.0 s     | or this long after the first two |
+
+### How an upset is recovered
+
+By the fallback law, in stages: stop the turn and level, slow the fall, and
+then hand back to the solver, which returns to the setpoint. Besides levelling,
+braking and descending, the law:
+
+- pushes up with as much as 1.5 times the weight to slow a fall (at most 3.6 of
+  the four rotors' thrust, so that some is left to turn with);
+- past 90°, with the vehicle rolling or pitching away from level faster than
+  8 rad/s and yawing under 4 rad/s, goes on round instead of back;
+- leads the roll and pitch moments against the yaw rate: without that, a fast
+  yaw leaves them behind the turn they ask for.
+
+### Where the numbers come from
+
+All in simulation, on nominal values, one call every 20 ms.
+
+**Tilt.** With the guard switched off (a tilt above π and a rate no vehicle
+reaches), the solver righted the vehicle from rest at tilts up to 140° within
 1.3 m of height, and from 145° and more not from every direction, each solve
 reporting success. With body rates up to 3 rad/s and speeds up to 2 m/s it lost
 at most 2.9 m from tilts up to 120°. The guard, 1.2 rad (69°), is about half
-those and about twice the 35° that the largest steps in wind reach. It also
-bounds what a tumble costs: of 200 random ones (up to 8 rad/s on each axis,
-3 m/s) all were righted, the worst 10 m down, against 17 to 19 m with the guard
-at 1.35 to 1.75 rad. The lower tilt is above the 25° the fallback stays within
-when braking, so the solver gets the vehicle back as soon as it is righted.
+those and about twice the 35° that the largest steps in wind reach. The lower
+tilt is above the 25° the fallback stays within when braking.
+
+**Rate.** The largest steps in wind reach 3.7 rad/s of roll and pitch; the
+guard is at about twice that. A state thrown sideways at 10 m/s reaches
+7.4 rad/s and 76° of tilt: an upset by its tilt.
+
+**What each part is worth**, on 200 random tumbles (any attitude, up to 8 rad/s
+about each body axis, 3 m/s along each world axis), height lost:
+
+| The controller                            | nine in ten under | worst |
+|-------------------------------------------|-------------------|-------|
+| as built                                  | 2.9 m             | 6.1 m |
+| without the rate guard                    | 3.2 m             | 6.1 m |
+| with the rate guard at 6, at 10 rad/s     | 2.8 m, 3.1 m      | 6.1 m |
+| given back without waiting for the fall   | 3.0 m             | 8.6 m |
+| collective at most three rotors' thrust   | 4.3 m             | 8.2 m |
+| never going on round                      | 2.9 m             | 7.3 m |
+| without the lead against yaw              | 3.4 m             | 6.6 m |
+
+The last two matter more elsewhere. Spinning at 15 to 21 rad/s from upright
+the worst loses 1.9 m, and 3.9 m if the law never goes on round. Yawing at 8 to
+18 rad/s with up to 12 rad/s of roll and pitch and 80° of tilt the worst loses
+3.6 m; without the lead some are never levelled and lose over 50 m. A tilt guard anywhere from
+1.0 to 1.75 rad leaves the worst tumble as it is and moves the nine in ten by
+0.1 m.
 
 ### When there is no solve
 
@@ -126,7 +172,7 @@ call's solve; otherwise -1 or the acados status as above, and
 |------------|--------------------------------------------------|---------|
 | `SOLVER`   | the solve succeeded                              | its first thrusts |
 | `PLAN`     | the first `PLAN_CALLS` calls with none, in a row | the last solved plan, advanced by `PERIOD_S` per call |
-| `FALLBACK` | after that, with no plan yet, or past the tilt guard | level out, brake, descend |
+| `FALLBACK` | after that, with no plan yet, or in an upset     | level out, brake, descend |
 | `BLIND`    | no usable state and no plan left                 | hover speed on all four |
 
 This is the usual real-time iteration practice: the last plan is the best
@@ -171,9 +217,17 @@ sensor noise:
   lost, back at the setpoint;
 - knocked to 150° in flight: no command from the plan, level from 2 s on,
   under 2 m of height lost;
-- tumbling: inverted and turning, one change, under 3 m lost; upright and
-  spinning at 15 rad/s, two changes (solver, fallback, solver), level from
-  3.5 s on, under 5 m lost;
+- tumbling inverted: one change, under 3 m lost; upright and spinning at
+  15 rad/s: one change, level from 2.5 s on, under 2 m lost;
+- 200 random tumbles as above: the worst under 7 m lost and nine in ten under
+  3.3 m, all level from 4.5 s on, at most three changes of path;
+- spins of 15, 18 and 21 rad/s in roll, pitch or both, either way: the fallback
+  from the first call, under 2.5 m lost, level from 3 s on, one change;
+- yawing at 8, 12 and 18 rad/s with up to 12 rad/s of roll and pitch and 80° of
+  tilt: under 4.5 m lost, level from 5 s on, at most five changes;
+- rotors giving 70 % of their nominal thrust, knocked to 150°: the solver is
+  back within 2 s and stops the fall, under 8 m lost;
+- the largest steps and the wind cases stay under 4 rad/s of roll and pitch;
 - no iterations left to the quadratic program, and a step made not a number:
   the plan, then the fallback, with 2 and -1 returned.
 

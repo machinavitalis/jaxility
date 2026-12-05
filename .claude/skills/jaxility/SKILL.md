@@ -128,9 +128,10 @@ beside the solver, which `--project` compiles into the solver library:
 writes four rotor speed commands [rad/s] on every call. The setpoint
 (`x500_controller_set_reference`) may be any distance away: the solver tracks
 it brought within reach of the vehicle (`X500_CONTROLLER_*` limits in the
-header). The solver is not given a vehicle tilted past 1.2 rad (the fallback
-law answers at once), and a solve whose quadratic program stopped at its
-iteration limit is not used. The return
+header). The solver is not given a vehicle in an upset, tilted past 1.2 rad or
+rolling and pitching past 8 rad/s: the fallback law answers at once and hands
+back when the vehicle is level and slow again. A solve whose quadratic program
+stopped at its iteration limit is not used. The return
 is non-zero when there was no solve to use, and `x500_controller_source` then
 says whether the command is the last plan, the fallback law (level, brake,
 descend) or, with no usable state, the hover speed (KNOWN_GAPS "The `x500`

@@ -17,8 +17,9 @@ live in commits, not here.
 - **`jaxility build x500`: a quadrotor with its rotors as the controls.** Four
   bounded rotor thrusts (TrackingMPC, `host`, `pi5`) and an `x500_controller.c`
   that limits any setpoint, commands on every call (`x500_controller_source`),
-  trims out a push and distrusts large tilts and unfinished solves. Nominal
-  values, not calibrated, simulation only; needs a jaxterity newer than 1.4.0.
+  trims out a push, rights upsets (tilt or body rate) without the solver and
+  distrusts unfinished solves. Nominal values, not calibrated, simulation only;
+  needs a jaxterity newer than 1.4.0.
 
 ---
 

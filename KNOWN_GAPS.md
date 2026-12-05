@@ -397,16 +397,23 @@ not run on a board, driven a motor or flown.
   its braking tilt), and does not limit the height it loses while righting. It
   knows no ground: it keeps descending and never stops the motors. It trusts
   the state; with an unusable one and no plan left, `step` commands the hover
-  speed on all four rotors, which steers nothing.
-  It turns the short way to level whatever the spin, so it first reverses a
-  fast one: from 15 rad/s upright, up to 5 m of height lost in simulation.
-- **The guard looks at the tilt only.** Not at body rates, speed or position:
-  a vehicle inside 1.2 rad is given to the solver however fast it turns or
-  falls. The solver takes one real-time iteration per call and penalises the
-  quaternion error component by component, so from a fast tumble it can lose
-  much height while each solve succeeds: of 200 random ones in simulation (up
-  to 8 rad/s on each axis, 3 m/s) a tenth lost over 4 m, the worst 10 m, with
-  up to three changes of path. Nothing detects the ground.
+  speed on all four rotors, which steers nothing. It turns back the short way
+  to level except past 90° in a fast roll or pitch: a rule chosen by trying
+  values in simulation, not the quickest turn.
+- **An upset still costs height.** Of 200 random tumbles in simulation a tenth
+  lose over 2.9 m, the worst 6 m: mostly the fall they start with and gather
+  while turning, which the rotors take time to stop. The numbers are for the
+  upsets tested (up to 8 rad/s about each axis and 3 m/s along each, and yaw to
+  18 rad/s with up to 12 of roll and pitch); no test covers faster ones, nor an
+  upset with the motors' lag, delay, sensor noise or gusts.
+- **Less thrust than nominal costs more.** The law has no integral action, so
+  with a heavier vehicle or weaker rotors it slows a fall less, and the solver
+  is given back a second after the vehicle is level and slow whether or not it
+  still falls. In simulation an upset from 150° lost 4 m with 75 % of the
+  thrust, 6 m with 70 % and 12 m with 65 %.
+- **The guard looks at tilt and roll and pitch rate only.** Not at yaw rate,
+  speed or position: a vehicle level and not turning is given to the solver
+  however fast it falls. Nothing detects the ground.
 - **The guard trusts the attitude it is given.** An estimator that is wrong
   about which way is up is believed.
 - **The trim for a steady push is not a wind estimate.** It shifts the

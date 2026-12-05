@@ -337,6 +337,8 @@ def test_a_far_step_arrives_and_settles(built, plant, name: str) -> None:
     assert distance[-1] < 1e-2
     assert _tilt(states).max() < np.radians(35.0)
     assert np.linalg.norm(states[:, 7:10], axis=1).max() < 2.5
+    # Half of the rate guard's 8 rad/s, roll and pitch together.
+    assert np.hypot(states[:, 10], states[:, 11]).max() < 4.0
 
 
 def test_a_far_setpoint_with_another_heading_is_reached(built, plant) -> None:
@@ -436,7 +438,11 @@ LIMIT_DEFAULTS = {
     "FALLBACK_TILT_RAD": 0.35,
     "DESCENT_M_S": 0.7,
     "GUARD_TILT_RAD": 1.2,
+    "GUARD_RATE_RAD_S": 8.0,
     "RESUME_TILT_RAD": 0.6,
+    "RESUME_RATE_RAD_S": 2.0,
+    "RESUME_SINK_M_S": 1.3,
+    "RESUME_WAIT_S": 1.0,
 }
 
 
@@ -529,6 +535,7 @@ def test_a_steady_wind_is_taken_up(built, windy, name: str) -> None:
         assert (status, controller.source()) == (0, SOLVER)
         state = windy(state, speeds, np.array(wind, dtype=float))
         distance.append(np.linalg.norm(state[:3]))
+        assert np.hypot(state[10], state[11]) < 4.0  # rad/s
 
     assert max(distance) < 0.3  # the push itself, before it is taken up
     assert _last_outside(np.array(distance), 0.02) <= by
@@ -621,9 +628,13 @@ def overridden(built, tmp_path_factory: pytest.TempPathFactory):
 
 @pytest.fixture(scope="module")
 def unguarded(built, tmp_path_factory: pytest.TempPathFactory):
-    """The same project with the guard set past any tilt: the solver alone."""
+    """The same project with the guard set past any tilt and rate: the solver
+    alone."""
     copy = tmp_path_factory.mktemp("x500_unguarded") / "project"
-    return _compiled_with(built, copy, "-DX500_CONTROLLER_GUARD_TILT_RAD=4.0")
+    flags = (
+        "-DX500_CONTROLLER_GUARD_TILT_RAD=4.0 -DX500_CONTROLLER_GUARD_RATE_RAD_S=1e9"
+    )
+    return _compiled_with(built, copy, flags)
 
 
 def test_a_limit_given_to_the_compiler_is_the_one_used(built, overridden) -> None:
@@ -903,8 +914,8 @@ UPSETS["tumbling, inverted"] = (
     3.0,
     2.0,
 )
-# Upright and spinning: the solver has it, loses it past the guard, gets it back.
-UPSETS["tumbling, upright"] = (_at(rate=(0, 15, 0)), 2, 5.0, 3.5)
+# Upright and spinning: past the rate guard, so never given to the solver first.
+UPSETS["tumbling, upright"] = (_at(rate=(0, 15, 0)), 1, 2.0, 2.5)
 
 
 @pytest.mark.parametrize("name", UPSETS)
@@ -1000,6 +1011,186 @@ def test_a_tilt_trip_never_writes_a_plan_command(built) -> None:
     assert (status, controller.source()) == (-1, FALLBACK)
     status, _ = controller.step(HOVER)
     assert status > 0 and controller.source() == FALLBACK
+
+
+def _height_lost(states: np.ndarray) -> float:
+    return float(states[0, 2] - states[:, 2].min())
+
+
+def _assert_recovered(states, sources, commands, level_by: float) -> None:
+    """Level in time, no plan played, and at the end the solver holding the
+    setpoint."""
+    assert commands.min() >= 0.0 and commands.max() <= 1000.0
+    assert _last_outside(_tilt(states), np.radians(5.0)) <= level_by
+    assert not (sources == PLAN).any()
+    assert (sources[-round(2.0 / PERIOD_S) :] == SOLVER).all()
+    assert np.linalg.norm(states[-1, :3]) < 0.05
+
+
+def test_random_tumbles_lose_little_height(built, plant) -> None:
+    """200 of them: any attitude, up to 8 rad/s about each body axis and 3 m/s
+    along each world axis. The worst loses under 7 m and nine in ten under
+    3.3 m, level within 4.5 s, the path changing at most three times."""
+    rng = np.random.default_rng(5)
+    lost = []
+    for _ in range(200):
+        q = rng.normal(size=4)
+        q /= np.linalg.norm(q)
+        rate = rng.uniform(-8.0, 8.0, 3)
+        start = _at(q=q, rate=rate, velocity=rng.uniform(-3.0, 3.0, 3))
+        states, _, sources, commands = _flight(_Controller(built[1]), plant, start, 8.0)
+        _assert_recovered(states, sources, commands, 4.5)
+        assert _changes(sources) <= 3
+        lost.append(_height_lost(states))
+
+    assert max(lost) < 7.0
+    assert np.percentile(lost, 90) < 3.3
+
+
+@pytest.mark.parametrize("rate", [15, 18, 21])
+def test_a_fast_spin_is_stopped_and_levelled(built, plant, rate: int) -> None:
+    """Upright and spinning in roll, pitch or both, either way: the law has it
+    from the first call, loses under 2.5 m, is level within 3 s and hands it
+    back once."""
+    for axis in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0.7071, 0.7071, 0)):
+        start = _at(rate=np.multiply(rate, axis))
+        states, statuses, sources, commands = _flight(
+            _Controller(built[1]), plant, start, 8.0
+        )
+        _assert_recovered(states, sources, commands, 3.0)
+        assert (statuses[0], sources[0]) == (-1, FALLBACK)
+        assert _changes(sources) == 1
+        assert _height_lost(states) < 2.5, axis
+
+
+def test_an_upset_while_yawing_fast_is_recovered(built, plant) -> None:
+    """Yawing at 8, 12 and 18 rad/s, with up to 12 rad/s of roll and pitch and
+    80 degrees of tilt: under 4.5 m of height lost and level within 5 s."""
+    axis = np.array((1.0, 0.4, 0.0))
+    axis /= np.linalg.norm(axis)
+    for yaw_rate in (8, 12, 18):
+        for rate in (0, 6, 12):
+            for degrees in (0, 40, 80):
+                half = np.radians(degrees) / 2
+                start = _at(
+                    q=(np.cos(half), *(np.sin(half) * axis)),
+                    rate=(rate, -rate / 2, yaw_rate),
+                )
+                states, _, sources, commands = _flight(
+                    _Controller(built[1]), plant, start, 8.0
+                )
+                _assert_recovered(states, sources, commands, 5.0)
+                assert _changes(sources) <= 5
+                assert _height_lost(states) < 4.5, (yaw_rate, rate, degrees)
+
+
+def _answered(controller, rate=(0, 0, 0), sink: float = 0.0) -> bool:
+    """Whether one call with a level state, so turning and sinking, is solved."""
+    status, _ = controller.step(_at(velocity=(0, 0, -sink), rate=rate))
+    solved = controller.source() == SOLVER
+    assert status == (0 if solved else -1)
+    return solved
+
+
+def test_the_rate_guard_and_what_gives_the_solver_back(built) -> None:
+    """Past 8 rad/s of roll and pitch together no solve is made until they are
+    under 2 rad/s and the fall is slower than 2 m/s (1.3 m/s beyond the
+    fallback's descent)."""
+    controller = _Controller(built[1])
+    assert _answered(controller, rate=(7.9, 0, 0))
+    assert not _answered(controller, rate=(0, -8.1, 0))
+    assert not _answered(controller, rate=(2.1, 0, 0))
+    assert _answered(controller, rate=(1.9, 0, 0))
+    assert _answered(controller, rate=(0, 0, 20))  # yaw is not counted
+    assert not _answered(controller, rate=(6, 6, 0))  # the two together
+    assert not _answered(controller, sink=2.1)  # still falling
+    assert not _answered(controller, rate=(2.1, 0, 0), sink=1.9)  # turning
+    assert _answered(controller, sink=1.9)
+    assert _answered(controller, sink=5.0)  # a fall alone is not an upset
+
+
+def test_the_sink_the_solver_is_given_back_at_follows_the_descent(
+    overridden,
+) -> None:
+    """With no descent speed the fall has to be under 1.3 m/s."""
+    controller = _Controller(overridden)
+    assert not _answered(controller, rate=(9, 0, 0))
+    assert not _answered(controller, sink=1.4)
+    assert _answered(controller, sink=1.2)
+
+
+def test_a_fall_the_law_cannot_slow_is_waited_for_one_second(built) -> None:
+    """Level, not turning, still falling at 5 m/s: the solver is given back on
+    the 51st such call, and the count starts again at the next upset."""
+    controller = _Controller(built[1])
+    for _ in range(2):
+        assert not _answered(controller, rate=(9, 0, 0))
+        assert not any(_answered(controller, sink=5.0) for _ in range(50))
+        assert _answered(controller, sink=5.0)
+
+
+def test_with_less_thrust_than_nominal_the_solver_still_comes_back(
+    built, plant
+) -> None:
+    """Rotors that give 70 % of their nominal thrust, knocked to 150 degrees:
+    the law cannot slow the fall enough, and the solver gets the vehicle back
+    all the same and stops it, under 8 m of height lost."""
+    start = _at(q=_about(0, np.radians(150)))
+    controller = _Controller(built[1])
+    states, sources = [start], []
+    for _ in range(round(10.0 / PERIOD_S)):
+        _, speeds = controller.step(states[-1])
+        sources.append(controller.source())
+        states.append(plant(states[-1], np.sqrt(0.7) * speeds))
+    states, sources = np.array(states), np.array(sources)
+
+    assert _changes(sources) == 1 and sources[-1] == SOLVER
+    assert np.argmax(sources == SOLVER) * PERIOD_S < 2.0
+    assert _height_lost(states) < 8.0
+    assert abs(states[-1, 9]) < 0.5
+
+
+def _roll_moment(speeds: np.ndarray) -> float:
+    """Left rotors' thrust less the right ones', as rotor speeds squared."""
+    squared = speeds**2
+    return float(squared[1] + squared[2] - squared[0] - squared[3])
+
+
+@pytest.mark.parametrize(
+    "degrees,rate,yaw_rate,goes_on",
+    [
+        (120, 15.0, 0.0, True),
+        (-120, -15.0, 0.0, True),
+        (120, 7.0, 0.0, False),
+        (120, 15.0, 5.0, False),
+        (60, 15.0, 0.0, False),
+    ],
+    ids=["past 90", "other way", "slowly", "yawing", "short of 90"],
+)
+def test_a_fast_turn_past_90_degrees_is_finished(
+    built, degrees: int, rate: float, yaw_rate: float, goes_on: bool
+) -> None:
+    """Rolled that far and rolling on away from level: past 90 degrees, faster
+    than 8 rad/s and yawing under 4 rad/s the law drives the turn on round;
+    otherwise it turns the vehicle back."""
+    controller = _Controller(built[1])
+    start = _at(q=_about(0, np.radians(degrees)), rate=(rate, 0, yaw_rate))
+    status, speeds = controller.step(start)
+
+    assert (status, controller.source()) == (-1, FALLBACK)
+    assert (_roll_moment(speeds) * rate > 0) == goes_on
+
+
+def test_the_fallback_slows_a_fall_with_half_again_the_weight(built) -> None:
+    from jaxterity.zoo import x500
+
+    controller = _Controller(built[1])
+    controller.break_solver()
+    _, speeds = controller.step(_at(velocity=(0, 0, -8)))
+
+    weights = x500.K_F * (speeds**2).sum() / (x500.MASS * 9.81)
+    assert controller.source() == FALLBACK
+    assert 1.45 < weights < 1.51
 
 
 def test_a_quadratic_program_at_its_iteration_limit_is_not_used(built) -> None:

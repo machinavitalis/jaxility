@@ -8,10 +8,10 @@ solver so that a caller gives the 13-element state and gets four rotor speed
 commands [rad/s] back on every call: the solver tracks the caller's setpoint
 brought within reach of the vehicle and trimmed for a steady push. A call with
 no solve (it failed, or its answer is not trusted) is answered from the last
-plan and then by a law that needs no solver; past the tilt guard, by the law at
-once. It is written among the solver's generated sources, so
-:func:`jaxility.export_project` carries it and the project's Makefile compiles
-it into the solver's library.
+plan and then by a law that needs no solver; in an upset (tilted or turning past
+the guard), by the law at once. It is written among the solver's generated
+sources, so :func:`jaxility.export_project` carries it and the project's
+Makefile compiles it into the solver's library.
 """
 
 from __future__ import annotations
@@ -87,13 +87,15 @@ _HEADER = """\
  * state is not one the solver is given. For the first PLAN_CALLS such calls in
  * a row the command is the last solved plan, advanced by PERIOD_S per call:
  * set PERIOD_S to the period step is called at (the plan's stages are
- * {stage_s} s apart). After that, with no plan yet, or past the tilt guard
- * (below, which drops the plan), a law that needs no solver: level out, brake
- * the horizontal speed asking for at most FALLBACK_TILT_RAD of tilt, and
- * descend at DESCENT_M_S (0 holds the height). With no usable state and no plan
- * left, all four rotors at the hover speed, which steers nothing. Every call
- * with a state the solver is given tries it again, and its command is used as
- * soon as a solve is one to trust.
+ * {stage_s} s apart). After that, with no plan yet, or in an upset (below,
+ * which drops the plan), a law that needs no solver: level out, brake the
+ * horizontal speed asking for at most FALLBACK_TILT_RAD of tilt, and descend at
+ * DESCENT_M_S (0 holds the height), pushing up with as much as 1.5 times the
+ * weight to slow a faster fall. A vehicle already past 90 degrees and rolling
+ * or pitching away from level fast is turned on round, not back. With no usable
+ * state and no plan left, all four rotors at the hover speed, which steers
+ * nothing. Every call with a state the solver is given tries it again, and its
+ * command is used as soon as a solve is one to trust.
  */
 #ifndef {upper}_CONTROLLER_PERIOD_S
 #define {upper}_CONTROLLER_PERIOD_S 0.02 /* s, between calls of step */
@@ -109,22 +111,39 @@ _HEADER = """\
 #endif
 
 /*
- * What is not trusted, and answered as a call with no solve. A vehicle tilted
- * past GUARD_TILT_RAD (its body z axis that far from the world's up) is not
- * given to the solver, which from near inverted can report success while it
- * falls; it is given back once the tilt is under RESUME_TILT_RAD. The last plan
- * is not trusted there either: it was solved for another attitude, so it is
- * dropped and the law that needs no solver answers from the first such call. A
- * guard above pi switches this off. Nor is a solve used whose quadratic program
- * stopped at its iteration limit, which acados reports as a success, or whose
- * answer is not a number: those are answered from the last plan first, like any
- * failed solve. Nothing here looks at the body rates or the position.
+ * What is not trusted, and answered as a call with no solve. A vehicle in an
+ * upset is not given to the solver, which from near inverted can report success
+ * while it falls: its body z axis more than GUARD_TILT_RAD from the world's up,
+ * or its roll and pitch rates together above GUARD_RATE_RAD_S (the yaw rate is
+ * not counted). It is given back only with the tilt under RESUME_TILT_RAD and
+ * those rates under RESUME_RATE_RAD_S, and then once it sinks no more than
+ * RESUME_SINK_M_S faster than DESCENT_M_S, so that the law slows the fall
+ * first, or after RESUME_WAIT_S of such calls, for a fall the law cannot slow
+ * (counted in calls of PERIOD_S). The last plan is not trusted there either: it
+ * was solved for another motion, so it is dropped and the law that needs no
+ * solver answers from the first such call. A tilt guard above pi, or a rate
+ * guard no vehicle reaches, switches that half off. Nor is a solve used whose
+ * quadratic program stopped at its iteration limit, which acados reports as a
+ * success, or whose answer is not a number: those are answered from the last
+ * plan first, like any failed solve. Nothing here looks at the position.
  */
 #ifndef {upper}_CONTROLLER_GUARD_TILT_RAD
 #define {upper}_CONTROLLER_GUARD_TILT_RAD 1.2 /* rad from level */
 #endif
+#ifndef {upper}_CONTROLLER_GUARD_RATE_RAD_S
+#define {upper}_CONTROLLER_GUARD_RATE_RAD_S 8.0 /* rad/s, roll and pitch */
+#endif
 #ifndef {upper}_CONTROLLER_RESUME_TILT_RAD
 #define {upper}_CONTROLLER_RESUME_TILT_RAD 0.6 /* rad from level */
+#endif
+#ifndef {upper}_CONTROLLER_RESUME_RATE_RAD_S
+#define {upper}_CONTROLLER_RESUME_RATE_RAD_S 2.0 /* rad/s, roll and pitch */
+#endif
+#ifndef {upper}_CONTROLLER_RESUME_SINK_M_S
+#define {upper}_CONTROLLER_RESUME_SINK_M_S 1.3 /* m/s beyond DESCENT_M_S */
+#endif
+#ifndef {upper}_CONTROLLER_RESUME_WAIT_S
+#define {upper}_CONTROLLER_RESUME_WAIT_S 1.0 /* s, for the fall to slow */
 #endif
 
 /* Where the last step's command came from ({model}_controller_source). */
@@ -149,9 +168,9 @@ int {model}_controller_set_reference({model}_controller *c, const double x_ref[1
 /* One real-time iteration from `state`. Always writes rotor_speed, finite and
  * within [0, {max_speed}]. Returns 0 when it is this call's solve. Otherwise it
  * is a substitute, {model}_controller_source says which, and the return is -1
- * (a state that cannot be used or is tilted past the guard, or a solve whose
- * answer is not a number) or the acados status of the solve: 2 when its
- * quadratic program stopped at its iteration limit. */
+ * (a state that cannot be used or is in an upset, or a solve whose answer is
+ * not a number) or the acados status of the solve: 2 when its quadratic
+ * program stopped at its iteration limit. */
 int {model}_controller_step({model}_controller *c, const double state[13],
 {pad}double rotor_speed[4]);
 
@@ -204,6 +223,15 @@ _SOURCE = """\
 #define ATTITUDE_GAIN 6.0
 #define BODY_RATE_GAIN 15.0
 
+/* The fallback law's collective at most, in rotors' worth of thrust: what is
+ * left of the four turns the vehicle. */
+#define MOST_COLLECTIVE 3.6
+/* Past 90 degrees and turning away from level faster than this, the law goes
+ * on round: stopping the turn to bring it back costs more height. Not while
+ * yawing faster than the second, which moves the axis it turns about. */
+#define FINISH_RATE 8.0     /* rad/s */
+#define FINISH_YAW_RATE 4.0 /* rad/s */
+
 static const double stage_s = {stage_s};            /* s, between stages */
 static const double thrust_coefficient = {k_f};     /* N s^2 / rad^2 */
 static const double max_speed = {max_speed};        /* rad/s */
@@ -234,7 +262,8 @@ struct {model}_controller {{
     int missed; /* calls with no solve, in a row */
     int source;
     int warm;  /* the last solve left an iterate to start from */
-    int upset; /* tilted past the guard and not yet back */
+    int upset; /* past the guard and not yet back */
+    int waited; /* calls level and turning slowly, still falling too fast */
 }};
 
 static double clamp(double value, double low, double high)
@@ -387,7 +416,8 @@ static int fallback(const double x[NX], double thrust[NU])
         {{2 * (qx * qz - w * qy), 2 * (qy * qz + w * qx),
          1 - 2 * (qx * qx + qy * qy)}}}};
     const double highest = thrust_coefficient * max_speed * max_speed;
-    double f[3], want[3], moment[3], error[2], yaw[NU];
+    const double half_turn = acos(-1.0);
+    double f[3], want[3], moment[3], error[2], wanted[2], yaw[NU];
     double length, lean, angle, total, room = 1.0;
     int i;
 
@@ -406,16 +436,28 @@ static int fallback(const double x[NX], double thrust[NU])
     angle = atan2(lean, want[2]);
     error[0] = lean > 1e-9 ? -want[1] / lean * angle : angle; /* inverted: roll */
     error[1] = lean > 1e-9 ? want[0] / lean * angle : 0.0;
+    if (angle > 0.5 * half_turn && fabs(rate[2]) < FINISH_YAW_RATE &&
+        (rate[0] * error[0] + rate[1] * error[1]) / angle < -FINISH_RATE) {{
+        /* The other way round: the way the vehicle is turning. */
+        error[0] *= -(2.0 * half_turn - angle) / angle;
+        error[1] *= -(2.0 * half_turn - angle) / angle;
+    }}
 
     /* The wanted force along the present axis, never so little that the rotors
      * cannot be told apart to turn the vehicle. */
-    total = clamp(mass * length * want[2], 0.3 * mass * gravity, 3.0 * highest);
+    total = clamp(mass * length * want[2], 0.3 * mass * gravity,
+                  MOST_COLLECTIVE * highest);
 
-    moment[0] = inertia[0] * BODY_RATE_GAIN *
-                    (ATTITUDE_GAIN * error[0] - rate[0]) +
+    /* The roll and pitch rates wanted. The turn they make is fixed in the
+     * world, so in body axes they go round against the yaw rate: the moments
+     * lead that, or a fast yaw leaves them behind. */
+    wanted[0] = ATTITUDE_GAIN * error[0];
+    wanted[1] = ATTITUDE_GAIN * error[1];
+    moment[0] = inertia[0] * (BODY_RATE_GAIN * (wanted[0] - rate[0]) +
+                              rate[2] * wanted[1]) +
                 (inertia[2] - inertia[1]) * rate[1] * rate[2];
-    moment[1] = inertia[1] * BODY_RATE_GAIN *
-                    (ATTITUDE_GAIN * error[1] - rate[1]) +
+    moment[1] = inertia[1] * (BODY_RATE_GAIN * (wanted[1] - rate[1]) -
+                              rate[2] * wanted[0]) +
                 (inertia[0] - inertia[2]) * rate[2] * rate[0];
     moment[2] = -inertia[2] * BODY_RATE_GAIN * rate[2];
 
@@ -438,15 +480,27 @@ static int fallback(const double x[NX], double thrust[NU])
     return 0;
 }}
 
-/* Whether the attitude `q` (unit) is one the solver is not given. */
-static int too_tilted({model}_controller *c, const double q[4])
+/* Whether the state `x` (quaternion unit) is one the solver is not given. */
+static int in_upset({model}_controller *c, const double x[NX])
 {{
-    double up = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
+    double up = 1.0 - 2.0 * (x[4] * x[4] + x[5] * x[5]);
     double tilt = acos(clamp(up, -1.0, 1.0));
-    if (tilt > {upper}_CONTROLLER_GUARD_TILT_RAD)
+    double turning = sqrt(x[10] * x[10] + x[11] * x[11]);
+    double slowest = -(({upper}_CONTROLLER_DESCENT_M_S) +
+                       ({upper}_CONTROLLER_RESUME_SINK_M_S));
+    if (tilt > {upper}_CONTROLLER_GUARD_TILT_RAD ||
+        turning > {upper}_CONTROLLER_GUARD_RATE_RAD_S) {{
         c->upset = 1;
-    else if (tilt < {upper}_CONTROLLER_RESUME_TILT_RAD)
-        c->upset = 0;
+        c->waited = 0;
+    }} else if (c->upset && tilt < {upper}_CONTROLLER_RESUME_TILT_RAD &&
+               turning < {upper}_CONTROLLER_RESUME_RATE_RAD_S) {{
+        /* Level again: wait for the fall to slow, but not for ever. */
+        if (x[9] > slowest || c->waited >= ({upper}_CONTROLLER_RESUME_WAIT_S) /
+                                               ({upper}_CONTROLLER_PERIOD_S))
+            c->upset = 0;
+        else
+            c->waited++;
+    }}
     return c->upset;
 }}
 
@@ -521,8 +575,8 @@ int {model}_controller_step({model}_controller *c, const double state[NX],
     int i, k, status;
     if (unit_state(state, x) != 0)
         return without_solve(c, -1, NULL, rotor_speed);
-    if (too_tilted(c, x + 3)) {{
-        /* The plan was solved for an attitude the vehicle no longer has. */
+    if (in_upset(c, x)) {{
+        /* The plan was solved for a motion the vehicle no longer has. */
         c->have_plan = 0;
         return without_solve(c, -1, x, rotor_speed);
     }}
