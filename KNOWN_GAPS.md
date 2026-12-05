@@ -406,8 +406,13 @@ not run on a board, driven a motor or flown.
   simulation a start rolled 150° lost 64 m of height before it was level, and
   ones rolled 160° and more were not recovered, while each solve reported
   success.
-- **No integral action**, so wind leaves a steady offset: about 7 cm at 3 m/s
-  and 14 cm at 6 m/s in simulation.
+- **The trim for a steady push is not a wind estimate.** It shifts the
+  tracked position by at most 0.3 m on each axis (6 m/s of wind took 0.15 m in
+  simulation, 12 m/s 0.29 m) and learns only after 1 s of holding one setpoint
+  within 0.5 m and below 0.1 m/s: not on the move, nor while the setpoint
+  keeps changing. What it learned is kept after the wind changes, until it
+  holds again, and it builds up in a vehicle held short of its setpoint. Gusts
+  and sensor noise were not tried.
 - **Not in the controller's model:** the motors' speed lag, rotor drag, wind,
   the battery, idle speed, sensor noise and estimation delay.
 - **Its closed-loop numbers are one host's.** The solve time on a Pi 5 has not

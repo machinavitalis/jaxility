@@ -71,6 +71,16 @@ itself are set to what such a step uses.
 
 These limit what is tracked. Nothing constrains the vehicle's own speed or tilt.
 
+### A steady push
+
+Wind, or a mass the model has wrong, leaves the vehicle short of its setpoint.
+After 1 s of holding (the setpoint's position unchanged, the vehicle within
+0.5 m of it and slower than 0.1 m/s), `step` sums the shortfall into the tracked
+position (1 /s, at most 0.3 m on each axis). The wait keeps the start of a short
+step from being taken for a push. Time is counted in calls of
+`X500_CONTROLLER_PERIOD_S`. The sum comes on top of the reach above and is kept
+while moving.
+
 ### When there is no solve
 
 `step` writes four speeds within bounds on every call. It returns 0 for this
@@ -115,6 +125,8 @@ sensor noise:
   5 cm by 8, 15, 36, 7 and 7 s, height lost and overshoot under 2 cm, tilt
   under 35°, speed under 2.5 m/s;
 - each limit: a setpoint beyond it commands what one at it does;
+- in 3, 6 and 12 m/s of wind: within 2 cm of the setpoint from 6, 6 and 9 s
+  on; steps of 0.05 to 0.4 m no more than 2 mm past;
 - with the solver made to fail: the plan for 10 calls, then the fallback,
   which levels the vehicle, brakes and descends at 0.7 m/s, also from
   inverted, tumbling and 10 m/s; then the solver again.
@@ -124,8 +136,7 @@ checked against Jaxterity in `test/unit/test_jaxterity_chain.py`.
 
 ## Remaining work
 
-1. No integral action: wind gives a steady offset (about 7 cm at 3 m/s and
-   14 cm at 6 m/s in simulation).
+1. Wind is not estimated: only the position it costs is learned, while holding.
 2. Motor speed lag, rotor drag and the battery are not in the controller's
    model.
 3. The quaternion error is penalised component by component, which holds near

@@ -238,6 +238,9 @@ in simulation.
   velocity, tilt, heading and body rate). Steps of 10, 20 and 50 m ahead and
   10 m up and down arrive with no failed solve, height lost and overshoot
   under 2 cm, tilt under 35° — `test/unit/test_x500_controller.py`.
+- Holding its setpoint in a steady wind of 3, 6 or 12 m/s, it takes up the
+  offset: within 2 cm from 6, 6 and 9 s on in simulation —
+  `test/unit/test_x500_controller.py`.
 - It writes a command on every call. With no solve, the status says so and the
   command is the last plan for 10 calls, then a law that needs no solver and
   that, in simulation, levels the vehicle, brakes and descends at 0.7 m/s;

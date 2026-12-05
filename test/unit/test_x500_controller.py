@@ -455,6 +455,111 @@ def test_a_flipped_quaternion_sign_between_calls_changes_nothing(built) -> None:
 
 
 @pytest.fixture(scope="module")
+def windy():
+    """``windy(state, speeds, wind)``: one controller period later, in wind."""
+    import jax
+    import jax.numpy as jnp
+    from jaxterity.zoo import x500
+
+    jax.config.update("jax_enable_x64", True)
+    f = x500.rotor_dynamics()
+    h = PERIOD_S / SUBSTEPS
+
+    @jax.jit
+    def period(x, w, wind):
+        for _ in range(SUBSTEPS):
+            k1 = f(x, w, wind)
+            k2 = f(x + h / 2 * k1, w, wind)
+            k3 = f(x + h / 2 * k2, w, wind)
+            k4 = f(x + h * k3, w, wind)
+            x = x + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+            x = x.at[3:7].set(x[3:7] / jnp.linalg.norm(x[3:7]))
+        return x
+
+    return lambda x, w, wind: np.asarray(period(x, w, jnp.asarray(wind)))
+
+
+# wind in world axes [m/s], time by which it is within 2 cm of the setpoint
+WINDS = {
+    "3 ahead": ((3.0, 0, 0), 6.0),
+    "6 ahead": ((6.0, 0, 0), 6.0),
+    "6 side": ((0, -6.0, 0), 6.0),
+    "12 ahead": ((12.0, 0, 0), 9.0),
+}
+
+
+@pytest.mark.parametrize("name", WINDS)
+def test_a_steady_wind_is_taken_up(built, windy, name: str) -> None:
+    wind, by = WINDS[name]
+    controller = _Controller(built[1])
+    state, distance = HOVER, []
+    for _ in range(round(12.0 / PERIOD_S)):
+        status, speeds = controller.step(state)
+        assert status == 0
+        state = windy(state, speeds, np.array(wind, dtype=float))
+        distance.append(np.linalg.norm(state[:3]))
+
+    assert max(distance) < 0.3  # the push itself, before it is taken up
+    assert _last_outside(np.array(distance), 0.02) <= by
+    assert distance[-1] < 0.01
+
+
+@pytest.mark.parametrize("size", [0.05, 0.2, 0.4])
+@pytest.mark.parametrize("axis", [0, 2], ids=["x", "z"])
+def test_a_short_step_is_not_taken_for_a_push(built, plant, axis, size) -> None:
+    """From rest, as a 1 m step: no more than 2 mm past."""
+    reference = HOVER.copy()
+    reference[axis] = size
+    states, _ = _fly(built[1], plant, reference=reference)
+
+    assert states[:, axis].max() < size + 0.002
+    assert _last_outside(np.abs(states[:, axis] - size), 0.05 * size) <= 1.5
+
+
+def _hold(controller, state, calls: int, setpoint=None) -> None:
+    for _ in range(calls):
+        if setpoint is not None:
+            assert controller.set_reference(setpoint) == 0
+        assert controller.step(state)[0] == 0
+
+
+def test_the_trim_is_bounded(built) -> None:
+    """A vehicle held 0.2 m short for 20 s: 0.3 m more is tracked, no more."""
+    controller = _Controller(built[1], _at((0, 0, 0.2)))
+    _hold(controller, HOVER, 1000)
+
+    np.testing.assert_allclose(controller.tracked_reference()[:3], (0, 0, 0.5))
+
+
+def test_the_trim_waits_for_a_second_of_holding_one_setpoint(built) -> None:
+    """Setting the same setpoint on every call does not restart the wait; a
+    new one does, and what was summed stays."""
+    controller = _Controller(built[1], _at((0, 0, 0.2)))
+    _hold(controller, HOVER, 50, setpoint=_at((0, 0, 0.2)))
+    np.testing.assert_allclose(controller.tracked_reference()[:3], (0, 0, 0.2))
+    _hold(controller, HOVER, 10, setpoint=_at((0, 0, 0.2)))
+    summed = controller.tracked_reference()[2] - 0.2
+    assert 0.02 < summed < 0.05  # nine calls of 20 ms, 0.2 m short, 1 /s
+
+    _hold(controller, HOVER, 50, setpoint=_at((0, 0, 0.1)))
+    # The new height plus the ten calls' worth summed before it, no more.
+    kept = controller.tracked_reference()[2]
+    assert kept == pytest.approx(0.1 + summed + 0.004, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [_at((-0.6, 0, 0)), _at(velocity=(0.2, 0, 0))],
+    ids=["far from it", "moving"],
+)
+def test_no_trim_away_from_the_setpoint_or_on_the_move(built, state) -> None:
+    controller = _Controller(built[1], _at((0, 0.1, 0)))
+    _hold(controller, state, 150)
+
+    np.testing.assert_allclose(controller.tracked_reference()[:3], (0, 0.1, 0))
+
+
+@pytest.fixture(scope="module")
 def overridden(built, tmp_path_factory: pytest.TempPathFactory):
     """The same project compiled with two limits given to the compiler."""
     project = Path(built[1]._name).parent

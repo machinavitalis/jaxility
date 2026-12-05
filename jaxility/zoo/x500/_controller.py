@@ -6,8 +6,9 @@
 The solver's controls are rotor thrusts. ``<model>_controller.c`` wraps one
 solver so that a caller gives the 13-element state and gets four rotor speed
 commands [rad/s] back on every call: the solver tracks the caller's setpoint
-brought within reach of the vehicle, and a call with no solve is answered from
-the last plan and then by a law that needs no solver. It is written among the
+brought within reach of the vehicle and trimmed for a steady push, and a call
+with no solve is answered from the last plan and then by a law that needs no
+solver. It is written among the
 solver's generated sources, so :func:`jaxility.export_project` carries it and
 the project's Makefile compiles it into the solver's library.
 """
@@ -41,10 +42,18 @@ _HEADER = """\
  * present state, again on every call: the position at most this far from the
  * vehicle (the horizontal part and the vertical part each limited by itself),
  * the velocity, tilt and body rates at most these, the heading at most this far
- * from the vehicle's. A setpoint inside them is tracked as given. They limit
- * what is tracked; nothing constrains the vehicle's own speed or tilt.
+ * from the vehicle's. They limit what is tracked; nothing constrains the
+ * vehicle's own speed or tilt.
  *
- * To change one, define it for the compiler, for instance in the environment:
+ * A steady push (wind, a mass the model has wrong) leaves the vehicle short of
+ * its setpoint. After 1 s of holding (the setpoint's position unchanged, the
+ * vehicle within 0.5 m of it and slower than 0.1 m/s), step sums the shortfall
+ * into the tracked position, at most 0.3 m on each axis. It counts time in
+ * calls of PERIOD_S. The sum comes on top of the reach above and is kept while
+ * moving; while it is zero, a setpoint inside the limits is tracked as given.
+ *
+ * To change a limit, define it for the compiler, for instance in the
+ * environment:
  * CPPFLAGS=-D{upper}_CONTROLLER_REACH_XY_M=0.5 make (after make clean).
  */
 #ifndef {upper}_CONTROLLER_REACH_XY_M
@@ -153,6 +162,13 @@ _SOURCE = """\
 #define NU {upper}_NU
 #define NH {upper}_N
 
+/* The trim that takes up a steady push. */
+#define TRIM_GAIN 1.0  /* 1/s */
+#define TRIM_NEAR 0.5  /* m from the setpoint */
+#define TRIM_SPEED 0.1 /* m/s */
+#define TRIM_AFTER 1.0 /* s of holding */
+#define TRIM_MAX 0.3   /* m, each axis */
+
 /* The fallback law's gains [1/s]. */
 #define VELOCITY_GAIN 1.5
 #define CLIMB_GAIN 3.0
@@ -182,6 +198,8 @@ struct {model}_controller {{
     double setpoint[NX];  /* the caller's, as given */
     double plan[NH][NU];  /* the last solved thrusts */
     double last_quat[4];  /* the state's, as the solver last saw it */
+    double trim[3];       /* m, added to the tracked position */
+    int held;             /* calls in a row near the setpoint and still */
     int have_plan;
     int missed; /* calls with no solve, in a row */
     int source;
@@ -285,6 +303,32 @@ static void within_reach(const double sp[NX], const double x[NX], double r[NX])
     for (i = 3; i < 7; i++) dot += r[i] * x[i];
     if (dot < 0.0)
         for (i = 3; i < 7; i++) r[i] = -r[i];
+}}
+
+/* Sum the shortfall of a vehicle that has been holding near its setpoint. */
+static void update_trim({model}_controller *c, const double x[NX])
+{{
+    const double after = TRIM_AFTER / ({upper}_CONTROLLER_PERIOD_S);
+    double far = 0.0, fast = 0.0;
+    int i;
+    for (i = 0; i < 3; i++) {{
+        far += (c->setpoint[i] - x[i]) * (c->setpoint[i] - x[i]);
+        fast += x[7 + i] * x[7 + i];
+    }}
+    if (far > TRIM_NEAR * TRIM_NEAR || fast > TRIM_SPEED * TRIM_SPEED) {{
+        c->held = 0;
+        return;
+    }}
+    /* Not at once: the start of a short step looks like holding too. */
+    if (c->held < after) {{
+        c->held++;
+        return;
+    }}
+    for (i = 0; i < 3; i++)
+        c->trim[i] =
+            clamp(c->trim[i] + TRIM_GAIN * ({upper}_CONTROLLER_PERIOD_S) *
+                                   (c->setpoint[i] - x[i]),
+                  -TRIM_MAX, TRIM_MAX);
 }}
 
 static void to_speeds(const double thrust[NU], double rotor_speed[NU])
@@ -420,6 +464,8 @@ int {model}_controller_set_reference({model}_controller *c, const double x_ref[N
     double unit[NX];
     int i;
     if (unit_state(x_ref, unit) != 0) return -1;
+    for (i = 0; i < 3; i++)
+        if (unit[i] != c->setpoint[i]) c->held = 0;
     for (i = 0; i < NX; i++) c->setpoint[i] = unit[i];
     return 0;
 }}
@@ -441,6 +487,7 @@ int {model}_controller_step({model}_controller *c, const double state[NX],
     }}
 
     within_reach(c->setpoint, x, yref);
+    for (i = 0; i < 3; i++) yref[i] += c->trim[i];
     for (i = 0; i < NU; i++) yref[NX + i] = input_reference[i];
     for (k = 0; k < NH; k++)
         ocp_nlp_cost_model_set(c->config, c->dims, c->in, k, "yref", yref);
@@ -468,6 +515,7 @@ int {model}_controller_step({model}_controller *c, const double state[NX],
     for (k = 0; k < NH; k++)
         for (i = 0; i < NU; i++) c->plan[k][i] = plan[k][i];
     for (i = 0; i < 4; i++) c->last_quat[i] = x[3 + i];
+    update_trim(c, x);
     c->have_plan = 1;
     c->missed = 0;
     c->warm = 1;

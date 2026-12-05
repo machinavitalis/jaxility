@@ -14,13 +14,11 @@ live in commits, not here.
 
 ### Zoo
 
-- **`jaxility build x500`: a quadrotor with its rotors as the controls.** The
-  solver commands four bounded rotor thrusts (TrackingMPC, `host` and `pi5`),
-  and the build writes `x500_controller.c`: state in, four rotor speed
-  commands out on every call. Any setpoint is tracked within named limits
-  (`X500_CONTROLLER_*`), and a failed solve is answered from the last plan,
-  then by a law with no solver (`x500_controller_source`). Nominal values, not
-  calibrated; exercised in simulation only. Needs a jaxterity newer than 1.4.0.
+- **`jaxility build x500`: a quadrotor with its rotors as the controls.** Four
+  bounded rotor thrusts (TrackingMPC, `host` and `pi5`) and a generated
+  `x500_controller.c` that limits any setpoint, commands on every call
+  (`x500_controller_source`) and trims out a steady push. Nominal values, not
+  calibrated, simulation only; needs a jaxterity newer than 1.4.0.
 
 ---
 
