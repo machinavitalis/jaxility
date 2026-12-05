@@ -81,23 +81,58 @@ step from being taken for a push. Time is counted in calls of
 `X500_CONTROLLER_PERIOD_S`. The sum comes on top of the reach above and is kept
 while moving.
 
+### What is not trusted
+
+- **A vehicle tilted too far.** Past `X500_CONTROLLER_GUARD_TILT_RAD` (the
+  body's z axis that far from the world's up, at any heading) the solver is not
+  run; it is run again once the tilt is under
+  `X500_CONTROLLER_RESUME_TILT_RAD`. The return is -1, and here the last plan
+  is dropped: the fallback law answers from the first such call.
+- **A quadratic program stopped at its iteration limit.** acados calls the
+  solve a success; the program's own status says otherwise. The return is 2.
+- **An answer that is not a number.** The return is -1.
+
+The last two are answered like any failed solve, from the last plan first. A
+tilt trip is not, because the plan was solved for an attitude the vehicle no
+longer has: for upsets in flight to 100° to 180° in simulation, playing it for
+its 0.2 s lost 3 to 17 m of height, and going to the law at once 0.5 to 1.6 m.
+Not every start gains: spinning at 15 or 18 rad/s the plan carried the turn
+through and lost about 1.5 m, against up to 5 m; at 21 rad/s it lost 14 m and
+more, against under 5 m.
+
+| Name                               | Default |                               |
+|------------------------------------|---------|-------------------------------|
+| `X500_CONTROLLER_GUARD_TILT_RAD`   | 1.2 rad | past it, no solve             |
+| `X500_CONTROLLER_RESUME_TILT_RAD`  | 0.6 rad | under it, the solver again    |
+
+Where the two come from, in simulation with the guard switched off (a value
+above π): from rest the solver righted the vehicle from tilts up to 140° within
+1.3 m of height, and from 145° and more not from every direction, each solve
+reporting success. With body rates up to 3 rad/s and speeds up to 2 m/s it lost
+at most 2.9 m from tilts up to 120°. The guard, 1.2 rad (69°), is about half
+those and about twice the 35° that the largest steps in wind reach. It also
+bounds what a tumble costs: of 200 random ones (up to 8 rad/s on each axis,
+3 m/s) all were righted, the worst 10 m down, against 17 to 19 m with the guard
+at 1.35 to 1.75 rad. The lower tilt is above the 25° the fallback stays within
+when braking, so the solver gets the vehicle back as soon as it is righted.
+
 ### When there is no solve
 
 `step` writes four speeds within bounds on every call. It returns 0 for this
-call's solve; otherwise -1 (a state it cannot use) or the acados status, and
+call's solve; otherwise -1 or the acados status as above, and
 `x500_controller_source` says where the command came from:
 
 | Source     | When                                             | Command |
 |------------|--------------------------------------------------|---------|
 | `SOLVER`   | the solve succeeded                              | its first thrusts |
-| `PLAN`     | the first `PLAN_CALLS` failures in a row         | the last solved plan, advanced by `PERIOD_S` per call |
-| `FALLBACK` | after that, or with no plan yet                  | level out, brake, descend |
+| `PLAN`     | the first `PLAN_CALLS` calls with none, in a row | the last solved plan, advanced by `PERIOD_S` per call |
+| `FALLBACK` | after that, with no plan yet, or past the tilt guard | level out, brake, descend |
 | `BLIND`    | no usable state and no plan left                 | hover speed on all four |
 
 This is the usual real-time iteration practice: the last plan is the best
 guess for a short while, and it is not fed back, so it is given only briefly.
-Each call still tries the solver, whose command is used again as soon as a
-solve succeeds.
+Each call that the solver is given still tries it, and its command is used
+again as soon as a solve can be trusted.
 
 | Name                                  | Default  |                                       |
 |---------------------------------------|----------|---------------------------------------|
@@ -129,7 +164,18 @@ sensor noise:
   on; steps of 0.05 to 0.4 m no more than 2 mm past;
 - with the solver made to fail: the plan for 10 calls, then the fallback,
   which levels the vehicle, brakes and descends at 0.7 m/s, also from
-  inverted, tumbling and 10 m/s; then the solver again.
+  inverted, tumbling and 10 m/s; then the solver again;
+- hover, the steps and the wind cases above never leave the solver;
+- from rest rolled or pitched 90, 120, 150, 170 and 180°: one change of path
+  (fallback, then solver), within 5° of level from 2 s on, under 2 m of height
+  lost, back at the setpoint;
+- knocked to 150° in flight: no command from the plan, level from 2 s on,
+  under 2 m of height lost;
+- tumbling: inverted and turning, one change, under 3 m lost; upright and
+  spinning at 15 rad/s, two changes (solver, fallback, solver), level from
+  3.5 s on, under 5 m lost;
+- no iterations left to the quadratic program, and a step made not a number:
+  the plan, then the fallback, with 2 and -1 returned.
 
 `test/unit/test_x500_controller.py`; the dynamics and the thrust mapping are
 checked against Jaxterity in `test/unit/test_jaxterity_chain.py`.
@@ -140,7 +186,7 @@ checked against Jaxterity in `test/unit/test_jaxterity_chain.py`.
 2. Motor speed lag, rotor drag and the battery are not in the controller's
    model.
 3. The quaternion error is penalised component by component, which holds near
-   level: starts rolled 160° or more were not recovered by the solver.
+   level; past the guard it is the fallback law that rights the vehicle.
 4. The fallback neither holds a position nor detects the ground.
 5. Values calibrated from a vehicle.
 6. Running on a board and on a vehicle: neither has been done.

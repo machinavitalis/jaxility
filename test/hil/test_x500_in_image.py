@@ -93,8 +93,10 @@ int main(void)
     double far_below[13] = {0, 0, -100, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     /* A speed no solve copes with: the fallback law answers. */
     double hopeless[13] = {0, 0, 0, 1, 0, 0, 0, 1e8, 0, 0, 0, 0, 0};
+    /* Upside down: not given to the solver. */
+    double inverted[13] = {0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
     return once(NULL, x) || once(near_below, x) || once(far_below, x) ||
-           once(NULL, hopeless);
+           once(NULL, hopeless) || once(NULL, inverted);
 }
 """
 
@@ -137,9 +139,9 @@ def test_the_pi5_project_s_controller_runs_in_the_image(tmp_path: Path) -> None:
         f"-Wl,-rpath,{project}",
         "-lm",
     )
-    hover, near, far, failed = (
+    hover, near, far, failed, inverted = (
         [float(v) for v in line.split()]
-        for line in run(str(project / "caller")).strip().splitlines()[-4:]
+        for line in run(str(project / "caller")).strip().splitlines()[-5:]
     )
 
     assert hover == pytest.approx([0, 0] + [769.5635] * 4, abs=1e-2)
@@ -147,4 +149,7 @@ def test_the_pi5_project_s_controller_runs_in_the_image(tmp_path: Path) -> None:
     assert max(far[2:]) < 700.0  # and it is a descent
     status, source, *speeds = failed
     assert status > 0 and source == 2  # X500_CONTROLLER_FALLBACK
+    assert all(0.0 <= speed <= 1000.0 for speed in speeds)
+    status, source, *speeds = inverted
+    assert (status, source) == (-1, 2)  # no solve, the fallback
     assert all(0.0 <= speed <= 1000.0 for speed in speeds)

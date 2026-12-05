@@ -6,11 +6,12 @@
 The solver's controls are rotor thrusts. ``<model>_controller.c`` wraps one
 solver so that a caller gives the 13-element state and gets four rotor speed
 commands [rad/s] back on every call: the solver tracks the caller's setpoint
-brought within reach of the vehicle and trimmed for a steady push, and a call
-with no solve is answered from the last plan and then by a law that needs no
-solver. It is written among the
-solver's generated sources, so :func:`jaxility.export_project` carries it and
-the project's Makefile compiles it into the solver's library.
+brought within reach of the vehicle and trimmed for a steady push. A call with
+no solve (it failed, or its answer is not trusted) is answered from the last
+plan and then by a law that needs no solver; past the tilt guard, by the law at
+once. It is written among the solver's generated sources, so
+:func:`jaxility.export_project` carries it and the project's Makefile compiles
+it into the solver's library.
 """
 
 from __future__ import annotations
@@ -82,15 +83,17 @@ _HEADER = """\
 #endif
 
 /*
- * A call with no solve (the solve failed, or the state cannot be used). For
- * the first PLAN_CALLS such calls in a row the command is the last solved
- * plan, advanced by PERIOD_S per call: set PERIOD_S to the period step is
- * called at (the plan's stages are {stage_s} s apart). After that, or with no
- * plan yet, a law that needs no solver: level out, brake the horizontal speed
- * asking for at most FALLBACK_TILT_RAD of tilt, and descend at DESCENT_M_S
- * (0 holds the height). With no usable state and no plan left, all four rotors
- * at the hover speed, which steers nothing. Every call after a failure tries
- * the solver again, and its command is used as soon as a solve succeeds.
+ * A call with no solve: the solve failed, its answer is not trusted, or the
+ * state is not one the solver is given. For the first PLAN_CALLS such calls in
+ * a row the command is the last solved plan, advanced by PERIOD_S per call:
+ * set PERIOD_S to the period step is called at (the plan's stages are
+ * {stage_s} s apart). After that, with no plan yet, or past the tilt guard
+ * (below, which drops the plan), a law that needs no solver: level out, brake
+ * the horizontal speed asking for at most FALLBACK_TILT_RAD of tilt, and
+ * descend at DESCENT_M_S (0 holds the height). With no usable state and no plan
+ * left, all four rotors at the hover speed, which steers nothing. Every call
+ * with a state the solver is given tries it again, and its command is used as
+ * soon as a solve is one to trust.
  */
 #ifndef {upper}_CONTROLLER_PERIOD_S
 #define {upper}_CONTROLLER_PERIOD_S 0.02 /* s, between calls of step */
@@ -103,6 +106,25 @@ _HEADER = """\
 #endif
 #ifndef {upper}_CONTROLLER_DESCENT_M_S
 #define {upper}_CONTROLLER_DESCENT_M_S 0.7 /* m/s, downward */
+#endif
+
+/*
+ * What is not trusted, and answered as a call with no solve. A vehicle tilted
+ * past GUARD_TILT_RAD (its body z axis that far from the world's up) is not
+ * given to the solver, which from near inverted can report success while it
+ * falls; it is given back once the tilt is under RESUME_TILT_RAD. The last plan
+ * is not trusted there either: it was solved for another attitude, so it is
+ * dropped and the law that needs no solver answers from the first such call. A
+ * guard above pi switches this off. Nor is a solve used whose quadratic program
+ * stopped at its iteration limit, which acados reports as a success, or whose
+ * answer is not a number: those are answered from the last plan first, like any
+ * failed solve. Nothing here looks at the body rates or the position.
+ */
+#ifndef {upper}_CONTROLLER_GUARD_TILT_RAD
+#define {upper}_CONTROLLER_GUARD_TILT_RAD 1.2 /* rad from level */
+#endif
+#ifndef {upper}_CONTROLLER_RESUME_TILT_RAD
+#define {upper}_CONTROLLER_RESUME_TILT_RAD 0.6 /* rad from level */
 #endif
 
 /* Where the last step's command came from ({model}_controller_source). */
@@ -127,8 +149,9 @@ int {model}_controller_set_reference({model}_controller *c, const double x_ref[1
 /* One real-time iteration from `state`. Always writes rotor_speed, finite and
  * within [0, {max_speed}]. Returns 0 when it is this call's solve. Otherwise it
  * is a substitute, {model}_controller_source says which, and the return is -1
- * (a state that cannot be used, or a solve whose answer is not a number) or
- * the acados status of the failed solve. */
+ * (a state that cannot be used or is tilted past the guard, or a solve whose
+ * answer is not a number) or the acados status of the solve: 2 when its
+ * quadratic program stopped at its iteration limit. */
 int {model}_controller_step({model}_controller *c, const double state[13],
 {pad}double rotor_speed[4]);
 
@@ -161,6 +184,12 @@ _SOURCE = """\
 #define NX {upper}_NX
 #define NU {upper}_NU
 #define NH {upper}_N
+/* No stage has more multipliers than twice all its constraints and slacks. */
+#define NLAM                                                              \\
+    (2 * ({upper}_NBX0 + {upper}_NBX + {upper}_NBXN + {upper}_NBU +       \\
+          {upper}_NG + {upper}_NGN + {upper}_NH0 + {upper}_NH +           \\
+          {upper}_NHN + {upper}_NPHI0 + {upper}_NPHI + {upper}_NPHIN +    \\
+          {upper}_NS0 + {upper}_NS + {upper}_NSN))
 
 /* The trim that takes up a steady push. */
 #define TRIM_GAIN 1.0  /* 1/s */
@@ -195,6 +224,7 @@ struct {model}_controller {{
     ocp_nlp_dims *dims;
     ocp_nlp_in *in;
     ocp_nlp_out *out;
+    ocp_nlp_solver *solver;
     double setpoint[NX];  /* the caller's, as given */
     double plan[NH][NU];  /* the last solved thrusts */
     double last_quat[4];  /* the state's, as the solver last saw it */
@@ -203,7 +233,8 @@ struct {model}_controller {{
     int have_plan;
     int missed; /* calls with no solve, in a row */
     int source;
-    int warm; /* the last solve left an iterate to start from */
+    int warm;  /* the last solve left an iterate to start from */
+    int upset; /* tilted past the guard and not yet back */
 }};
 
 static double clamp(double value, double low, double high)
@@ -407,6 +438,18 @@ static int fallback(const double x[NX], double thrust[NU])
     return 0;
 }}
 
+/* Whether the attitude `q` (unit) is one the solver is not given. */
+static int too_tilted({model}_controller *c, const double q[4])
+{{
+    double up = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
+    double tilt = acos(clamp(up, -1.0, 1.0));
+    if (tilt > {upper}_CONTROLLER_GUARD_TILT_RAD)
+        c->upset = 1;
+    else if (tilt < {upper}_CONTROLLER_RESUME_TILT_RAD)
+        c->upset = 0;
+    return c->upset;
+}}
+
 /* The command of a call with no solve; `x` is NULL for an unusable state. */
 static int without_solve({model}_controller *c, int status, const double *x,
                          double rotor_speed[NU])
@@ -451,6 +494,7 @@ static int without_solve({model}_controller *c, int status, const double *x,
     c->dims = {model}_acados_get_nlp_dims(c->capsule);
     c->in = {model}_acados_get_nlp_in(c->capsule);
     c->out = {model}_acados_get_nlp_out(c->capsule);
+    c->solver = {model}_acados_get_nlp_solver(c->capsule);
     /* The build's own, until one is set. */
     if (unit_state(build_setpoint, c->setpoint) != 0) {{
         {model}_controller_free(c);
@@ -477,6 +521,11 @@ int {model}_controller_step({model}_controller *c, const double state[NX],
     int i, k, status;
     if (unit_state(state, x) != 0)
         return without_solve(c, -1, NULL, rotor_speed);
+    if (too_tilted(c, x + 3)) {{
+        /* The plan was solved for an attitude the vehicle no longer has. */
+        c->have_plan = 0;
+        return without_solve(c, -1, x, rotor_speed);
+    }}
 
     /* The iterate carries a quaternion sign: keep the state on its side, so a
      * source that flips between q and -q does not upset the next solve. */
@@ -496,7 +545,13 @@ int {model}_controller_step({model}_controller *c, const double state[NX],
     ocp_nlp_constraints_model_set(c->config, c->dims, c->in, c->out, 0, "lbx", x);
     ocp_nlp_constraints_model_set(c->config, c->dims, c->in, c->out, 0, "ubx", x);
     if (!c->warm) {{
-        /* Linearise first about the present state, not about zeros. */
+        /* Linearise first about the present state, not about zeros, and with
+         * no multipliers: an answer that was not a number leaves them so. */
+        double zero[NX + NLAM] = {{0.0}};
+        for (k = 0; k <= NH; k++)
+            ocp_nlp_out_set(c->config, c->dims, c->out, c->in, k, "lam", zero);
+        for (k = 0; k < NH; k++)
+            ocp_nlp_out_set(c->config, c->dims, c->out, c->in, k, "pi", zero);
         for (i = 0; i < NU; i++) guess[i] = input_reference[i];
         for (k = 0; k <= NH; k++)
             ocp_nlp_out_set(c->config, c->dims, c->out, c->in, k, "x", x);
@@ -505,6 +560,13 @@ int {model}_controller_step({model}_controller *c, const double state[NX],
     }}
 
     status = {model}_acados_solve(c->capsule);
+    if (status == 0) {{
+        /* The real-time iteration calls a quadratic program that stopped at its
+         * iteration limit a success: the program's own status says. */
+        int qp_status = 0;
+        ocp_nlp_get(c->solver, "qp_status", &qp_status);
+        if (qp_status != 0) status = ACADOS_MAXITER;
+    }}
     for (k = 0; status == 0 && k < NH; k++) {{
         ocp_nlp_out_get(c->config, c->dims, c->out, k, "u", plan[k]);
         for (i = 0; i < NU; i++)

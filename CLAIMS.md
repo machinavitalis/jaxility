@@ -238,14 +238,25 @@ in simulation.
   velocity, tilt, heading and body rate). Steps of 10, 20 and 50 m ahead and
   10 m up and down arrive with no failed solve, height lost and overshoot
   under 2 cm, tilt under 35° — `test/unit/test_x500_controller.py`.
+- It does not run the solver on a vehicle tilted past 1.2 rad, until the tilt
+  is back under 0.6 rad, and no call of a tilt trip is answered from the last
+  plan: the law that needs no solver answers. In simulation, from rest rolled or
+  pitched 90° to 180° it is within 5° of level from 2 s on with under 2 m of
+  height lost, changing path once. A tumbling start from inverted is level from
+  2 s on with under 3 m lost, and one upright and spinning at 15 rad/s from
+  3.5 s on with under 5 m, changing path twice. Hover, the steps and the wind
+  cases never leave the solver — `test/unit/test_x500_controller.py`.
+- A solve whose quadratic program stopped at its iteration limit (which acados
+  reports as a success), or whose answer is not a number, is not used —
+  `test/unit/test_x500_controller.py`.
 - Holding its setpoint in a steady wind of 3, 6 or 12 m/s, it takes up the
   offset: within 2 cm from 6, 6 and 9 s on in simulation —
   `test/unit/test_x500_controller.py`.
 - It writes a command on every call. With no solve, the status says so and the
-  command is the last plan for 10 calls, then a law that needs no solver and
-  that, in simulation, levels the vehicle, brakes and descends at 0.7 m/s;
-  the solver's command returns with the first solve that succeeds —
-  `test/unit/test_x500_controller.py`.
+  command is the last plan for 10 calls (none on a tilt trip, above), then a law
+  that needs no solver and that, in simulation, levels the vehicle, brakes and
+  descends at 0.7 m/s; the solver's command returns with the first solve that
+  succeeds — `test/unit/test_x500_controller.py`.
 - `jaxility build x500 --target host --project DIR` carries the controller in
   the project — `test/unit/test_cli_zoo_build.py`.
 - A `pi5` build's project compiles with the pinned toolchain in its image and

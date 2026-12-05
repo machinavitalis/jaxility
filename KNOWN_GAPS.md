@@ -398,14 +398,17 @@ not run on a board, driven a motor or flown.
   knows no ground: it keeps descending and never stops the motors. It trusts
   the state; with an unusable one and no plan left, `step` commands the hover
   speed on all four rotors, which steers nothing.
-- **Not every failure is reported.** acados returns success for a quadratic
-  program that stops at its iteration limit, and that answer is used. Nothing
-  switches to the fallback on the vehicle's attitude or position.
-- **Near level only.** The quaternion error is penalised component by
-  component, and the solver takes one real-time iteration per call. In
-  simulation a start rolled 150° lost 64 m of height before it was level, and
-  ones rolled 160° and more were not recovered, while each solve reported
-  success.
+  It turns the short way to level whatever the spin, so it first reverses a
+  fast one: from 15 rad/s upright, up to 5 m of height lost in simulation.
+- **The guard looks at the tilt only.** Not at body rates, speed or position:
+  a vehicle inside 1.2 rad is given to the solver however fast it turns or
+  falls. The solver takes one real-time iteration per call and penalises the
+  quaternion error component by component, so from a fast tumble it can lose
+  much height while each solve succeeds: of 200 random ones in simulation (up
+  to 8 rad/s on each axis, 3 m/s) a tenth lost over 4 m, the worst 10 m, with
+  up to three changes of path. Nothing detects the ground.
+- **The guard trusts the attitude it is given.** An estimator that is wrong
+  about which way is up is believed.
 - **The trim for a steady push is not a wind estimate.** It shifts the
   tracked position by at most 0.3 m on each axis (6 m/s of wind took 0.15 m in
   simulation, 12 m/s 0.29 m) and learns only after 1 s of holding one setpoint
