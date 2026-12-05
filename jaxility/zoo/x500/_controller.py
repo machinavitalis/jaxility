@@ -5,9 +5,11 @@
 
 The solver's controls are rotor thrusts. ``<model>_controller.c`` wraps one
 solver so that a caller gives the 13-element state and gets four rotor speed
-commands [rad/s] back. It is written among the solver's generated sources, so
-:func:`jaxility.export_project` carries it and the project's Makefile compiles
-it into the solver's library.
+commands [rad/s] back on every call: the solver tracks the caller's setpoint
+brought within reach of the vehicle, and a call with no solve is answered from
+the last plan and then by a law that needs no solver. It is written among the
+solver's generated sources, so :func:`jaxility.export_project` carries it and
+the project's Makefile compiles it into the solver's library.
 """
 
 from __future__ import annotations
@@ -29,14 +31,76 @@ _HEADER = """\
  * z up. rotor_speed: four commands [rad/s], PX4 "Quadrotor X" order
  * (front-right, rear-left, front-left, rear-right), each in [0, {max_speed}].
  *
- * The setpoint must be near the vehicle: nothing here limits it. In simulation
- * a horizontal step of 10 m lost 0.7 m of height on the way, one of 15 m lost
- * 4 m and passed the setpoint, and from 17 m a solve failed.
- *
  * Not thread safe: one thread per controller object.
  */
 #ifndef {guard}
 #define {guard}
+
+/*
+ * What the solver tracks is the caller's setpoint brought within reach of the
+ * present state, again on every call: the position at most this far from the
+ * vehicle (the horizontal part and the vertical part each limited by itself),
+ * the velocity, tilt and body rates at most these, the heading at most this far
+ * from the vehicle's. A setpoint inside them is tracked as given. They limit
+ * what is tracked; nothing constrains the vehicle's own speed or tilt.
+ *
+ * To change one, define it for the compiler, for instance in the environment:
+ * CPPFLAGS=-D{upper}_CONTROLLER_REACH_XY_M=0.5 make (after make clean).
+ */
+#ifndef {upper}_CONTROLLER_REACH_XY_M
+#define {upper}_CONTROLLER_REACH_XY_M 1.0 /* m, horizontal */
+#endif
+#ifndef {upper}_CONTROLLER_REACH_UP_M
+#define {upper}_CONTROLLER_REACH_UP_M 1.0 /* m, above the vehicle */
+#endif
+#ifndef {upper}_CONTROLLER_REACH_DOWN_M
+#define {upper}_CONTROLLER_REACH_DOWN_M 1.0 /* m, below the vehicle */
+#endif
+#ifndef {upper}_CONTROLLER_SPEED_XY_M_S
+#define {upper}_CONTROLLER_SPEED_XY_M_S 2.0 /* m/s, horizontal */
+#endif
+#ifndef {upper}_CONTROLLER_SPEED_Z_M_S
+#define {upper}_CONTROLLER_SPEED_Z_M_S 2.0 /* m/s, up or down */
+#endif
+#ifndef {upper}_CONTROLLER_TILT_RAD
+#define {upper}_CONTROLLER_TILT_RAD 0.45 /* rad from level */
+#endif
+#ifndef {upper}_CONTROLLER_YAW_REACH_RAD
+#define {upper}_CONTROLLER_YAW_REACH_RAD 0.8 /* rad from the heading */
+#endif
+#ifndef {upper}_CONTROLLER_RATE_RAD_S
+#define {upper}_CONTROLLER_RATE_RAD_S 1.5 /* rad/s, each body axis */
+#endif
+
+/*
+ * A call with no solve (the solve failed, or the state cannot be used). For
+ * the first PLAN_CALLS such calls in a row the command is the last solved
+ * plan, advanced by PERIOD_S per call: set PERIOD_S to the period step is
+ * called at (the plan's stages are {stage_s} s apart). After that, or with no
+ * plan yet, a law that needs no solver: level out, brake the horizontal speed
+ * asking for at most FALLBACK_TILT_RAD of tilt, and descend at DESCENT_M_S
+ * (0 holds the height). With no usable state and no plan left, all four rotors
+ * at the hover speed, which steers nothing. Every call after a failure tries
+ * the solver again, and its command is used as soon as a solve succeeds.
+ */
+#ifndef {upper}_CONTROLLER_PERIOD_S
+#define {upper}_CONTROLLER_PERIOD_S 0.02 /* s, between calls of step */
+#endif
+#ifndef {upper}_CONTROLLER_PLAN_CALLS
+#define {upper}_CONTROLLER_PLAN_CALLS 10 /* calls with no solve, in a row */
+#endif
+#ifndef {upper}_CONTROLLER_FALLBACK_TILT_RAD
+#define {upper}_CONTROLLER_FALLBACK_TILT_RAD 0.35 /* rad from level */
+#endif
+#ifndef {upper}_CONTROLLER_DESCENT_M_S
+#define {upper}_CONTROLLER_DESCENT_M_S 0.7 /* m/s, downward */
+#endif
+
+/* Where the last step's command came from ({model}_controller_source). */
+#define {upper}_CONTROLLER_SOLVER 0   /* that call's solve */
+#define {upper}_CONTROLLER_PLAN 1     /* the last solved plan, advanced */
+#define {upper}_CONTROLLER_FALLBACK 2 /* the law that needs no solver */
+#define {upper}_CONTROLLER_BLIND 3    /* hover speed on all four rotors */
 
 #ifdef __cplusplus
 extern "C" {{
@@ -44,19 +108,23 @@ extern "C" {{
 
 typedef struct {model}_controller {model}_controller;
 
-/* NULL when the solver cannot be created. Holds the build's reference. */
+/* NULL when the solver cannot be created. Holds the build's setpoint. */
 {model}_controller *{model}_controller_create(void);
 
-/* The reference for the whole horizon. Returns 0, or -1 (reference unchanged)
- * for a value that is not finite or a quaternion of no length. */
+/* The setpoint, any distance away. Returns 0, or -1 (setpoint unchanged) for a
+ * value that is not finite or a quaternion of no length. */
 int {model}_controller_set_reference({model}_controller *c, const double x_ref[13]);
 
-/* One real-time iteration from `state`. Returns 0 and writes rotor_speed.
- * Otherwise rotor_speed is left as it was, and the return is -1 (a state that
- * cannot be used) or the acados status of the failed solve. What the vehicle
- * does then is the caller's decision. */
+/* One real-time iteration from `state`. Always writes rotor_speed, finite and
+ * within [0, {max_speed}]. Returns 0 when it is this call's solve. Otherwise it
+ * is a substitute, {model}_controller_source says which, and the return is -1
+ * (a state that cannot be used, or a solve whose answer is not a number) or
+ * the acados status of the failed solve. */
 int {model}_controller_step({model}_controller *c, const double state[13],
 {pad}double rotor_speed[4]);
+
+/* {upper}_CONTROLLER_SOLVER, _PLAN, _FALLBACK or _BLIND, of the last step. */
+int {model}_controller_source(const {model}_controller *c);
 
 void {model}_controller_free({model}_controller *c);
 
@@ -85,10 +153,25 @@ _SOURCE = """\
 #define NU {upper}_NU
 #define NH {upper}_N
 
+/* The fallback law's gains [1/s]. */
+#define VELOCITY_GAIN 1.5
+#define CLIMB_GAIN 3.0
+#define ATTITUDE_GAIN 6.0
+#define BODY_RATE_GAIN 15.0
+
+static const double stage_s = {stage_s};            /* s, between stages */
 static const double thrust_coefficient = {k_f};     /* N s^2 / rad^2 */
 static const double max_speed = {max_speed};        /* rad/s */
 static const double input_reference[NU] = {{{u_ref}}}; /* N */
-static const double build_quat[4] = {{{quat_ref}}}; /* the build's reference */
+static const double build_setpoint[NX] = {{{x_ref}}};
+
+/* The vehicle, for the law without a solver: nominal values. */
+static const double mass = {mass};       /* kg */
+static const double gravity = {gravity}; /* m/s^2 */
+static const double inertia[3] = {{{inertia}}}; /* kg m^2, principal */
+/* Rotor thrusts from [collective thrust, Mx, My, Mz]. */
+static const double allocation[NU][4] = {{
+    {allocation}}};
 
 struct {model}_controller {{
     {model}_solver_capsule *capsule;
@@ -96,9 +179,29 @@ struct {model}_controller {{
     ocp_nlp_dims *dims;
     ocp_nlp_in *in;
     ocp_nlp_out *out;
-    double reference_quat[4];
+    double setpoint[NX];  /* the caller's, as given */
+    double plan[NH][NU];  /* the last solved thrusts */
+    double last_quat[4];  /* the state's, as the solver last saw it */
+    int have_plan;
+    int missed; /* calls with no solve, in a row */
+    int source;
     int warm; /* the last solve left an iterate to start from */
 }};
+
+static double clamp(double value, double low, double high)
+{{
+    return value < low ? low : (value > high ? high : value);
+}}
+
+/* Shrink the horizontal pair (v[0], v[1]) to at most `limit` long. */
+static void clamp_horizontal(double v[2], double limit)
+{{
+    double length = sqrt(v[0] * v[0] + v[1] * v[1]);
+    if (length > limit) {{
+        v[0] *= limit / length;
+        v[1] *= limit / length;
+    }}
+}}
 
 /* Copy a state with its quaternion made unit; -1 if it cannot be used. */
 static int unit_state(const double from[NX], double to[NX])
@@ -114,6 +217,176 @@ static int unit_state(const double from[NX], double to[NX])
     if (!(norm > 1e-6) || !isfinite(norm)) return -1;
     for (i = 3; i < 7; i++) to[i] /= norm;
     return 0;
+}}
+
+/* Split q = tilt * heading, the tilt about a horizontal axis. Returns the
+ * heading [rad]; `otherwise` for an attitude upside down, which has none. */
+static double split_heading(const double q[4], double tilt[3], double otherwise)
+{{
+    double n = sqrt(q[0] * q[0] + q[3] * q[3]);
+    double c, s;
+    if (n < 1e-6) {{
+        c = cos(0.5 * otherwise);
+        s = sin(0.5 * otherwise);
+    }} else {{
+        c = q[0] / n;
+        s = q[3] / n;
+    }}
+    tilt[0] = q[0] * c + q[3] * s;
+    tilt[1] = q[1] * c - q[2] * s;
+    tilt[2] = q[1] * s + q[2] * c;
+    return 2.0 * atan2(s, c);
+}}
+
+/* The setpoint brought within reach of the state `x`; both quaternions unit. */
+static void within_reach(const double sp[NX], const double x[NX], double r[NX])
+{{
+    double d[3], tilt[3], unused[3], own, yaw, turn, lean, angle, c, s;
+    double dot = 0.0;
+    int i;
+
+    for (i = 0; i < 3; i++) d[i] = sp[i] - x[i];
+    clamp_horizontal(d, {upper}_CONTROLLER_REACH_XY_M);
+    d[2] = clamp(d[2], -({upper}_CONTROLLER_REACH_DOWN_M),
+                 {upper}_CONTROLLER_REACH_UP_M);
+    for (i = 0; i < 3; i++) r[i] = x[i] + d[i];
+
+    for (i = 7; i < NX; i++) r[i] = sp[i];
+    clamp_horizontal(r + 7, {upper}_CONTROLLER_SPEED_XY_M_S);
+    r[9] = clamp(r[9], -({upper}_CONTROLLER_SPEED_Z_M_S),
+                 {upper}_CONTROLLER_SPEED_Z_M_S);
+    for (i = 10; i < 13; i++)
+        r[i] = clamp(r[i], -({upper}_CONTROLLER_RATE_RAD_S),
+                     {upper}_CONTROLLER_RATE_RAD_S);
+
+    own = split_heading(x + 3, unused, 0.0);
+    yaw = split_heading(sp + 3, tilt, own);
+    if (x[3] * x[3] + x[6] * x[6] > 1e-12) {{
+        turn = atan2(sin(yaw - own), cos(yaw - own));
+        yaw = own + clamp(turn, -({upper}_CONTROLLER_YAW_REACH_RAD),
+                          {upper}_CONTROLLER_YAW_REACH_RAD);
+    }}
+    lean = sqrt(tilt[1] * tilt[1] + tilt[2] * tilt[2]);
+    angle = 2.0 * atan2(lean, tilt[0]);
+    if (angle > {upper}_CONTROLLER_TILT_RAD) {{
+        tilt[0] = cos(0.5 * ({upper}_CONTROLLER_TILT_RAD));
+        tilt[1] *= sin(0.5 * ({upper}_CONTROLLER_TILT_RAD)) / lean;
+        tilt[2] *= sin(0.5 * ({upper}_CONTROLLER_TILT_RAD)) / lean;
+    }}
+    c = cos(0.5 * yaw);
+    s = sin(0.5 * yaw);
+    r[3] = tilt[0] * c;
+    r[4] = tilt[1] * c + tilt[2] * s;
+    r[5] = tilt[2] * c - tilt[1] * s;
+    r[6] = tilt[0] * s;
+
+    /* q and -q are one attitude: take the one on the state's side, which the
+     * componentwise cost measures the short way round. */
+    for (i = 3; i < 7; i++) dot += r[i] * x[i];
+    if (dot < 0.0)
+        for (i = 3; i < 7; i++) r[i] = -r[i];
+}}
+
+static void to_speeds(const double thrust[NU], double rotor_speed[NU])
+{{
+    int i;
+    for (i = 0; i < NU; i++) {{
+        /* The solver holds its bounds to its tolerance; the command exactly. */
+        double speed =
+            thrust[i] > 0.0 ? sqrt(thrust[i] / thrust_coefficient) : 0.0;
+        rotor_speed[i] = speed < max_speed ? speed : max_speed;
+    }}
+}}
+
+/* Level out, brake and descend, with no solver; -1 if it cannot be computed. */
+static int fallback(const double x[NX], double thrust[NU])
+{{
+    const double w = x[3], qx = x[4], qy = x[5], qz = x[6];
+    const double *v = x + 7, *rate = x + 10;
+    /* Body to world. */
+    const double R[3][3] = {{
+        {{1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - w * qz),
+         2 * (qx * qz + w * qy)}},
+        {{2 * (qx * qy + w * qz), 1 - 2 * (qx * qx + qz * qz),
+         2 * (qy * qz - w * qx)}},
+        {{2 * (qx * qz - w * qy), 2 * (qy * qz + w * qx),
+         1 - 2 * (qx * qx + qy * qy)}}}};
+    const double highest = thrust_coefficient * max_speed * max_speed;
+    double f[3], want[3], moment[3], error[2], yaw[NU];
+    double length, lean, angle, total, room = 1.0;
+    int i;
+
+    /* The force per mass wanted, in world axes. */
+    f[0] = -VELOCITY_GAIN * v[0];
+    f[1] = -VELOCITY_GAIN * v[1];
+    f[2] = gravity + CLIMB_GAIN * (-({upper}_CONTROLLER_DESCENT_M_S) - v[2]);
+    f[2] = clamp(f[2], 0.5 * gravity, 1.5 * gravity);
+    clamp_horizontal(f, f[2] * tan({upper}_CONTROLLER_FALLBACK_TILT_RAD));
+    length = sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+
+    /* Its direction in body axes, and the turn that takes the body's z there. */
+    for (i = 0; i < 3; i++)
+        want[i] = (R[0][i] * f[0] + R[1][i] * f[1] + R[2][i] * f[2]) / length;
+    lean = sqrt(want[0] * want[0] + want[1] * want[1]);
+    angle = atan2(lean, want[2]);
+    error[0] = lean > 1e-9 ? -want[1] / lean * angle : angle; /* inverted: roll */
+    error[1] = lean > 1e-9 ? want[0] / lean * angle : 0.0;
+
+    /* The wanted force along the present axis, never so little that the rotors
+     * cannot be told apart to turn the vehicle. */
+    total = clamp(mass * length * want[2], 0.3 * mass * gravity, 3.0 * highest);
+
+    moment[0] = inertia[0] * BODY_RATE_GAIN *
+                    (ATTITUDE_GAIN * error[0] - rate[0]) +
+                (inertia[2] - inertia[1]) * rate[1] * rate[2];
+    moment[1] = inertia[1] * BODY_RATE_GAIN *
+                    (ATTITUDE_GAIN * error[1] - rate[1]) +
+                (inertia[0] - inertia[2]) * rate[2] * rate[0];
+    moment[2] = -inertia[2] * BODY_RATE_GAIN * rate[2];
+
+    /* Collective, roll and pitch first; yaw in the room that is left. */
+    for (i = 0; i < NU; i++) {{
+        thrust[i] = clamp(allocation[i][0] * total +
+                              allocation[i][1] * moment[0] +
+                              allocation[i][2] * moment[1],
+                          0.0, highest);
+        yaw[i] = allocation[i][3] * moment[2];
+    }}
+    for (i = 0; i < NU; i++) {{
+        if (yaw[i] > 0.0) room = fmin(room, (highest - thrust[i]) / yaw[i]);
+        if (yaw[i] < 0.0) room = fmin(room, -thrust[i] / yaw[i]);
+    }}
+    for (i = 0; i < NU; i++) {{
+        thrust[i] += room * yaw[i];
+        if (!isfinite(thrust[i])) return -1;
+    }}
+    return 0;
+}}
+
+/* The command of a call with no solve; `x` is NULL for an unusable state. */
+static int without_solve({model}_controller *c, int status, const double *x,
+                         double rotor_speed[NU])
+{{
+    double thrust[NU];
+    int i, stage;
+    if (c->missed <= {upper}_CONTROLLER_PLAN_CALLS) c->missed++;
+    /* The next solve starts from its state, not from an iterate left behind. */
+    c->warm = 0;
+
+    if (c->have_plan && c->missed <= {upper}_CONTROLLER_PLAN_CALLS) {{
+        stage = (int)(c->missed * (({upper}_CONTROLLER_PERIOD_S) / stage_s) +
+                      1e-9);
+        to_speeds(c->plan[stage < NH ? stage : NH - 1], rotor_speed);
+        c->source = {upper}_CONTROLLER_PLAN;
+    }} else if (x != NULL && fallback(x, thrust) == 0) {{
+        to_speeds(thrust, rotor_speed);
+        c->source = {upper}_CONTROLLER_FALLBACK;
+    }} else {{
+        for (i = 0; i < NU; i++) thrust[i] = 0.25 * mass * gravity;
+        to_speeds(thrust, rotor_speed);
+        c->source = {upper}_CONTROLLER_BLIND;
+    }}
+    return status;
 }}
 
 {model}_controller *{model}_controller_create(void)
@@ -134,39 +407,44 @@ static int unit_state(const double from[NX], double to[NX])
     c->dims = {model}_acados_get_nlp_dims(c->capsule);
     c->in = {model}_acados_get_nlp_in(c->capsule);
     c->out = {model}_acados_get_nlp_out(c->capsule);
-    /* Only its side of the sphere is used, until a reference is set. */
-    {{
-        int i;
-        for (i = 0; i < 4; i++) c->reference_quat[i] = build_quat[i];
+    /* The build's own, until one is set. */
+    if (unit_state(build_setpoint, c->setpoint) != 0) {{
+        {model}_controller_free(c);
+        return NULL;
     }}
     return c;
 }}
 
 int {model}_controller_set_reference({model}_controller *c, const double x_ref[NX])
 {{
-    double yref[NX + NU];
-    int i, k;
-    if (unit_state(x_ref, yref) != 0) return -1;
-    for (i = 0; i < NU; i++) yref[NX + i] = input_reference[i];
-    for (i = 0; i < 4; i++) c->reference_quat[i] = yref[3 + i];
-    for (k = 0; k < NH; k++)
-        ocp_nlp_cost_model_set(c->config, c->dims, c->in, k, "yref", yref);
-    ocp_nlp_cost_model_set(c->config, c->dims, c->in, NH, "yref", yref);
+    double unit[NX];
+    int i;
+    if (unit_state(x_ref, unit) != 0) return -1;
+    for (i = 0; i < NX; i++) c->setpoint[i] = unit[i];
     return 0;
 }}
 
 int {model}_controller_step({model}_controller *c, const double state[NX],
 {pad}double rotor_speed[NU])
 {{
-    double x[NX], u[NU], guess[NU], dot = 0.0;
+    double x[NX], yref[NX + NU], plan[NH][NU], guess[NU], dot = 0.0;
     int i, k, status;
-    if (unit_state(state, x) != 0) return -1;
+    if (unit_state(state, x) != 0)
+        return without_solve(c, -1, NULL, rotor_speed);
 
-    /* q and -q are one attitude: take the one on the reference's side, which
-     * the componentwise cost measures the short way round. */
-    for (i = 0; i < 4; i++) dot += x[3 + i] * c->reference_quat[i];
-    if (dot < 0.0)
-        for (i = 3; i < 7; i++) x[i] = -x[i];
+    /* The iterate carries a quaternion sign: keep the state on its side, so a
+     * source that flips between q and -q does not upset the next solve. */
+    if (c->warm) {{
+        for (i = 3; i < 7; i++) dot += x[i] * c->last_quat[i - 3];
+        if (dot < 0.0)
+            for (i = 3; i < 7; i++) x[i] = -x[i];
+    }}
+
+    within_reach(c->setpoint, x, yref);
+    for (i = 0; i < NU; i++) yref[NX + i] = input_reference[i];
+    for (k = 0; k < NH; k++)
+        ocp_nlp_cost_model_set(c->config, c->dims, c->in, k, "yref", yref);
+    ocp_nlp_cost_model_set(c->config, c->dims, c->in, NH, "yref", yref);
 
     ocp_nlp_constraints_model_set(c->config, c->dims, c->in, c->out, 0, "lbx", x);
     ocp_nlp_constraints_model_set(c->config, c->dims, c->in, c->out, 0, "ubx", x);
@@ -180,19 +458,27 @@ int {model}_controller_step({model}_controller *c, const double state[NX],
     }}
 
     status = {model}_acados_solve(c->capsule);
-    c->warm = 0;
-    if (status != 0) return status;
-    ocp_nlp_out_get(c->config, c->dims, c->out, 0, "u", u);
-    for (i = 0; i < NU; i++)
-        if (!isfinite(u[i])) return -1;
-    c->warm = 1;
-
-    for (i = 0; i < NU; i++) {{
-        /* The solver holds its bounds to its tolerance; the command exactly. */
-        double speed = u[i] > 0.0 ? sqrt(u[i] / thrust_coefficient) : 0.0;
-        rotor_speed[i] = speed < max_speed ? speed : max_speed;
+    for (k = 0; status == 0 && k < NH; k++) {{
+        ocp_nlp_out_get(c->config, c->dims, c->out, k, "u", plan[k]);
+        for (i = 0; i < NU; i++)
+            if (!isfinite(plan[k][i])) status = -1;
     }}
+    if (status != 0) return without_solve(c, status, x, rotor_speed);
+
+    for (k = 0; k < NH; k++)
+        for (i = 0; i < NU; i++) c->plan[k][i] = plan[k][i];
+    for (i = 0; i < 4; i++) c->last_quat[i] = x[3 + i];
+    c->have_plan = 1;
+    c->missed = 0;
+    c->warm = 1;
+    c->source = {upper}_CONTROLLER_SOLVER;
+    to_speeds(c->plan[0], rotor_speed);
     return 0;
+}}
+
+int {model}_controller_source(const {model}_controller *c)
+{{
+    return c->source;
 }}
 
 void {model}_controller_free({model}_controller *c)
@@ -212,6 +498,11 @@ def controller_sources(
     max_speed: float,
     input_reference: Sequence[float],
     state_reference: Sequence[float],
+    stage_s: float,
+    mass: float,
+    inertia: Sequence[float],
+    gravity: float,
+    allocation: Sequence[Sequence[float]],
 ) -> dict[str, str]:
     """``{file name: C source}`` of the rotor speed controller for ``model``.
 
@@ -226,19 +517,37 @@ def controller_sources(
     input_reference
         The thrust per rotor the input cost is about [N], four values.
     state_reference
-        The reference the solver is built with, thirteen values.
+        The setpoint the solver is built with, thirteen values.
+    stage_s
+        Time between the plan's stages [s].
+    mass, inertia, gravity
+        The vehicle, for the law without a solver [kg, kg m^2, m/s^2].
+    allocation
+        The 4x4 matrix from ``[T, Mx, My, Mz]`` to rotor thrusts [N].
     """
-    pad = " " * len(f"int {model}_controller_step(")
-    common = {"model": model, "max_speed": repr(float(max_speed)), "pad": pad}
+
+    def values(row: Sequence[float]) -> str:
+        return ", ".join(repr(float(v)) for v in row)
+
+    common = {
+        "model": model,
+        "upper": model.upper(),
+        "max_speed": repr(float(max_speed)),
+        "stage_s": repr(float(stage_s)),
+        "pad": " " * len(f"int {model}_controller_step("),
+    }
     return {
         f"{model}_controller.h": _HEADER.format(
             guard=f"{model.upper()}_CONTROLLER_H", **common
         ),
         f"{model}_controller.c": _SOURCE.format(
-            upper=model.upper(),
             k_f=repr(float(k_f)),
-            u_ref=", ".join(repr(float(v)) for v in input_reference),
-            quat_ref=", ".join(repr(float(v)) for v in state_reference[3:7]),
+            u_ref=values(input_reference),
+            x_ref=values(state_reference),
+            mass=repr(float(mass)),
+            gravity=repr(float(gravity)),
+            inertia=values(inertia),
+            allocation=",\n    ".join(f"{{{values(row)}}}" for row in allocation),
             **common,
         ),
     }

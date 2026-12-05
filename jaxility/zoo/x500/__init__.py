@@ -17,7 +17,9 @@ geometry turns them into collective thrust and body moments::
 
 So the solver bounds each rotor between zero and ``k_f`` times its highest
 speed squared. The build also writes ``x500_controller.c``
-(:mod:`._controller`), whose step returns the four rotor speed commands.
+(:mod:`._controller`), whose step returns the four rotor speed commands on
+every call: it limits the setpoint it tracks, and answers a call with no solve
+from the last plan, then from a law that needs no solver.
 
 Not modelled by the controller: the motors' speed lag, rotor drag, wind and the
 battery.
@@ -119,13 +121,21 @@ class _X500Config(ZooDeploymentConfig):
 
     def controller_sources(self, spec) -> dict[str, str]:
         """``x500_controller.c`` and ``.h`` for the solver built from ``spec``."""
+        import numpy as np
+
         upstream = _upstream()
+        vehicle = reduced_params(upstream.load())
         return controller_sources(
             model=spec.name,
             k_f=float(upstream.K_F),
             max_speed=float(upstream.MAX_SPEED),
             input_reference=spec.input_reference,
             state_reference=spec.state_reference,
+            stage_s=spec.time_horizon_s / spec.horizon_steps,
+            mass=vehicle["m"],
+            inertia=vehicle["I"],
+            gravity=vehicle["g"],
+            allocation=np.linalg.inv(_mixer(upstream.rotors())).tolist(),
         )
 
 

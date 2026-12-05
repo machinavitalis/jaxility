@@ -5,8 +5,9 @@
 
 The project of a ``pi5`` build is compiled in the toolchain image's container
 and its generated C controller called there: hover commands the hover speeds,
-a setpoint far below commands zero. The container is not a Cortex-A76 and
-nothing here has run on a board.
+a setpoint far below is tracked as one 1 m below, and a solve that fails is
+answered by the fallback law. The container is not a Cortex-A76 and nothing
+here has run on a board.
 
 Skips without Docker and the local ``jaxility-cross-aarch64`` image, with the
 Pi 5's compiler on ``PATH``, without acados' ``t_renderer``, or with a
@@ -68,25 +69,32 @@ _CALLER = r"""
 #include <stdio.h>
 #include "x500_controller.h"
 
-int main(void)
+/* One step of a fresh controller: status, source, four speeds. */
+static int once(const double *setpoint, const double *state)
 {
-    double x[13] = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    double below[13] = {0, 0, -100, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     double speed[4];
-    int i;
+    int i, status;
     x500_controller *c = x500_controller_create();
     if (c == NULL) return 1;
-    if (x500_controller_step(c, x, speed) != 0) return 2;
-    for (i = 0; i < 4; i++) printf("%.6f ", speed[i]);
-    printf("\n");
-    x500_controller_free(c);
-    c = x500_controller_create();
-    if (c == NULL || x500_controller_set_reference(c, below) != 0) return 3;
-    if (x500_controller_step(c, x, speed) != 0) return 4;
-    for (i = 0; i < 4; i++) printf("%.6f ", speed[i]);
+    if (setpoint != NULL && x500_controller_set_reference(c, setpoint) != 0)
+        return 2;
+    status = x500_controller_step(c, state, speed);
+    printf("%d %d", status, x500_controller_source(c));
+    for (i = 0; i < 4; i++) printf(" %.6f", speed[i]);
     printf("\n");
     x500_controller_free(c);
     return 0;
+}
+
+int main(void)
+{
+    double x[13] = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    double near_below[13] = {0, 0, -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    double far_below[13] = {0, 0, -100, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    /* A speed no solve copes with: the fallback law answers. */
+    double hopeless[13] = {0, 0, 0, 1, 0, 0, 0, 1e8, 0, 0, 0, 0, 0};
+    return once(NULL, x) || once(near_below, x) || once(far_below, x) ||
+           once(NULL, hopeless);
 }
 """
 
@@ -129,10 +137,14 @@ def test_the_pi5_project_s_controller_runs_in_the_image(tmp_path: Path) -> None:
         f"-Wl,-rpath,{project}",
         "-lm",
     )
-    hover, far_below = (
+    hover, near, far, failed = (
         [float(v) for v in line.split()]
-        for line in run(str(project / "caller")).strip().splitlines()[-2:]
+        for line in run(str(project / "caller")).strip().splitlines()[-4:]
     )
 
-    assert hover == pytest.approx([769.5635] * 4, abs=1e-2)
-    assert far_below == pytest.approx([0.0] * 4, abs=1e-2)
+    assert hover == pytest.approx([0, 0] + [769.5635] * 4, abs=1e-2)
+    assert far == pytest.approx(near, abs=1e-6)
+    assert max(far[2:]) < 700.0  # and it is a descent
+    status, source, *speeds = failed
+    assert status > 0 and source == 2  # X500_CONTROLLER_FALLBACK
+    assert all(0.0 <= speed <= 1000.0 for speed in speeds)

@@ -6,6 +6,9 @@
 The project the build exports is compiled with ``make`` and its C functions are
 called with the state of Jaxterity's ``rotor_dynamics``, which has the rotor
 drag the controller's model leaves out. Nominal values, simulation only.
+
+A solve is made to fail by crossing the solver's own thrust bounds from here,
+which needs the controller object's first member to be the solver's capsule.
 """
 
 from __future__ import annotations
@@ -33,6 +36,9 @@ SUBSTEPS = 10  # RK4 steps of the plant per controller step
 
 _STATE = ctypes.POINTER(ctypes.c_double)
 HOVER = np.array([0.0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+HOVER_SPEED = 769.5635  # rad/s, each rotor
+# Where a command came from, as the header numbers them.
+SOLVER, PLAN, FALLBACK, BLIND = 0, 1, 2, 3
 
 
 def _array(values) -> np.ndarray:
@@ -41,6 +47,18 @@ def _array(values) -> np.ndarray:
 
 def _ptr(array: np.ndarray):
     return array.ctypes.data_as(_STATE)
+
+
+def _at(position=(0, 0, 0), q=(1, 0, 0, 0), velocity=(0, 0, 0), rate=(0, 0, 0)):
+    """A state, or a setpoint."""
+    return _array([*position, *q, *velocity, *rate])
+
+
+def _about(axis: int, angle: float) -> tuple[float, ...]:
+    """The quaternion of a turn of ``angle`` rad about x, y or z (0, 1, 2)."""
+    q = [np.cos(angle / 2), 0.0, 0.0, 0.0]
+    q[1 + axis] = np.sin(angle / 2)
+    return tuple(q)
 
 
 class _Controller:
@@ -63,6 +81,44 @@ class _Controller:
             self.handle, _ptr(_array(state)), _ptr(speeds)
         )
         return status, speeds
+
+    def source(self) -> int:
+        self.lib.x500_controller_source.argtypes = [ctypes.c_void_p]
+        return self.lib.x500_controller_source(self.handle)
+
+    def _solver_part(self, name: str) -> int:
+        capsule = ctypes.cast(self.handle, ctypes.POINTER(ctypes.c_void_p))[0]
+        get = getattr(self.lib, f"x500_acados_get_nlp_{name}")
+        get.argtypes, get.restype = [ctypes.c_void_p], ctypes.c_void_p
+        return get(capsule)
+
+    def break_solver(self, broken: bool = True) -> None:
+        """A lowest thrust above the highest: no solve succeeds until undone."""
+        parts = [self._solver_part(n) for n in ("config", "dims", "in", "out")]
+        lowest = np.full(4, 100.0 if broken else 0.0)
+        set_ = self.lib.ocp_nlp_constraints_model_set
+        set_.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_char_p, _STATE]
+        set_(*parts, 0, b"lbu", _ptr(lowest))
+
+    def planned_speeds(self, stage: int) -> np.ndarray:
+        """The rotor speeds of ``stage`` of the solver's present plan."""
+        from jaxterity.zoo import x500
+
+        parts = [self._solver_part(n) for n in ("config", "dims", "out")]
+        thrusts = np.zeros(4)
+        get = self.lib.ocp_nlp_out_get
+        get.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_char_p, _STATE]
+        get(*parts, stage, b"u", _ptr(thrusts))
+        return np.minimum(np.sqrt(np.maximum(thrusts, 0) / x500.K_F), x500.MAX_SPEED)
+
+    def tracked_reference(self) -> np.ndarray:
+        """What the last step gave the solver to track: state, then thrusts."""
+        parts = [self._solver_part(n) for n in ("config", "dims", "in")]
+        reference = np.zeros(17)
+        get = self.lib.ocp_nlp_cost_model_get
+        get.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_char_p, _STATE]
+        get(*parts, 0, b"yref", _ptr(reference))
+        return reference
 
     def __del__(self) -> None:
         if getattr(self, "handle", None):
@@ -143,6 +199,12 @@ def _fly(lib, plant, *, reference=HOVER, start=HOVER, seconds=6.0):
     return np.array(states), np.array(commands)
 
 
+def _tilt(states: np.ndarray) -> np.ndarray:
+    """The angle between the body's z axis and the world's, rad."""
+    up = 1 - 2 * (states[..., 4] ** 2 + states[..., 5] ** 2)
+    return np.arccos(np.clip(up, -1.0, 1.0))
+
+
 def _last_outside(error: np.ndarray, band: float) -> float:
     """The time after which ``error`` stays within ``band``, s."""
     outside = np.nonzero(error > band)[0]
@@ -204,18 +266,236 @@ def test_one_metre_step_settles(built, plant, axis: int) -> None:
     [(2, 100.0, 1000.0), (2, -100.0, 0.0)],
     ids=["far above", "far below"],
 )
-def test_a_demand_no_rotor_set_meets_ends_at_the_bounds(
-    built, index: int, value: float, expected: float
+def test_a_far_demand_stays_within_the_rotor_bounds(
+    built, plant, index: int, value: float, expected: float
 ) -> None:
+    """The first second of a climb or a descent of 100 m reaches a bound and
+    passes neither."""
     reference = HOVER.copy()
     reference[index] = value
-    controller = _Controller(built[1], reference)
+    _, commands = _fly(built[1], plant, reference=reference, seconds=1.0)
 
-    for _ in range(3):
-        status, speeds = controller.step(HOVER)
+    assert commands.min() >= 0.0 and commands.max() <= 1000.0
+    assert np.abs(commands - expected).min() < 1e-2
+
+
+# setpoint, seconds flown, time by which it stays within 5 cm
+FAR_STEPS = {
+    "10 m ahead": ((10, 0, 0), 15.0, 8.0),
+    "20 m ahead": ((20, 0, 0), 22.0, 15.0),
+    "50 m ahead": ((50, 0, 0), 42.0, 36.0),
+    "10 m up": ((0, 0, 10), 12.0, 7.0),
+    "10 m down": ((0, 0, -10), 12.0, 7.0),
+}
+
+
+@pytest.mark.parametrize("name", FAR_STEPS)
+def test_a_far_step_arrives_and_settles(built, plant, name: str) -> None:
+    """No failed solve, no rotor bound passed; the height lost and the
+    overshoot under 2 cm, the tilt under 35 degrees, the speed under 2.5 m/s."""
+    target, seconds, by = FAR_STEPS[name]
+    target = np.array(target, dtype=float)
+    length = np.linalg.norm(target)
+    states, commands = _fly(  # _fly asserts the status of every call
+        built[1], plant, reference=_at(target), seconds=seconds
+    )
+
+    position = states[:, :3]
+    assert commands.min() >= 0.0 and commands.max() <= 1000.0
+    assert position[:, 2].min() > min(target[2], 0.0) - 0.02  # height lost
+    assert (position @ target / length).max() < length + 0.02  # overshoot
+    distance = np.linalg.norm(position - target, axis=1)
+    assert _last_outside(distance, 0.05) <= by
+    assert distance[-1] < 1e-2
+    assert _tilt(states).max() < np.radians(35.0)
+    assert np.linalg.norm(states[:, 7:10], axis=1).max() < 2.5
+
+
+def test_a_far_setpoint_with_another_heading_is_reached(built, plant) -> None:
+    target = _at((10, 0, 3), _about(2, np.pi))
+    states, commands = _fly(built[1], plant, reference=target, seconds=15.0)
+
+    assert commands.min() >= 0.0 and commands.max() <= 1000.0
+    assert np.linalg.norm(states[-1, :3] - target[:3]) < 1e-2
+    assert abs(states[-1, 6]) > np.cos(np.radians(0.5))  # half a turn about z
+    assert _tilt(states).max() < np.radians(35.0)
+
+
+def test_a_setpoint_far_in_every_part_is_flown_at_the_limits(built, plant) -> None:
+    wild = _at((1e6, -1e6, 1e6), (0.1, 0.7, -0.5, 0.3), (1e3, 1e3, -1e3), (50,) * 3)
+    states, commands = _fly(built[1], plant, reference=wild, seconds=10.0)
+
+    assert commands.min() >= 0.0 and commands.max() <= 1000.0
+    assert _tilt(states).max() < np.radians(35.0)
+    assert np.linalg.norm(states[:, 7:10], axis=1).max() < 4.0
+
+
+# name: (setpoint beyond a limit, the same at the limit, the same short of it)
+_FROM = _at((3.0, -2.0, 5.0))
+_P = _FROM[:3]
+LIMITS = {
+    "reach, horizontal": (
+        _at(_P + (30, 40, 0)),
+        _at(_P + (0.6, 0.8, 0)),
+        _at(_P + (0.54, 0.72, 0)),
+    ),
+    "reach, up": (_at(_P + (0, 0, 30)), _at(_P + (0, 0, 1)), _at(_P + (0, 0, 0.9))),
+    "reach, down": (_at(_P - (0, 0, 30)), _at(_P - (0, 0, 1)), _at(_P - (0, 0, 0.9))),
+    "speed, horizontal": (
+        _at(_P, velocity=(30, 40, 0)),
+        _at(_P, velocity=(1.2, 1.6, 0)),
+        _at(_P, velocity=(1.08, 1.44, 0)),
+    ),
+    "speed, up": (
+        _at(_P, velocity=(0, 0, 30)),
+        _at(_P, velocity=(0, 0, 2.0)),
+        _at(_P, velocity=(0, 0, 1.8)),
+    ),
+    "speed, down": (
+        _at(_P, velocity=(0, 0, -30)),
+        _at(_P, velocity=(0, 0, -2.0)),
+        _at(_P, velocity=(0, 0, -1.8)),
+    ),
+    "tilt": (
+        _at(_P, _about(0, 2.0)),
+        _at(_P, _about(0, 0.45)),
+        _at(_P, _about(0, 0.4)),
+    ),
+    "heading": (
+        _at(_P, _about(2, 2.5)),
+        _at(_P, _about(2, 0.8)),
+        _at(_P, _about(2, 0.7)),
+    ),
+    "body rate": (
+        _at(_P, rate=(50, -50, 50)),
+        _at(_P, rate=(1.5, -1.5, 1.5)),
+        _at(_P, rate=(1.35, -1.35, 1.35)),
+    ),
+}
+
+
+# From rest, a 1 m climb or descent asks for more than the rotors have: these
+# two start on their way, so that the limit shows in the command.
+VERTICAL_SPEED = {"reach, up": 1.5, "reach, down": -1.5}
+
+
+@pytest.mark.parametrize("name", LIMITS)
+def test_a_setpoint_beyond_a_limit_is_tracked_at_the_limit(built, name: str) -> None:
+    state = _FROM.copy()
+    state[9] = VERTICAL_SPEED.get(name, 0.0)
+    commands = []
+    for setpoint in LIMITS[name]:
+        status, speeds = _Controller(built[1], setpoint).step(state)
         assert status == 0
-        assert speeds.min() >= 0.0 and speeds.max() <= 1000.0
-        np.testing.assert_allclose(speeds, expected, rtol=0.0, atol=1e-2)
+        commands.append(speeds)
+    beyond, at, short = commands
+
+    np.testing.assert_allclose(beyond, at, rtol=0.0, atol=1e-6)
+    assert np.abs(short - at).max() > 0.5  # rad/s: the limit is not lower
+
+
+LIMIT_DEFAULTS = {
+    "REACH_XY_M": 1.0,
+    "REACH_UP_M": 1.0,
+    "REACH_DOWN_M": 1.0,
+    "SPEED_XY_M_S": 2.0,
+    "SPEED_Z_M_S": 2.0,
+    "TILT_RAD": 0.45,
+    "YAW_REACH_RAD": 0.8,
+    "RATE_RAD_S": 1.5,
+    "PERIOD_S": 0.02,
+    "PLAN_CALLS": 10,
+    "FALLBACK_TILT_RAD": 0.35,
+    "DESCENT_M_S": 0.7,
+}
+
+
+def test_each_limit_is_named_with_its_unit_in_the_header_and_readme(built) -> None:
+    import re
+
+    import jaxility.zoo.x500
+
+    header = built[0].solver.ocp.code_gen_opts.code_export_directory
+    header = (Path(header) / "x500_controller.h").read_text()
+    readme = (Path(jaxility.zoo.x500.__file__).parent / "README.md").read_text()
+    for name, value in LIMIT_DEFAULTS.items():
+        macro = f"X500_CONTROLLER_{name}"
+        line = re.search(rf"#define {macro} (\S+) /\* .+ \*/", header)
+        assert line, macro
+        assert float(line.group(1)) == value, macro
+        assert macro in readme, macro
+
+
+def test_the_tracked_attitude_is_on_the_state_s_side(built) -> None:
+    """q and -q are one attitude, and the componentwise cost goes the short way
+    only to the nearer of the two: nearly inverted, that is not the one the
+    setpoint was written with."""
+    state = _at(q=_about(0, np.radians(170)))
+    controller = _Controller(built[1], _at(q=_about(0, -0.4)))
+    controller.step(state)
+
+    tracked = controller.tracked_reference()
+    assert tracked[3:7] @ state[3:7] > 0.0
+    np.testing.assert_allclose(tracked[3:7], np.negative(_about(0, -0.4)), atol=1e-12)
+
+
+def test_a_flipped_quaternion_sign_between_calls_changes_nothing(built) -> None:
+    state = _at((0.2, -0.1, 0.1), _about(0, 0.1))
+    flipped = state.copy()
+    flipped[3:7] *= -1
+    commands = []
+    for second in (state, flipped):
+        controller = _Controller(built[1])
+        assert controller.step(state)[0] == 0
+        status, speeds = controller.step(second)
+        assert status == 0
+        commands.append(speeds)
+
+    np.testing.assert_allclose(commands[1], commands[0], rtol=0.0, atol=1e-6)
+
+
+@pytest.fixture(scope="module")
+def overridden(built, tmp_path_factory: pytest.TempPathFactory):
+    """The same project compiled with two limits given to the compiler."""
+    project = Path(built[1]._name).parent
+    copy = tmp_path_factory.mktemp("x500_overridden") / "project"
+    shutil.copytree(project, copy)
+    flags = "-DX500_CONTROLLER_REACH_XY_M=0.5 -DX500_CONTROLLER_DESCENT_M_S=0.0"
+    for target in ("clean", Path(built[1]._name).name):
+        done = subprocess.run(
+            ["make", "-C", str(copy), target],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "CPPFLAGS": flags},
+            timeout=600,
+            check=False,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+    lib = ctypes.CDLL(str(copy / Path(built[1]._name).name))
+    lib.x500_controller_create.restype = ctypes.c_void_p
+    lib.x500_controller_set_reference.argtypes = [ctypes.c_void_p, _STATE]
+    lib.x500_controller_step.argtypes = [ctypes.c_void_p, _STATE, _STATE]
+    lib.x500_controller_free.argtypes = [ctypes.c_void_p]
+    return lib
+
+
+def test_a_limit_given_to_the_compiler_is_the_one_used(built, overridden) -> None:
+    _, beyond = _Controller(overridden, _at((10, 0, 0))).step(HOVER)
+    _, half = _Controller(built[1], _at((0.5, 0, 0))).step(HOVER)
+
+    np.testing.assert_allclose(beyond, half, rtol=0.0, atol=1e-6)
+
+
+def test_with_no_descent_speed_the_fallback_holds_the_height(overridden, plant) -> None:
+    controller = _Controller(overridden)
+    controller.break_solver()
+    state = _at(velocity=(0, 0, 1.0))
+    for _ in range(round(4.0 / PERIOD_S)):
+        _, speeds = controller.step(state)
+        assert controller.source() == FALLBACK
+        state = plant(state, speeds)
+
+    assert abs(state[9]) < 0.01
 
 
 def test_a_spin_no_rotor_set_stops_at_once_stays_within_bounds(built) -> None:
@@ -298,45 +578,132 @@ def test_a_build_reference_of_the_other_quaternion_sign(built, tmp_path: Path) -
     [(0, np.nan), (12, np.inf), (3, 0.0)],
     ids=["nan", "inf", "no quaternion"],
 )
-def test_a_state_that_cannot_be_used_gives_no_command(
+def test_a_state_that_cannot_be_used_still_has_a_command(
     built, index: int, value: float
 ) -> None:
+    """With no plan yet, the hover speed on all four; with one, the plan."""
     controller = _Controller(built[1])
     state = HOVER.copy()
     state[index] = value
 
     status, speeds = controller.step(state)
-    assert status == -1
-    assert speeds.tolist() == [-7.0] * 4  # untouched
+    assert (status, controller.source()) == (-1, BLIND)
+    np.testing.assert_allclose(speeds, HOVER_SPEED, rtol=0.0, atol=1e-2)
     assert controller.set_reference(state) == -1
-    # The reference is unchanged and the next good state is flown.
+    # The setpoint is unchanged and the next good state is flown.
     status, speeds = controller.step(HOVER)
-    assert status == 0
-    np.testing.assert_allclose(speeds, 769.5635, rtol=0.0, atol=1e-2)
+    assert (status, controller.source()) == (0, SOLVER)
+    np.testing.assert_allclose(speeds, HOVER_SPEED, rtol=0.0, atol=1e-2)
+
+    status, speeds = controller.step(state)
+    assert (status, controller.source()) == (-1, PLAN)
+    np.testing.assert_allclose(speeds, HOVER_SPEED, rtol=0.0, atol=1e-2)
+    # The plan runs out, and with no state there is nothing to steer by.
+    for _ in range(10):
+        status, speeds = controller.step(state)
+    assert (status, controller.source()) == (-1, BLIND)
 
 
-def test_a_failed_solve_gives_no_command(built, plant) -> None:
-    """A setpoint 100 m away is more than this linearised solver takes: the QP
-    fails, the caller gets the status and the commands are left alone."""
-    from jaxterity.zoo import x500
+def test_a_failed_solve_is_answered_from_the_plan_then_the_fallback(built) -> None:
+    controller = _Controller(built[1], _at((3, 0, 1)))
+    assert controller.step(HOVER)[0] == 0
+    # Stages are 50 ms apart and calls 20 ms: call n gets stage floor(0.4 n).
+    stages = [0, 0, 1, 1, 2, 2, 2, 3, 3, 4]
+    planned = [controller.planned_speeds(k) for k in range(5)]
+    assert np.abs(planned[4] - planned[0]).max() > 1.0  # the plan moves
+    controller.break_solver()
 
-    reference = HOVER.copy()
-    reference[0] = 100.0
-    controller = _Controller(built[1], reference)
-    state, speeds = HOVER.copy(), np.full(4, -7.0)
-    for _ in range(round(3.0 / PERIOD_S)):
-        before = speeds.copy()
-        status, speeds = controller.step(state, speeds)
-        if status != 0:
-            break
+    for stage in stages:
+        status, speeds = controller.step(HOVER)
+        assert status > 0 and controller.source() == PLAN
+        np.testing.assert_allclose(speeds, planned[stage], rtol=0.0, atol=1e-6)
+    for _ in range(20):
+        status, speeds = controller.step(HOVER)
+        assert status > 0 and controller.source() == FALLBACK
+        assert speeds.min() >= 0.0 and speeds.max() <= 1000.0
+        # Level and at rest, to start down: below hover, all four alike.
+        assert 600.0 < speeds.min() and speeds.max() < 700.0
+        assert np.ptp(speeds) < 1e-6
+
+    controller.break_solver(False)
+    status, speeds = controller.step(HOVER)
+    assert (status, controller.source()) == (0, SOLVER)
+    _, fresh = _Controller(built[1], _at((3, 0, 1))).step(HOVER)
+    np.testing.assert_allclose(speeds, fresh, rtol=0.0, atol=1e-6)
+    # The count starts again: the next failure is answered from the new plan.
+    controller.break_solver()
+    controller.step(HOVER)
+    assert controller.source() == PLAN
+
+
+def _fly_without_solver(controller, plant, state, seconds: float):
+    """States and commands of a flight on which no solve succeeds."""
+    controller.break_solver()
+    states, commands = [state], []
+    for _ in range(round(seconds / PERIOD_S)):
+        status, speeds = controller.step(states[-1])
+        assert status > 0
+        commands.append(speeds)
+        states.append(plant(states[-1], speeds))
+    controller.break_solver(False)
+    return np.array(states), np.array(commands)
+
+
+def test_the_fallback_levels_stops_and_descends_and_the_solver_returns(
+    built, plant
+) -> None:
+    """The solver is lost 1 s into a step, for 6 s, then comes back."""
+    controller = _Controller(built[1], _at((3, 0, 0)))
+    state = HOVER.copy()
+    for _ in range(50):
+        status, speeds = controller.step(state)
+        assert status == 0
         state = plant(state, speeds)
+    assert state[7] > 1.0  # under way
 
-    assert status > 0
-    np.testing.assert_array_equal(speeds, before)
-    # Given a near setpoint again, the same object solves from the hover state.
-    assert controller.set_reference(HOVER) == 0
-    status, speeds = controller.step(HOVER)
-    assert status == 0
-    np.testing.assert_allclose(
-        speeds, float(x500.hover_rotor_speeds()[0]), rtol=0.0, atol=1.0
-    )
+    states, commands = _fly_without_solver(controller, plant, state, 6.0)
+    assert controller.source() == FALLBACK
+    assert commands.min() >= 0.0 and commands.max() <= 1000.0
+    end = states[-1]
+    assert _tilt(states).max() < np.radians(35.0)
+    assert _tilt(end) < np.radians(1.0)
+    assert np.hypot(*end[7:9]) < 0.05
+    assert abs(end[9] + 0.7) < 0.01
+
+    state = end
+    for _ in range(round(8.0 / PERIOD_S)):
+        status, speeds = controller.step(state)
+        assert (status, controller.source()) == (0, SOLVER)
+        state = plant(state, speeds)
+    assert np.linalg.norm(state[:3] - (3, 0, 0)) < 0.05
+
+
+def test_the_fallback_brakes_at_its_tilt(built, plant) -> None:
+    """It asks for 0.35 rad (20 degrees); rotor drag, from 10 m/s, adds a few
+    that nothing integrates away."""
+    start = _at(velocity=(8, -6, 0))
+    states, _ = _fly_without_solver(_Controller(built[1]), plant, start, 3.0)
+
+    assert np.radians(18.0) < _tilt(states).max() < np.radians(25.0)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        _at(q=_about(0, np.pi)),
+        _at(q=_about(1, np.radians(120)), velocity=(3, 3, -3), rate=(8, -8, 5)),
+        _at(q=_about(2, 2.0), velocity=(8, -6, 3)),
+    ],
+    ids=["inverted", "tumbling", "yawed and fast"],
+)
+def test_the_fallback_rights_the_vehicle(built, plant, start) -> None:
+    """With no plan: level within 5 degrees, nearly stopped and descending
+    4 s on, the rotors inside their bounds."""
+    controller = _Controller(built[1])
+    states, commands = _fly_without_solver(controller, plant, start, 5.0)
+
+    assert commands.min() >= 0.0 and commands.max() <= 1000.0
+    after = states[round(4.0 / PERIOD_S) :]
+    assert _tilt(after).max() < np.radians(5.0)
+    assert np.hypot(after[:, 7], after[:, 8]).max() < 0.2
+    assert np.abs(after[:, 9] + 0.7).max() < 0.05

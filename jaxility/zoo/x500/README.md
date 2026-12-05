@@ -39,19 +39,66 @@ The build writes `x500_controller.c` and `.h` beside the solver; a project
 
 ```c
 x500_controller *c = x500_controller_create();
-x500_controller_set_reference(c, x_ref);         /* 13 doubles */
-if (x500_controller_step(c, state, speeds) == 0)  /* speeds: 4, rad/s */
-    send_to_motors(speeds);
+x500_controller_set_reference(c, x_ref);           /* 13 doubles, any distance */
+status = x500_controller_step(c, state, speeds);   /* speeds: 4, rad/s */
+send_to_motors(speeds);                            /* written on every call */
 x500_controller_free(c);
 ```
 
-`step` returns non-zero and leaves `speeds` untouched when the state cannot be
-used or the solve fails; what the vehicle does then is the caller's decision.
+### What is tracked
 
-**Give it a setpoint near the vehicle.** Nothing in the controller limits the
-setpoint. In simulation a large horizontal step costs height on the way: 0.7 m
-for a 10 m step, 1.7 m for 12 m, and 4 m for 15 m, which also passed the
-setpoint by 2 m. From 17 m a solve failed.
+`set_reference` takes any setpoint. On every call the solver tracks that
+setpoint brought within reach of the present state, so a far one is approached
+at a steady pace. The horizontal and vertical parts are limited separately: a
+slanted move is not a straight line.
+
+| Name                            | Default   | Limits, in the tracked reference      |
+|---------------------------------|-----------|---------------------------------------|
+| `X500_CONTROLLER_REACH_XY_M`    | 1.0 m     | horizontal distance from the vehicle  |
+| `X500_CONTROLLER_REACH_UP_M`    | 1.0 m     | distance above the vehicle            |
+| `X500_CONTROLLER_REACH_DOWN_M`  | 1.0 m     | distance below the vehicle            |
+| `X500_CONTROLLER_SPEED_XY_M_S`  | 2.0 m/s   | the setpoint's horizontal velocity    |
+| `X500_CONTROLLER_SPEED_Z_M_S`   | 2.0 m/s   | the setpoint's vertical velocity      |
+| `X500_CONTROLLER_TILT_RAD`      | 0.45 rad  | the setpoint's tilt                   |
+| `X500_CONTROLLER_YAW_REACH_RAD` | 0.8 rad   | the setpoint's heading from the vehicle's |
+| `X500_CONTROLLER_RATE_RAD_S`    | 1.5 rad/s | each of the setpoint's body rates     |
+
+Where the numbers come from: at full speed the rotors lift 34.2 N against a
+weight of 20.3 N, so the height can be held up to a tilt of 0.94 rad. A 1 m
+reach is flown in simulation with about half of that (0.49 rad, and about
+2 m/s); a 2 m reach took 0.86 rad. The tilt and speed limits on the setpoint
+itself are set to what such a step uses.
+
+These limit what is tracked. Nothing constrains the vehicle's own speed or tilt.
+
+### When there is no solve
+
+`step` writes four speeds within bounds on every call. It returns 0 for this
+call's solve; otherwise -1 (a state it cannot use) or the acados status, and
+`x500_controller_source` says where the command came from:
+
+| Source     | When                                             | Command |
+|------------|--------------------------------------------------|---------|
+| `SOLVER`   | the solve succeeded                              | its first thrusts |
+| `PLAN`     | the first `PLAN_CALLS` failures in a row         | the last solved plan, advanced by `PERIOD_S` per call |
+| `FALLBACK` | after that, or with no plan yet                  | level out, brake, descend |
+| `BLIND`    | no usable state and no plan left                 | hover speed on all four |
+
+This is the usual real-time iteration practice: the last plan is the best
+guess for a short while, and it is not fed back, so it is given only briefly.
+Each call still tries the solver, whose command is used again as soon as a
+solve succeeds.
+
+| Name                                  | Default  |                                       |
+|---------------------------------------|----------|---------------------------------------|
+| `X500_CONTROLLER_PERIOD_S`            | 0.02 s   | the period `step` is called at        |
+| `X500_CONTROLLER_PLAN_CALLS`          | 10       | calls answered from the plan          |
+| `X500_CONTROLLER_FALLBACK_TILT_RAD`   | 0.35 rad | tilt asked for when braking           |
+| `X500_CONTROLLER_DESCENT_M_S`         | 0.7 m/s  | descent speed; 0 holds the height     |
+
+To change any of these, define it for the compiler, for instance in the
+environment: `CPPFLAGS=-DX500_CONTROLLER_REACH_XY_M=0.5 make` (after
+`make clean`).
 
 ## What the closed-loop test measures
 
@@ -63,19 +110,26 @@ sensor noise:
 - from 0.3 m off, rolled 10° and moving: within 5 cm from 1.5 s on;
 - a 1 m step in x and in z: within 5 % from 1.5 s on, overshoot under 2 %,
   no steady error;
-- after settling, no rotor above 95 % or below 25 % of its highest speed.
+- after settling, no rotor above 95 % or below 25 % of its highest speed;
+- steps of 10, 20 and 50 m ahead and 10 m up and down: no failed solve, within
+  5 cm by 8, 15, 36, 7 and 7 s, height lost and overshoot under 2 cm, tilt
+  under 35°, speed under 2.5 m/s;
+- each limit: a setpoint beyond it commands what one at it does;
+- with the solver made to fail: the plan for 10 calls, then the fallback,
+  which levels the vehicle, brakes and descends at 0.7 m/s, also from
+  inverted, tumbling and 10 m/s; then the solver again.
 
 `test/unit/test_x500_controller.py`; the dynamics and the thrust mapping are
 checked against Jaxterity in `test/unit/test_jaxterity_chain.py`.
 
 ## Remaining work
 
-1. A setpoint limit in the controller (see above).
-2. No integral action: wind gives a steady offset (about 7 cm at 3 m/s and
+1. No integral action: wind gives a steady offset (about 7 cm at 3 m/s and
    14 cm at 6 m/s in simulation).
-3. Motor speed lag, rotor drag and the battery are not in the controller's
+2. Motor speed lag, rotor drag and the battery are not in the controller's
    model.
-4. The quaternion error is penalised component by component, which holds near
-   level; a start rolled 179° was not recovered.
+3. The quaternion error is penalised component by component, which holds near
+   level: starts rolled 160° or more were not recovered by the solver.
+4. The fallback neither holds a position nor detects the ground.
 5. Values calibrated from a vehicle.
 6. Running on a board and on a vehicle: neither has been done.
