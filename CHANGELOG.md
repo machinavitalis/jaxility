@@ -10,7 +10,9 @@ live in commits, not here.
 
 ---
 
-## [Unreleased]
+## [1.3.0] - 2026-12-07
+
+The X500 release: a quadrotor joins the zoo with its rotors as the controls.
 
 ### Zoo
 
@@ -19,8 +21,11 @@ live in commits, not here.
   that limits any setpoint, commands on every call (`x500_controller_source`),
   trims out a push, rights upsets (tilt or body rate) without the solver, at
   the thrust it has learned the vehicle has, and distrusts unfinished solves.
-  Nominal values, not calibrated, simulation only; needs a jaxterity newer than
-  1.4.0.
+  Nominal values, not calibrated, simulation only; needs jaxterity 1.5.
+
+### Packaging
+
+- **`jaxterity` floors at `>=1.5`**, the first release with the X500 zoo entry.
 
 ---
 

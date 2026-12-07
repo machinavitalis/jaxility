@@ -57,7 +57,7 @@ from .manifest import Artifact
 from .project import ProjectExport, export_project
 from .tunable import TunableBuild, TunableParameter, build_tunable
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __all__ = [
     "Artifact",
     "BuildBundle",

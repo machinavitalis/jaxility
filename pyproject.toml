@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jaxility"
-version = "1.2.0"
+version = "1.3.0"
 description = "Open-source compiler from JAX-trained robotics to Arm silicon, with signed attestation manifests. Consumes Jaxterity calibrated robots; emits cross-compiled binaries with verifiable provenance."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -39,7 +39,7 @@ classifiers = [
 # ``jaxterity`` floor is the release this one is tested against.
 dependencies = [
   "jaxonomy>=3.6,<4",
-  "jaxterity>=1.3",
+  "jaxterity>=1.5",
   "casadi>=3.7,<3.8",     # JAX-to-acados symbolic boundary (ADR-001)
   "pydantic>=2.6",        # manifest, target, coverage schemas (PATTERNS §3.3)
   "cryptography>=42",     # manifest hashing primitives
